@@ -366,9 +366,15 @@ static int cbor_key_diag(yep_cdec* c, uint8_t mt, uint64_t val, double dv) {
     case 0:
         n = cbor_u64dec(val, buf);
         break;
-    case 1:
+    case 1: /* nint: the value is -1-val — the scalar arm's +1 (#1773:
+             * the key text rendered val, one past the true value) */
+        if (val == UINT64_MAX) {
+            /* -1-2^64 is past the u64 magnitude: the float text, the
+             * scalar arm's own law */
+            return cbor_float_node(c, -((double)val + 1.0), 1);
+        }
         buf[0] = '-';
-        n = 1 + cbor_u64dec(val, buf + 1);
+        n = 1 + cbor_u64dec(val + 1, buf + 1);
         break;
     case 2: { /* h'hex' */
         buf[0] = 'h';
@@ -557,6 +563,13 @@ static int cbor_item(yep_cdec* c) {
 
     /* major type 7: simple values and floats */
     double dv = 0;
+    /* strict: the simple-value key classes reject here — the mt 0/1
+     * arms and the float fallthrough carry their own gates, and this
+     * one was the #1773 gap (bool/null/undefined/simple(N) keys
+     * passed where the header contract says non-text keys reject) */
+    if (key_slot && c->strict && ai < 25) {
+        CBOR_REJECT("string key required");
+    }
     switch (ai) {
     case 20:
         if (key_slot) {
