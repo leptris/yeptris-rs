@@ -29,6 +29,7 @@ set(YEPTRIS_SOURCES
     yeptris/dom/mapindex.c
     yeptris/dom/mutate.c
     yeptris/parse.c
+    yeptris/batch.c
     yeptris/parse/stream_iter.c
     yeptris/build.c
     yeptris/events/capture.c
@@ -167,6 +168,7 @@ add_library(yeptris_static STATIC ${YEPTRIS_SOURCES})
 endif()
 
 if(YEPTRIS_BUILD_SHARED)
+    find_package(Threads REQUIRED) # batch.c's pthread_create (TODO.ffi-batch)
     add_library(yeptris_shared SHARED ${YEPTRIS_SOURCES})
     set_target_properties(yeptris_shared
         PROPERTIES OUTPUT_NAME yeptris
@@ -179,5 +181,6 @@ if(YEPTRIS_BUILD_SHARED)
     if(YEPTRIS_WITH_CBOR)
         target_compile_definitions(yeptris_shared PUBLIC YEPTRIS_WITH_CBOR)
     endif()
+    target_link_libraries(yeptris_shared PRIVATE Threads::Threads)
     yeptris_set_warnings(yeptris_shared)
 endif()

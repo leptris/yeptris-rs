@@ -5,7 +5,12 @@
 
 #include <stdatomic.h>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include "cpu.h"
+#include "port.h" /* the WIN32 side's windows.h include (LEAN_AND_MEAN/NOMINMAX) */
 
 #if defined(__x86_64__) || defined(__i386__)
 #define YEP_X86 1
@@ -78,4 +83,33 @@ yep_cpu_features yep_cpu_detect(void) {
         atomic_store_explicit(&yep_cpu_cached, f, memory_order_release);
     }
     return f;
+}
+
+int yep_cpu_count(void) {
+    /* atomic-lazy (the feature snapshot's pattern): sysconf/sysctl is
+     * a syscall per call — the batch parity gate (n=1 within +-2% of
+     * the plain parse) cannot pay it on every entry */
+    static _Atomic int cached = 0;
+    int n = atomic_load_explicit(&cached, memory_order_acquire);
+    if (n > 0) {
+        return n;
+    }
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    n = (int)si.dwNumberOfProcessors;
+#elif defined(_SC_NPROCESSORS_ONLN)
+    long sc = sysconf(_SC_NPROCESSORS_ONLN);
+    n = sc < 1 ? 1 : (int)sc;
+#else
+    n = 1;
+#endif
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > 256) {
+        n = 256;
+    }
+    atomic_store_explicit(&cached, n, memory_order_release);
+    return n;
 }

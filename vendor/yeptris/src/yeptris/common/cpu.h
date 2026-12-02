@@ -33,6 +33,11 @@ typedef struct yep_cpu_features {
 /* Returns the feature snapshot (computing it on first use). */
 yep_cpu_features yep_cpu_detect(void);
 
+/* Online CPU count (the batch worker pool's core-count default; the
+ * only OS-querying fact in this module). Always >= 1; capped at 256 so
+ * a pathological query can never spawn an unbounded pool. */
+int yep_cpu_count(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2138,8 +2138,24 @@ static int e_flow_json(yep_engine* e, yep_view anchor, yep_view tag, uint32_t an
             return 0; /* not JSON-class: the general kernel */
         }
         if (rc == 1) {
-            int single = (memchr(p + open_pos, '\n', bclose - open_pos) == NULL) &&
-                         (memchr(p + open_pos, '\r', bclose - open_pos) == NULL);
+            /* The line memo owns the span's break structure (MECE:
+             * bytes->facts is scan/'s, and the line loop already paid
+             * this scan). The facts pass ends the line at the first
+             * \n/\r and flags high bytes, so a close below the line
+             * end on a pure-ASCII line proves the span carries NO
+             * break of any kind (raw \n/\r, NEL, LS, PS) — the
+             * single-line memchr pair and the whole-span advance walk
+             * collapse to one compare. The shape's profile named this
+             * bookkeeping the top site (jx_advance_line ~31% + the
+             * memchr pair ~4% of the whole parse: the walk had
+             * already touched every one of those bytes). High-byte
+             * lines and multi-line spans keep the exact walks. */
+            e_line_info_here(e);
+            const uint32_t lend = e->facts_cache.end;
+            const int facts_single =
+                bclose < (size_t)lend && !(e->facts_cache.flags & YEP_FACTS_HIGH);
+            int single = facts_single || ((memchr(p + open_pos, '\n', bclose - open_pos) == NULL) &&
+                                          (memchr(p + open_pos, '\r', bclose - open_pos) == NULL));
             if (e_flow_key_after(p, len, bclose) ||
                 (e->flow_enforce && !single &&
                  !e_flow_floor_ok(p, open_pos, bclose, e->flow_floor))) {
@@ -2157,12 +2173,14 @@ static int e_flow_json(yep_engine* e, yep_view anchor, yep_view tag, uint32_t an
             for (uint32_t aid = serial_at_open + 1; aid <= e->anchor_serial; aid++) {
                 e_anchor_mark(e, aid);
             }
-            size_t from = open_pos;
-            uint32_t ln = e->line;
-            size_t ls = e->line_start;
-            jx_advance_line(e, &from, bclose + 1, &ln, &ls);
-            e->line = ln;
-            e->line_start = ls;
+            if (!facts_single) {
+                size_t from = open_pos;
+                uint32_t ln = e->line;
+                size_t ls = e->line_start;
+                jx_advance_line(e, &from, bclose + 1, &ln, &ls);
+                e->line = ln;
+                e->line_start = ls;
+            }
             e->pos = bclose + 1;
             e_skip_inline_space(e);
             return 1;
@@ -2201,14 +2219,20 @@ static int e_flow_json(yep_engine* e, yep_view anchor, yep_view tag, uint32_t an
      * flow collection per block line — the common config/API dump)
      * skips the flow_enforce rescan AND the per-event line bookkeeping
      * below; both are no-ops without a newline, and pass 1 already
-     * walked these bytes (TODO.restructure/45, Phase B slice). */
+     * walked these bytes (TODO.restructure/45, Phase B slice).
+     * The line memo answers it without touching the span: a close
+     * below the line end on a pure-ASCII line proves no break of any
+     * kind (the fused arm's law). */
+    e_line_info_here(e);
+    int single_line =
+        ((size_t)e->facts_cache.end > close && !(e->facts_cache.flags & YEP_FACTS_HIGH)) ||
+        (memchr(p + open_pos, '\n', close - open_pos) == NULL &&
+         memchr(p + open_pos, '\r', close - open_pos) == NULL);
     /* a span carrying ANY \r is multi-line for marking purposes: the
      * lone-\r walk below counts real breaks, and a single-line span
      * skips that walk entirely — a '{\r\r\r\r}' span kept its marks
      * on line 1 while the general kernel (and libyaml) counted four
      * breaks (the nightly's run 38585830922) */
-    int single_line = (memchr(p + open_pos, '\n', close - open_pos) == NULL) &&
-                      (memchr(p + open_pos, '\r', close - open_pos) == NULL);
 
     if (e_flow_key_after(p, len, close)) {
         return 0;
@@ -2381,10 +2405,15 @@ static int e_flow_json(yep_engine* e, yep_view anchor, yep_view tag, uint32_t an
         }
     }
 
-    /* engine position: past the close; line state reflects the span */
-    jx_advance_line(e, &cur_scan, close + 1, &cur_line, &cur_ls);
-    e->line = cur_line;
-    e->line_start = cur_ls;
+    /* engine position: past the close; line state reflects the span.
+     * single_line spans (facts-proven break-free) skip the walk: line
+     * state already IS the open line's, and the walk over a break-free
+     * range moves nothing — pull/recorder flow-json rides this arm. */
+    if (!single_line) {
+        jx_advance_line(e, &cur_scan, close + 1, &cur_line, &cur_ls);
+        e->line = cur_line;
+        e->line_start = cur_ls;
+    }
     e->pos = close + 1;
     e_skip_inline_space(e);
     return 1;
