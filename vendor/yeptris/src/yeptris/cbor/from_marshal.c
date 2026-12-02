@@ -68,6 +68,27 @@
 #include "../encoding/encoding.h"
 #include "../resolve/resolver.h"
 
+/* The walk's recursion budget (r420, the #1799 nightly stack-overflow).
+ * The file's committed bar is CM_MAX_DEPTH container LEVELS: the
+ * '['/'{' arms count one per container exactly as pre-r420 (a leaf of
+ * N containers meets the entry check at counter N — 511 nested accept,
+ * 512 reject, byte-identical in both faces). The BUG was the faces the
+ * level counter never saw: the 'I' transparent-wrapper arm and the
+ * ivar-value walk pushed frames with no accounting at all — 04 08 +
+ * N x 'I' pushed N frames of ~8.45KB (Debug+ASan, measured) each, the
+ * 1-byte-per-level worst case, and 4074 artifact bytes died at the
+ * 32 MiB CI stack. Those sites now guard depth >= CM_MAX_DEPTH BEFORE
+ * the push and count their own walk frames into the same counter
+ * (cm_value's 'I'/'I"' sites, cm_ivar_pairs' frame and its value site,
+ * cm_wrapped_string's frame): an 'I' chain bottoms out at 512, an
+ * ivar-string chain at 171 (3 frames per level there), every reject
+ * BOUNDED UNSUPPORTED. The counter stays a sound stack bound: map
+ * keys/values ride their container's level (at most two transient
+ * frames above it), so the peak is at most 514 frames (~4.3 MB, ~2x
+ * the 8 MiB default-stack headroom, measured linearly across
+ * 8/16/32 MiB ulimits). The JSON twin's budget law (to_json.c, "the
+ * wrapper owns the recursion budget") is the same disposition; the
+ * iterative rewrite was measured unnecessary. */
 #define CM_MAX_DEPTH 512
 
 /* a string VALUE's Ruby encoding, as the per-node route sees it */
@@ -500,7 +521,13 @@ static int cm_ivar_pairs(cm_ctx* c, int* enc) {
                    : vt == 'F' ? CM_ENC_USASCII
                                : CM_ENC_NAMED;
         }
-        if (cm_value(c, NULL) != 0) { /* the ivar value: walked, not emitted */
+        if (c->depth >= CM_MAX_DEPTH) {
+            return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+        }
+        c->depth++;
+        int vrc = cm_value(c, NULL); /* the ivar value: walked, not emitted */
+        c->depth--;
+        if (vrc != 0) {
             return -1;
         }
     }
@@ -528,9 +555,15 @@ static int cm_wrapped_string(cm_ctx* c, cm_buf* out, int reg_idx) {
         return -1;
     }
     int enc = CM_ENC_BINARY; /* no :E ivar: the original was ASCII-8BIT */
+    if (c->depth >= CM_MAX_DEPTH) {
+        return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+    }
+    c->depth++;
     if (cm_ivar_pairs(c, &enc) != 0) {
+        c->depth--;
         return -1;
     }
+    c->depth--;
     if (reg_idx >= 0) {
         c->objs[reg_idx].sp = p;
         c->objs[reg_idx].slen = (uint32_t)len;
@@ -555,7 +588,10 @@ static int cm_key_lead_ok(unsigned char lead) {
            lead == 'l' || lead == 'f';
 }
 
-/* one map key (the key law applies to the construct's lead) */
+/* one map key (the key law applies to the construct's lead). Keys and
+ * values ride their container's ONE level (the pre-r420 law): the key
+ * path's frames are transient — at most two above the container level —
+ * so the level counter stays a sound stack bound. */
 static int cm_map_key(cm_ctx* c, cm_buf* b) {
     int was = c->in_key;
     c->in_key = 1;
@@ -569,7 +605,9 @@ static int cm_map_key(cm_ctx* c, cm_buf* b) {
  * closes its memo span once its bytes are out — the JSON reader's
  * single-close-out law. A bignum takes a slot even though Ruby never
  * emits a link to one: the slot count is what later '@' indices
- * address. */
+ * address. Recursion is budgeted per CM_MAX_DEPTH: the container arms
+ * count levels (pre-r420 law, byte-identical boundary); the 'I'/ivar
+ * faces guard and count at their call sites (the r420 law). */
 static int cm_value(cm_ctx* c, cm_buf* out) {
     unsigned char t;
     int rc = 0;
@@ -734,17 +772,32 @@ static int cm_value(cm_ctx* c, cm_buf* out) {
     }
     case 'I': {
         if (c->s.at < c->s.len && c->s.p[c->s.at] == '"') {
+            if (c->depth >= CM_MAX_DEPTH) {
+                return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+            }
+            c->depth++;
             rc = cm_wrapped_string(c, out, reg_idx);
+            c->depth--;
         } else if (c->in_key) {
             /* an I-wrapped array/hash key is the container's TEXT in
              * the per-node route ("[1]") — not expressible here */
             return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
         } else {
             c->no_reg = 1;
+            if (c->depth >= CM_MAX_DEPTH) {
+                return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+            }
+            c->depth++;
             rc = cm_value(c, out);
+            c->depth--;
             c->no_reg = 0;
             if (rc == 0) {
+                if (c->depth >= CM_MAX_DEPTH) {
+                    return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+                }
+                c->depth++;
                 rc = cm_ivar_pairs(c, NULL);
+                c->depth--;
             }
         }
         break;
@@ -877,12 +930,14 @@ static int cm_value(cm_ctx* c, cm_buf* out) {
                     key_off[i] = dst->len;
                 }
                 if (cm_map_key(c, dst) != 0) {
+                    c->depth--;
                     goto map_out;
                 }
                 if (count > 1) {
                     key_len[i] = dst->len - key_off[i];
                 }
                 if (cm_value(c, dst) != 0) {
+                    c->depth--;
                     goto map_out;
                 }
                 if (canonical) {

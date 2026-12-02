@@ -41,6 +41,72 @@ YEPTRIS_API YeptrisDocument yeptris_parse_ex(const char* buf, size_t len,
                                              const YeptrisParseOptions* opts,
                                              YeptrisStatus* status);
 
+/* ---- Batch load (TODO.ffi-batch): N separate inputs, one call. ---- */
+
+/* Per-item outcome. A failed item carries NULL document + its code and
+ * never aborts the rest of the batch; a NULL document with status
+ * YEPTRIS_OK is a valid EMPTY stream (no documents) — exactly the
+ * yeptris_parse contract.
+ * Memory: document follows the yeptris_parse contract — the caller owns
+ * it (yeptris_document_free), and it borrows bufs[i] zero-copy. */
+typedef struct YeptrisBatchResult {
+    YeptrisDocument document;
+    YeptrisStatus status;
+} YeptrisBatchResult;
+
+/* Batch options. Versioned by size (the yeptris_emit_options law):
+ * initialize with {sizeof(yeptris_batch_options), ...}; every field
+ * after `size` is only read when the caller's struct is large enough
+ * (offsetof + sizeof gate). NULL selects the defaults (parse options
+ * default, core-count workers). */
+typedef struct yeptris_batch_options {
+    uint32_t size;                    /* sizeof(yeptris_batch_options) */
+    const YeptrisParseOptions* parse; /* shared per-item parse options
+                                       * (NULL = the yeptris_parse_ex
+                                       * defaults). The item-level dialect
+                                       * switch: schema 12_JSON routes
+                                       * items through the strict-JSON
+                                       * reader. */
+    int threads;                      /* worker count; <= 0 = the
+                                       * core-count default; clamped to
+                                       * [1, n] — never more workers than
+                                       * items. Only read when the
+                                       * caller's struct is large
+                                       * enough. */
+} yeptris_batch_options;
+
+/* Parses n separate inputs. Per-item results land in the CALLER's
+ * results[i] slots (i < n written exactly once each); per-item errors
+ * never abort the batch. Returns YEPTRIS_OK when the batch ran, or
+ * YEPTRIS_ERROR_ARG — with results untouched — when n > 0 and any of
+ * bufs/lens/results is NULL; n == 0 with NULL arrays is YEPTRIS_OK.
+ *
+ * Error detail: the parse error channel is thread-local, so an item
+ * parsed by a worker thread leaves its message on that worker's
+ * channel, not the caller's. results[i].status carries the code; a
+ * caller wanting the message/line:col re-parses that item with
+ * yeptris_parse_ex on the calling thread. On the single-threaded
+ * fallback path the caller's channel holds the last failing item's
+ * message.
+ *
+ * Threading: the batch may run items concurrently on a fixed worker
+ * set (one document per worker at a time — the repo's concurrency
+ * contract; no documents are shared). A batch call may be issued from
+ * any thread; concurrent batch calls are safe.
+ *
+ * Memory: the caller owns every non-NULL results[i].document — free
+ * each with yeptris_document_free, or release them all at once with
+ * yeptris_batch_free. Documents may be created on worker threads;
+ * freeing them on the calling thread is safe. */
+YEPTRIS_API YeptrisStatus yeptris_parse_batch(const char* const* bufs, const size_t* lens, size_t n,
+                                              const yeptris_batch_options* opts,
+                                              YeptrisBatchResult* results);
+
+/* Frees every remaining non-NULL document in the results array and
+ * NULLs the slots — idempotent (entries already freed individually with
+ * yeptris_document_free are skipped). NULL results or n == 0: no-op. */
+YEPTRIS_API void yeptris_batch_free(YeptrisBatchResult* results, size_t n);
+
 /* ---- tolerant per-document stream iteration (#921) ----------------------
  *
  * load_stream parses the whole stream and aborts on the first bad
