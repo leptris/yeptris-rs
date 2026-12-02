@@ -178,9 +178,8 @@ int yep_plain_first_ok(unsigned char c) {
     return !(c == ',' || c == ']' || c == '}' || c == '%' || c == '@' || c == '`');
 }
 
-int yep_scan_prop_char(unsigned char c) {
-    return !yep_ct_any(c, YEP_CT_BLANK | YEP_CT_LBREAK | YEP_CT_FLOW_IND) && c != ',' && c != '#';
-}
+/* yep_scan_prop_char lives in scan.h as a static inline (the name scans
+ * ride it per byte; see the header note). */
 
 int yep_scan_dq_forced(const char* p, uint32_t len) {
     for (uint32_t k = 0; k + 1 < len; k++) {

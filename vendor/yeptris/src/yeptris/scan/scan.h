@@ -11,8 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "common/chartype.h"  /* yep_ct_any, YEP_CT_* (the flags below) */
 #include "common/simd_text.h" /* yep_stopset (the stop-class form) */
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -94,8 +94,14 @@ void yep_scan_shape_f(const char* p, size_t len, const yep_line_info* li, const 
 void yep_scan_line_f(const char* p, size_t len, size_t pos, const yep_line_facts* f,
                      yep_line_info* out);
 
-/* ns-anchor-name byte: not blank/break/flow-indicator, not ',' or '#'. */
-int yep_scan_prop_char(unsigned char c);
+/* ns-anchor-name byte: not blank/break/flow-indicator, not ',' or '#'.
+ * Header-inline: the anchor/alias/props name scans ride it PER BYTE, so
+ * the per-byte extern call leaves the hot path (strictly less work, the
+ * ledger's 18A memcmp precedent); the classification truth stays
+ * declared here, in scan/'s home. */
+static inline int yep_scan_prop_char(unsigned char c) {
+    return !yep_ct_any(c, YEP_CT_BLANK | YEP_CT_LBREAK | YEP_CT_FLOW_IND) && c != ',' && c != '#';
+}
 
 /* First offset at/after pos that cannot continue an anchor/alias name. */
 size_t yep_scan_prop_end(const char* p, size_t len, size_t pos);
