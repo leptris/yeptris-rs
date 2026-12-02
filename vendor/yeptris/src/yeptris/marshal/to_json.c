@@ -111,6 +111,15 @@ static int mj_long(mj_ctx* c, int64_t* out) {
         *out = (int64_t)b - 251;
         return 0;
     }
+    if (b < 251) { /* 128 only: the encode side never emits it — the
+                    * "128 unreachable" in the header describes Ruby's
+                    * w_long, not these bytes. Falling through ran the
+                    * loop with bytes = 256 - 128 = 128 and shifted
+                    * (int64_t)d << 64 at i == 8: UB, UBSan-flagged
+                    * (r418 crash-5f642450). UNSUPPORTED is the
+                    * binding's fallback contract. */
+        return mj_fail(c);
+    }
     { /* 251..255: negative size form */
         int bytes = 256 - (int)b;
         int64_t v = 0;
