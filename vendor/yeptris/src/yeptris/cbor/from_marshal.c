@@ -168,6 +168,15 @@ static int cm_long(cm_ctx* c, int64_t* out) {
         *out = (int64_t)b - 251;
         return 0;
     }
+    if (b < 251) { /* 128 only: the twin of to_json.c's mj_long law —
+                    * the encode side never emits it, and the
+                    * fall-through ran this loop with bytes = 128,
+                    * shifting (int64_t)d << 64 at i == 8: UB,
+                    * UBSan-flagged (r418 crash-5f642450; masked behind
+                    * the mj_long face on the nightly, exposed the
+                    * moment that one was fixed). UNSUPPORTED. */
+        return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
+    }
     { /* 251..255: negative size form */
         int bytes = 256 - (int)b;
         int64_t v = 0;
@@ -796,8 +805,16 @@ static int cm_value(cm_ctx* c, cm_buf* out) {
         if (count < 0) {
             return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
         }
-        if (count > 1 && (size_t)count > (size_t)-1 / (2 * sizeof(size_t))) {
-            return cm_fail(c, YEPTRIS_ERROR_MEMORY);
+        /* the scratch tables below are sized by count, but the pairs
+         * are stream-fed: each consumes at least a key lead byte and a
+         * value lead byte, so a count past the remaining input cannot
+         * ever be satisfied. cm_take's length law, applied to the
+         * count — a 6-byte wire claiming 1.4e9 pairs used to calloc
+         * 11GB here before the first pair byte was read (the tables
+         * stay O(remaining input)). UNSUPPORTED, like every other
+         * impossible length: the binding keeps its own walk. */
+        if ((uint64_t)count > (uint64_t)(c->s.len - c->s.at)) {
+            return cm_fail(c, YEPTRIS_ERROR_UNSUPPORTED);
         }
         if (out == NULL) { /* an ivar value: consume the pairs only */
             c->depth++;
