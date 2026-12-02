@@ -75,6 +75,19 @@ if(YEPTRIS_WITH_CBOR)
         yeptris/cbor/from_marshal.c)
 endif()
 
+# batch.c carries the GLIBC .symver compat pins (the 2.34
+# libpthread-into-libc fold — see the TU header). Under LTO the pins are
+# top-level asm that lto1 emits into whichever partition it likes; when
+# that partition is not the one holding the pthread call sites the pins
+# are silently lost and the library binds GLIBC_2.34 again. Keep the TU
+# out of LTO so the pins apply at assembly time (the TU is orchestration
+# only — no hot loop lives here). GNU + Clang only: MSVC has no such
+# flags, and the pins themselves are glibc-guarded in the TU.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(yeptris/batch.c PROPERTIES
+        COMPILE_OPTIONS "-fno-lto")
+endif()
+
 # AOT SIMD TUs (TODO.impl/04): per-ISA compile flags; the TUs and the
 # dispatch share architecture guards, so links resolve on every platform.
 # CMAKE_OSX_ARCHITECTURES participates: an -arch x86_64 cross-build on

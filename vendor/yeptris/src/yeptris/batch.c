@@ -25,6 +25,42 @@
 #include <yeptris/dom.h> /* yeptris_document_free (the free path's owner) */
 #include <yeptris/parse.h>
 
+/* GLIBC symbol-version pins — the 2.34 libpthread-into-libc fold.
+ *
+ * Compiling on a glibc >= 2.34 host binds every pthread reference to the
+ * symbols' new default version (GLIBC_2.34), silently raising this
+ * library's effective floor from the documented glibc 2.14 to 2.34 —
+ * the vendored-gem release gate refuses such a .so (yeptris-ruby #404,
+ * the leptris-ruby #2109 class; the ruby sibling pinned the same trio in
+ * leptris-ruby #655). The floor is the owner's requirement, so the CODE
+ * meets it: `.symver` redirects each reference to the symbol's original
+ * compat version, which every glibc >= 2.14 provides (it is the
+ * pre-2.34 default, and >= 2.34 keeps it as a compat alias for exactly
+ * this). Old and new hosts link identically; behavior is untouched —
+ * the compat alias resolves to the same code.
+ *
+ * Guarded to glibc/linux: macOS, MSVC and musl have no ELF symbol
+ * versioning (musl/macos don't define __GLIBC__). The compat version is
+ * per-arch (glibc only defines versions down to the port's baseline:
+ * x86_64 ships from 2.2.5, the aarch64 port from 2.17), so unlisted
+ * arches stay unpinned rather than guessing a version that may not
+ * exist — pthread_* only appears in this TU, which owns the pins. */
+#if defined(__GLIBC__) && defined(__linux__)
+#if defined(__x86_64__)
+#define YEP_PTHREAD_SYMVER_V "GLIBC_2.2.5"
+#elif defined(__aarch64__)
+#define YEP_PTHREAD_SYMVER_V "GLIBC_2.17"
+#endif
+#endif
+#if defined(YEP_PTHREAD_SYMVER_V)
+#define YEP_PTHREAD_SYMVER(sym) __asm__(".symver " #sym "," #sym "@" YEP_PTHREAD_SYMVER_V)
+YEP_PTHREAD_SYMVER(pthread_attr_init);
+YEP_PTHREAD_SYMVER(pthread_attr_setstacksize);
+YEP_PTHREAD_SYMVER(pthread_attr_destroy);
+YEP_PTHREAD_SYMVER(pthread_create);
+YEP_PTHREAD_SYMVER(pthread_join);
+#endif
+
 #if defined(_WIN32)
 #include <process.h>
 typedef unsigned __stdcall yep_thread_fn(void*);

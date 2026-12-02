@@ -353,8 +353,14 @@ static int parse_frontend(const char* buf, size_t len, const yep_allocator* sys,
      * that dies at yeptris_parse teardown — every one-shot NEL document
      * dangled (no test ever covered one; found by the NormBreakLeads
      * slice, 2026-09-27). JSON mode skips this: the JSON reader keeps
-     * U+0085 raw inside strings, only the YAML reader normalizes. */
-    {
+     * U+0085 raw inside strings, only the YAML reader normalizes.
+     * A gate-proven pure-ASCII input skips the lead probe too: every
+     * NEL/LS/PS lead (C2/E2) is a high byte, so the probe's stopset
+     * cannot match and its verdict is constant — the sweep was 4% of
+     * the scalar-heavy parse front (PERF-LEDGER 2026-12-02, the block
+     * carve row). The transcode/normalize-copy paths keep the probe:
+     * their bytes are not gate-proven (data_ascii = 0). */
+    if (!data_ascii) {
         size_t nlen = 0;
         char* norm = yep_engine_normalize_breaks(sys, data, data_len, &nlen, &norm_kept_raw);
         if (norm != NULL) {
