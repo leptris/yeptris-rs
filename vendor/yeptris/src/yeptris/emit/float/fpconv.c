@@ -13,11 +13,17 @@
  * organization obtaining a copy of this software (see
  * https://www.boost.org/LICENSE_1_0.txt). Attribution preserved per
  * the vendoring discipline (cf. the ryu port plan).
+ *
+ * Local additions to the vendored code, both at the foot of the file:
+ * yep_d2s_json (the emitter's entry, #651) and yeptris_d2s_json (its
+ * public export, #1821 — a visibility delegate, nothing more).
  */
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+
+#include <yeptris/json.h>
 
 #include "emit/float/api.h"
 
@@ -425,4 +431,14 @@ static int fpconv_dtoa(double d, char dest[32]) {
 
 int yep_d2s_json(double d, char* buf) {
     return fpconv_dtoa(d, buf);
+}
+
+/* The public face (#1821): a pure visibility delegate over the entry
+ * both JSON routes call (writer.c's canonical-scalar arm and
+ * json_typed_token), so a binding's float bytes are the emitter's by
+ * construction — one printer for one byte contract. The contract (the
+ * json-gem shape, the 32-byte buffer, the non-finite precondition)
+ * lives on the declaration in <yeptris/json.h>. */
+YEPTRIS_API int yeptris_d2s_json(double d, char* buf) {
+    return yep_d2s_json(d, buf);
 }

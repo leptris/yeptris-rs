@@ -128,6 +128,22 @@ int yep_scan_plain_safe(const char* p, uint32_t len);
  * emit-side re-check, so the verdicts cannot drift. */
 int yep_scan_json_clean(const char* p, uint32_t len);
 
+/* The single-quoted FLAT fact (#1815 cut 4): 1 when the span carries no
+ * content break ('\n', '\r'), no apostrophe and no space — a single-quoted
+ * scalar over such content cannot fold or double, so the writer emits it
+ * as one run between the quotes. The fold law fires only at an interior
+ * space, so a space-free span is fold-inert whatever the width; a span
+ * WITH a space declines and rides the byte loop (which decides per
+ * space). */
+int yep_scan_sq_flat(const char* p, uint32_t len);
+
+/* A byte-presence fact for the writer's short-span probes (the block
+ * member's fold space, the route's content break): SWAR words while the
+ * span is short — the probes sit on values, and memchr's call setup was
+ * 13% of the hot YAML write (#1815 cut 4 profile) — and memchr beyond,
+ * where its vector loop wins. */
+int yep_span_has(const char* p, uint32_t len, char c);
+
 /* Tag-shorthand suffix byte: libyaml's URI set (";/?:@&=+$,_.!~*'()%"
  * plus alphanumerics; flow indicators and ',' terminate instead).
  * Stray non-set bytes stay visible as the props follower, which
