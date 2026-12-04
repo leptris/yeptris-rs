@@ -33,7 +33,11 @@ int yep_d2s_nonfinite(double d, char* buf);
 
 /* The json-gem float byte shape (grisu2 digits + fpconv emit
  * windows, vendored in fpconv.c) for JSON-mode canonical scalars
- * (yeptris#651). 32-byte buffer. Returns the length written. */
+ * (yeptris#651). 32-byte buffer. Returns the length written.
+ * The emitter's entry; its public face is yeptris_d2s_json (a
+ * visibility delegate over this — <yeptris/json.h>, #1821), where
+ * the binding-facing contract lives. Change the spelling here and
+ * both move together — never add a second printer. */
 int yep_d2s_json(double d, char* buf);
 
 #ifdef __cplusplus

@@ -591,6 +591,18 @@ static int writer_sq_allowed(const char* p, uint32_t n) {
  * re-indents to the fold column, and a trailing break re-indents
  * before the closing quote (#1268: 'x y z\n\n  '). */
 static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+    if (yep_scan_sq_flat(p, n)) {
+        /* the flat arm (#1815 cut 4): no break, no apostrophe, no space —
+         * the loop below would write exactly one run between the quotes
+         * (the fold law fires only at a space), so write that run now.
+         * The hot YAML write's profile had the loop at 12.5%: every
+         * quoted timestamp, id and path paid a per-byte decision for
+         * content that carries none of the three. */
+        wr_byte(w, '\'');
+        wr_put(w, p, n);
+        wr_byte(w, '\'');
+        return;
+    }
     wr_byte(w, '\'');
     uint32_t run = 0;
     uint32_t i = 0;
@@ -646,6 +658,15 @@ static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_co
 /* The character-priced twin (#1490) of emit_sq_folded: same law, plus
  * the run reset at every content break. */
 static void emit_sq_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+    if (yep_scan_sq_flat(p, n)) {
+        /* the character-priced twin takes the same flat arm: with no
+         * break and no space the loop writes one run, and wr_put prices
+         * its columns (the multibyte walk is wr_put's) */
+        wr_byte(w, '\'');
+        wr_put(w, p, n);
+        wr_byte(w, '\'');
+        return;
+    }
     wr_byte(w, '\'');
     uint32_t run = 0;
     int run_cols = 0;
@@ -1068,7 +1089,7 @@ static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, 
             return YEP_SC_PLAIN; /* plain-safe implies no breaks: memchr skipped */
         }
     }
-    int multiline = (len > 0 && memchr(p, '\n', len) != NULL);
+    int multiline = (len > 0 && yep_span_has(p, len, '\n'));
     int blockable = 0;
     if (multiline && !as_key) {
         /* libyaml's block_allowed law: trailing_space (a trailing
@@ -1781,7 +1802,7 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
              * facts instead — the fold-candidate space AND the column
              * purity (#1490) ride one pass. */
             int fold_inert = !w->block_fold || w->best_width == INT_MAX || vv.p == NULL ||
-                             (doc_clean ? memchr(vv.p, ' ', vv.len) == NULL
+                             (doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
                                         : wr_span_facts(vv.p, vv.len).space == 0) ||
                              m_start + (int)kv.len + (int)vv.len + 2 <= w->best_width;
             uint32_t f_ind = 0, f_nl = 0, f_total = 0;
@@ -1845,12 +1866,12 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                         for (uint32_t i = 0; i < f_ind; i++) {
                             *q++ = ' ';
                         }
-                        memcpy(q, kv.p, kv.len);
+                        wr_copy(q, kv.p, kv.len);
                         q += kv.len;
                         *q++ = ':';
                         if (vv.len > 0) {
                             *q++ = ' ';
-                            memcpy(q, vv.p, vv.len);
+                            wr_copy(q, vv.p, vv.len);
                         }
                         w->len += f_total;
                         wr_maybe_flush(w);

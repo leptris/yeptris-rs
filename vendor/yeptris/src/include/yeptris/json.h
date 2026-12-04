@@ -50,6 +50,34 @@ YEPTRIS_API char* yeptris_serialize_json_ex(YeptrisDocument doc, size_t* len, in
 YEPTRIS_API char* yeptris_serialize_json_pretty(YeptrisDocument doc, size_t* len,
                                                 const char* indent, size_t indent_len);
 
+/* The JSON float printer — the ONE spelling behind every float the JSON
+ * faces write (#1821). A binding that dumps doubles itself (a native
+ * dump face) calls this instead of vendoring a second printer: the
+ * export IS the emitter's entry (the DOM walk and the flat-tape write
+ * both ride it), so an engine-side float change can never split a
+ * binding's bytes from the library's.
+ *
+ * Byte shape: the json-gem's (json >= 2.10 — grisu2 digits + the fpconv
+ * emit windows, #651): integral values carry ".0" (1.0 -> "1.0",
+ * -0.0 -> "-0.0"); plain notation spans [1e-9, 1e15) (1e-7 ->
+ * "0.0000001", 1e14 -> "100000000000000.0") and the signed exponent
+ * covers the rest (1e15 -> "1e+15", 1e-10 -> "1e-10", 1e308 ->
+ * "1e+308"). The digits round-trip exactly but are NOT always
+ * shortest (grisu2: 1e23 -> "9.999999999999999e+22") —
+ * JSON.generate's shape, not ryu's.
+ *
+ * Non-finite input is the caller's to reject: it renders the words
+ * "inf"/"-inf"/"nan", which no JSON grammar accepts (the serializer
+ * refuses such a document before printing).
+ *
+ * Memory: writes at most YEPTRIS_D2S_JSON_MAX bytes into the caller's
+ * buf, never NUL-terminated (allocate MAX + 1 to terminate); returns
+ * the byte count written. Allocates nothing. The longest finite
+ * spelling is 28 bytes ("-0.0000000012345678901234566"). The max is a
+ * number bindings allocate from — ABI, pinned by test/unit/test_abi.cpp. */
+#define YEPTRIS_D2S_JSON_MAX 32
+YEPTRIS_API int yeptris_d2s_json(double d, char* buf);
+
 #ifdef __cplusplus
 }
 #endif

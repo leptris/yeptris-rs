@@ -236,6 +236,68 @@ int yep_scan_json_clean(const char* p, uint32_t len) {
     return 1;
 }
 
+/* The single-quoted FLAT fact (see scan.h): the four tests ride the same
+ * SWAR forms as yep_scan_json_clean — haszero over the XOR with each
+ * byte sought (break LF, break CR, apostrophe, space). Every load sits
+ * inside [p, p + len). */
+int yep_scan_sq_flat(const char* p, uint32_t len) {
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t lf = w ^ 0x0a0a0a0a0a0a0a0aull;
+        uint64_t cr = w ^ 0x0d0d0d0d0d0d0d0dull;
+        uint64_t q = w ^ 0x2727272727272727ull; /* '\'' */
+        uint64_t sp = w ^ 0x2020202020202020ull;
+        uint64_t hit = ((lf - 0x0101010101010101ull) & ~lf) | ((cr - 0x0101010101010101ull) & ~cr) |
+                       ((q - 0x0101010101010101ull) & ~q) | ((sp - 0x0101010101010101ull) & ~sp);
+        if (hit & 0x8080808080808080ull) {
+            return 0;
+        }
+        p += 8;
+        len -= 8;
+    }
+    for (uint32_t k = 0; k < len; k++) {
+        char c = p[k];
+        if (c == '\n' || c == '\r' || c == '\'' || c == ' ') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int yep_span_has(const char* p, uint32_t len, char c) {
+    if (len > 64) {
+        return memchr(p, c, len) != NULL;
+    }
+    const uint64_t cc = (uint64_t)(unsigned char)c * 0x0101010101010101ull;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t x = w ^ cc;
+        if (((x - 0x0101010101010101ull) & ~x) & 0x8080808080808080ull) {
+            return 1;
+        }
+        p += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        uint32_t w32;
+        memcpy(&w32, p, 4);
+        uint32_t x32 = w32 ^ (uint32_t)cc;
+        if (((x32 - 0x01010101u) & ~x32) & 0x80808080u) {
+            return 1;
+        }
+        p += 4;
+        len -= 4;
+    }
+    while (len-- > 0) {
+        if (*p++ == c) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---- the plain-safety truth table (moved from emit/style.c,
  * #352 lane 3: scan owns bytes→facts; the emitter and the DOM's
  * parse-time fact bit both read THIS walk so they cannot drift) ---- */

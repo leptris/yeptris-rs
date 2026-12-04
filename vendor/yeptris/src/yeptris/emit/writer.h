@@ -3,6 +3,7 @@
 #define YEP_EMIT_WRITER_H
 
 #include <stdint.h>
+#include <string.h>
 
 #include "../common/nametab.h"
 #include "../doc.h"
@@ -115,6 +116,34 @@ void wr_grow(yep_writer* w, size_t need);
 void wr_put(yep_writer* w, const char* p, uint32_t n);
 void wr_byte(yep_writer* w, char c);
 void emit_dq_json(yep_writer* w, const char* p, uint32_t n);
+
+/* Copies a span with no call for the short strings that dominate real
+ * documents: two overlapping 8-B moves cover up to 16 B, two 4-B moves up
+ * to 8, the rest byte stores; longer spans ride memcpy. Source and
+ * destination never overlap (the output buffer vs the parsed input, the
+ * arena or a decode scratch), and every read stays inside [p, p + n).
+ * Shared by the JSON tape walk (#1815 cut 3: the hot write's memcpy
+ * calls were 21%) and the YAML block member's fused write (cut 4). */
+static inline void wr_copy(char* q, const char* p, uint32_t n) {
+    if (n > 16) {
+        memcpy(q, p, n);
+    } else if (n >= 8) {
+        memcpy(q, p, 8);
+        memcpy(q + n - 8, p + n - 8, 8);
+    } else if (n >= 4) {
+        memcpy(q, p, 4);
+        memcpy(q + n - 4, p + n - 4, 4);
+    } else if (n == 3) {
+        q[0] = p[0];
+        q[1] = p[1];
+        q[2] = p[2];
+    } else if (n == 2) {
+        q[0] = p[0];
+        q[1] = p[1];
+    } else if (n == 1) {
+        q[0] = p[0];
+    }
+}
 void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n);
 
 /* The typed-token resolver the JSON write lanes share (#739 cut 4's

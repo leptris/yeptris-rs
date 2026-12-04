@@ -138,33 +138,6 @@ static void tq_commit(yep_writer* w, size_t total, char last) {
     w->last = last;
 }
 
-/* Copies a token span with no call for the short strings that dominate
- * JSON documents (the hot-walk profile's 21% memcpy share was these
- * calls): two overlapping 8-B moves cover up to 16 B, two 4-B moves up
- * to 8, the rest byte stores; longer spans ride memcpy. Source and
- * destination never overlap (the output buffer vs the parsed input or a
- * decode scratch), and every read stays inside [p, p + n). */
-static inline void tq_copy(char* q, const char* p, uint32_t n) {
-    if (n > 16) {
-        memcpy(q, p, n);
-    } else if (n >= 8) {
-        memcpy(q, p, 8);
-        memcpy(q + n - 8, p + n - 8, 8);
-    } else if (n >= 4) {
-        memcpy(q, p, 4);
-        memcpy(q + n - 4, p + n - 4, 4);
-    } else if (n == 3) {
-        q[0] = p[0];
-        q[1] = p[1];
-        q[2] = p[2];
-    } else if (n == 2) {
-        q[0] = p[0];
-        q[1] = p[1];
-    } else if (n == 1) {
-        q[0] = p[0];
-    }
-}
-
 /* The separator / colon writers: one or two bytes by store (the lengths
  * stay in the reservation arithmetic as sep_len / colon_len). */
 static inline char* tq_sep(char* q, int compact) {
@@ -309,7 +282,7 @@ static int tq_write_tok(yep_tq* c, char* q, uint32_t pre_len, const yep_tq_tok* 
         *q++ = '"';
     }
     if (t->tl > 0) {
-        tq_copy(q, t->tp, t->tl);
+        wr_copy(q, t->tp, t->tl);
         q += t->tl;
     }
     if (t->quoted) {
@@ -503,7 +476,7 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
                 }
                 *q++ = '"';
                 if (k.tl > 0) {
-                    tq_copy(q, k.tp, k.tl);
+                    wr_copy(q, k.tp, k.tl);
                     q += k.tl;
                 }
                 *q++ = '"';
