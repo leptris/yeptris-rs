@@ -329,14 +329,14 @@ static int yt_on_block_item(void* ctx, const yep_block_value* v) {
  * map's key slot over the limit answers the general walk's long_key
  * verdict (the fused walk carries no such flag). Members alternate
  * key/value in a map frame; a container in the value slot completes
- * at its CLOSE. len == 0xFFFFFF (a CONT-extended token, >16 MiB) is
- * over the limit by definition. */
+ * at its CLOSE. A key at or past the record's 24-bit len field never
+ * gets this far — the walk refuses it (#1819) and the caller's general
+ * kernel owns the simple-key error. */
 static uint32_t yt_flow_scan(const yeptris_json_tape* s, int* long_key) {
     /* the record-walk verdicts the fused walk does not carry: the
      * >1024 simple-key law (a STR at a map's key slot over the limit;
      * the law counts the RAW token — a quoted key's record holds the
-     * INNER span, so the two quotes add back on; 0xFFFFFF = a
-     * CONT-extended >16 MiB token, over by definition) and the span's
+     * INNER span, so the two quotes add back on) and the span's
      * maximum nesting (the fused walk's depth cap is its own, not the
      * engine's max_depth — the caller falls back when exceeded) */
     struct {
@@ -490,7 +490,10 @@ static int yt_flow_classify_record(yep_ytape* t, const char* p, size_t open, siz
                     yeptris_tape_free(s);
                     memset(s, 0, sizeof(yeptris_json_tape));
                 }
-                if (yep_tape_walk_lenient_fused(p, len, open, s, 1, 0, 1) == YEPTRIS_OK) {
+                /* span_overflow is not read here: a refusal (incl. a
+                 * >= 16 MiB token the record cannot carry, #1819) is
+                 * "the general kernel" like any other */
+                if (yep_tape_walk_lenient_fused(p, len, open, s, 1, 0, 1, NULL) == YEPTRIS_OK) {
                     if (s->_srclen < len + 2) {
                         s->_srclen = len + 2; /* the reuse watermark */
                     }
@@ -851,7 +854,10 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
  * scalar values, compact map items, anchored CONTAINER keys (the
  * first pair inside one rides a two-SCALAR form with content-typed
  * tag ids — capture before owning), doc markers/directives, empty
- * "key:" at EOF or mid-doc, undefined aliases, root sequences. */
+ * "key:" at EOF or mid-doc, undefined aliases, root sequences, a
+ * line at or past the span word's 24 bits (its spans would mask in
+ * yt_span_in; the sink's yt_span carries them through the pool form,
+ * issue #1819). */
 
 #define YT_FUSED_MAX_FRAMES 256
 #define YT_FUSED_ANCHORS 65536
@@ -1122,6 +1128,11 @@ static size_t yt_flat_run(yep_ytape* t, const char* p, size_t pos, size_t len, u
         if (!stop_set) {
             stop = end;
         }
+        if (end >= 0x1000000u) {
+            return pos; /* a line at or past the span word's 24 bits: the full arms bail
+                         * too, and the engine route's recorder carries the pool form
+                         * (#1819 — yt_span_in would mask the length) */
+        }
         uint32_t le = (uint32_t)(pos + end);
         uint32_t li = (uint32_t)(pos + ind);
         uint32_t ls = (uint32_t)(pos + stop);
@@ -1321,6 +1332,13 @@ static int yt_f_run(yt_fused* F) {
         }
         if (!stop_set) {
             stop = end;
+        }
+        if (end >= 0x1000000u) {
+            return 1; /* a line at or past the span word's 24 bits (yt_span_in would
+                       * mask the length; every input-relative span this loop records
+                       * sits inside one line — keys are <= 1024 by law, block-scalar
+                       * content rides the pool form with 32 bits): the engine route's
+                       * recorder carries such a span through YTP_SPAN_POOL (#1819) */
         }
         uint32_t line_end = (uint32_t)(pos + end);
         uint32_t line_indent = (uint32_t)(pos + indent);

@@ -47,12 +47,20 @@ enum {
 };
 
 /* The interleaved record (TODO.max-perf/07): one 8-byte store per
- * token instead of three column stores. Layout: off:u32 | len:u23 |
- * kind:u8 — a span longer than 0xFEFFFF bytes carries len == 0xFFFFFF
- * with the true length stored as a CONT-terminated extension record
- * (kind YEP_T_CONT; unreachable for <16 MiB tokens). The columns
- * stay the compatibility ABI: yeptris_tape_columns materializes them
- * lazily from the records on first touch. */
+ * token instead of three column stores. Layout: off:u32 | len:u24 |
+ * kind:u8. The columns stay the compatibility ABI:
+ * yeptris_tape_columns materializes them lazily from the records on
+ * first touch. */
+/* The record route's span ceiling (issue #1819): the len field is 24
+ * bits, so a token whose span is at or past 0x1000000 (16 MiB) cannot
+ * ride a record. The record walk REFUSES it — never a masked length —
+ * and the 32-bit span rides the columns route instead: the strict
+ * face's own columns walk, which the lenient face hands off to exactly
+ * as it does for non-ASCII input; yeptris_parse_json falls to its
+ * eager DOM build. Every record a tape carries therefore fits its
+ * field by construction. YEP_T_CONT (the extension record the format
+ * reserved for long spans) is reserved and NEVER produced — wiring it
+ * is a record-format change across every record consumer. */
 #define YEP_T_CONT 8 /* record-length extension (not a token kind) */
 typedef uint64_t yeptris_tape_rec;
 
@@ -99,7 +107,9 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape(const char* source, size_t len
  * the strict route accepts, the tapes are structurally identical
  * (spans and containers equal; NUM records carry the same bytes the
  * strict INT/FLOAT records carry). Non-ASCII inputs take the strict
- * route unchanged. */
+ * route unchanged — and so does a token at or past the record's
+ * 24-bit len field (16 MiB): the record walk refuses it and the
+ * strict face's columns route carries the span (issue #1819). */
 YEPTRIS_API YeptrisStatus yeptris_parse_json_tape_lenient(const char* source, size_t len,
                                                           yeptris_json_tape* tape);
 

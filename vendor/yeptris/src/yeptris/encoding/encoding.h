@@ -44,6 +44,16 @@ size_t yep_bom_sniff(const unsigned char* p, size_t len, yep_encoding* out);
  * the offset of the first offending byte (err_pos may be NULL). */
 int yep_utf8_validate(const unsigned char* p, size_t len, size_t* err_pos);
 
+/* The span face of the same well-formedness check (#1818): a JSON string
+ * content (or its tail from the first non-ASCII byte) validated in place
+ * by the walk that delimited it. The span must begin on a sequence
+ * boundary — an ASCII byte or a sequence's lead byte — which a string
+ * content guarantees at its first non-ASCII byte (everything before it is
+ * ASCII, and the closing quote is ASCII, so no valid sequence crosses
+ * either end). Verdict-only: no err_pos (the authoritative walk re-runs
+ * on the reject route). The rules are yep_utf8_validate's, one DFA. */
+int yep_utf8_validate_span(const unsigned char* p, size_t len);
+
 /* Well-formed UTF-8 AND the YAML 1.2 c-printable charset: raw C0
  * controls except TAB/LF/CR, DEL, C1 except NEL, U+FFFE/U+FFFF are
  * rejected (charset SSOT — encoding/ is the only place that decides). */

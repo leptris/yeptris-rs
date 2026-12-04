@@ -13,18 +13,25 @@
 #include <yeptris/parse.h>
 #include <yeptris/tape.h>
 
-/* tape.c (was tape_walk_lnt_fused) */
-int yep_tape_long_simple_key(const yeptris_json_tape* t);
-
-YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
-                                          yeptris_json_tape* t, int strict_nums, int clean_only,
-                                          int reuse_block);
-
-/* parse.c (#378 slice 1): the YAML parse carrying the packed record
- * tape — the tree materializes on first access (yep_doc_dom). */
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* tape.c (was tape_walk_lnt_fused) */
+int yep_tape_long_simple_key(const yeptris_json_tape* t);
+
+/* span_overflow (may be NULL): set to 1 when the walk refused a token
+ * whose span cannot ride the record's 24-bit len field (>= 16 MiB,
+ * issue #1819 — never a masked length); the status is then PARSE like
+ * any other refusal, and the caller's fallback carries the 32-bit span
+ * (parse_json: the eager DOM; the lenient tape face: the columns route;
+ * the flow classifier: the general kernel). */
+YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
+                                          yeptris_json_tape* t, int strict_nums, int clean_only,
+                                          int reuse_block, int* span_overflow);
+
+/* parse.c (#378 slice 1): the YAML parse carrying the packed record
+ * tape — the tree materializes on first access (yep_doc_dom). */
 YeptrisDocument yeptris_parse_ytape_ex(const char* buf, size_t len, const YeptrisParseOptions* opts,
                                        YeptrisStatus* status);
 

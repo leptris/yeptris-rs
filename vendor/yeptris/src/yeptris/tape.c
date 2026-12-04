@@ -706,6 +706,15 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
     if (s->_long_key_known) {
         return s->_long_key; /* settled during the lenient walk */
     }
+    /* the columns are the one representation valid on every route: the
+     * record-primary tapes materialize them here (a no-op when built
+     * column-primary — the lenient face's >= 16 MiB hand-off to the
+     * strict face lands exactly there, and the law must not depend on
+     * which edition carried the spans, #1819) */
+    (void)yeptris_tape_columns((yeptris_json_tape*)s);
+    if (s->kinds == NULL) {
+        return 1; /* no columns: over by definition, the engine's law decides */
+    }
     struct {
         uint8_t map;
         uint8_t key_next;
@@ -714,8 +723,7 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
     st[0].map = 0;
     st[0].key_next = 0;
     for (uint32_t i = 1; i < s->count; i++) { /* recs[0] is the DOC */
-        uint64_t r = s->recs[i];
-        uint8_t kind = (uint8_t)(r & 0xFFu);
+        uint8_t kind = s->kinds[i];
         if (kind == YEP_T_MAP_OPEN || kind == YEP_T_SEQ_OPEN) {
             if (d >= 256) {
                 return 1; /* deeper than the scratch stack: over by
@@ -740,11 +748,9 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
             continue;
         }
         if (st[d].map && st[d].key_next == 0) {
-            uint32_t mlen = (uint32_t)(r >> 8) & 0xFFFFFFu;
+            uint32_t mlen = s->lens[i];
             if (kind == YEP_T_STR && mlen + 2u > 1024u &&
-                yep_simple_key_chars((const char*)s->_src + (size_t)((uint32_t)(r >> 32)), mlen) +
-                        2 >
-                    1024) {
+                yep_simple_key_chars((const char*)s->_src + s->offs[i], mlen) + 2 > 1024) {
                 /* the budget counts characters, not bytes (the round-108
                  * shrink: a 2-byte code point at byte delta 1025 is
                  * legal); _src rides the walk that produced the tape */
@@ -760,7 +766,10 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
 
 YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
                                           yeptris_json_tape* t, int strict_nums, int clean_only,
-                                          int reuse_block) {
+                                          int reuse_block, int* span_overflow) {
+    if (span_overflow != NULL) {
+        *span_overflow = 0;
+    }
     /* reuse_block: the caller owns the struct and zeroed it (the flow
      * recorder's scratch) — a prior walk's block may be reused through
      * the _srclen watermark. Consumer structs carry untrustworthy
@@ -872,6 +881,15 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
  * content (quote_scan never tests control bytes); the kernel runs only
  * when escapes appear — its grammar authority covers the escape rules
  * quote_scan skips. `after` names the post-member label. */
+/* The record's len field is 24 bits (tape.h): a span at or past
+ * 0x1000000 cannot be packed, and the old `len << 8` packed it anyway
+ * — the high bits spilled into off and the reader saw len & 0xFFFFFF
+ * (a 16 MiB string came back as "", status OK; issue #1819). The walk
+ * REFUSES such a span (loverflow — never a masked length); every caller
+ * owns a correct fallback: parse_json's eager DOM build, the lenient
+ * face's columns route, the flow classifier's general kernel. */
+#define YEP_REC_SPAN_MAX 0x1000000u
+
 #define LSTR_SCAN(after)                                                                           \
     do {                                                                                           \
         size_t j_ = i + 1;                                                                         \
@@ -952,6 +970,10 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
                         b_++;                                                                      \
                     }                                                                              \
                 }                                                                                  \
+                if ((size_t)(cl_ - j_) >= YEP_REC_SPAN_MAX) {                                      \
+                    goto loverflow; /* the SWAR arms above close within 32 bytes; only the         \
+                                     * scan arms can reach the record's len field (#1819) */       \
+                }                                                                                  \
                 recs[count] = ((uint64_t)((uint32_t)j_) << 32) |                                   \
                               ((uint64_t)((uint32_t)(cl_ - j_)) << 8) | (uint64_t)(YEP_T_STR);     \
                 count++;                                                                           \
@@ -975,6 +997,9 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
                         goto lreject;                                                              \
                     }                                                                              \
                 }                                                                                  \
+            }                                                                                      \
+            if ((size_t)(cl_ - at_ - 1) >= YEP_REC_SPAN_MAX) {                                     \
+                goto loverflow;                                                                    \
             }                                                                                      \
             recs[count] = ((uint64_t)((uint32_t)(at_ + 1)) << 32) |                                \
                           ((uint64_t)((uint32_t)(cl_ - at_ - 1)) << 8) | (uint64_t)(YEP_T_STR);    \
@@ -1084,6 +1109,9 @@ lmapval: {
             if (!ok) {
                 goto lreject;
             }
+        }
+        if ((size_t)(k - i) >= YEP_REC_SPAN_MAX) {
+            goto loverflow; /* a 16 MiB digit run is a valid number's grammar */
         }
         recs[count] =
             ((uint64_t)((uint32_t)i) << 32) | ((uint64_t)((uint32_t)(k - i)) << 8) |
@@ -1196,6 +1224,9 @@ lseqval: {
                 goto lreject;
             }
         }
+        if ((size_t)(k - i) >= YEP_REC_SPAN_MAX) {
+            goto loverflow; /* see the map arm */
+        }
         recs[count] =
             ((uint64_t)((uint32_t)i) << 32) | ((uint64_t)((uint32_t)(k - i)) << 8) |
             (uint64_t)(strict_nums ? ((digits_only && saw_digit) ? YEP_T_INT : YEP_T_FLOAT)
@@ -1270,6 +1301,7 @@ ldone:
 #undef LPUSH
 #undef LCLOSE
 #undef LSTR_SCAN
+#undef YEP_REC_SPAN_MAX
 
 {
     size_t tail = i;
@@ -1319,6 +1351,17 @@ ldone:
 lreject:
     yeptris_tape_free(t);
     return YEPTRIS_ERROR_PARSE;
+
+loverflow:
+    /* a span the record cannot carry (#1819): the same verdict as a
+     * reject for every caller that only branches on OK, with the cause
+     * reported through *span_overflow for the lenient face's columns
+     * fallback. No error message: each caller's fallback owns its own. */
+    yeptris_tape_free(t);
+    if (span_overflow != NULL) {
+        *span_overflow = 1;
+    }
+    return YEPTRIS_ERROR_PARSE;
 }
 
 #define LNUM_RUN                                                                                   \
@@ -1341,6 +1384,7 @@ lreject:
             saw_digit = 1;                                                                         \
         }                                                                                          \
     } while (0)
+
 static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size_t open,
                                                  yeptris_json_tape* t, int strict_nums,
                                                  int clean_only) {
@@ -1374,12 +1418,26 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
     kind[0] = top_kind;
 
     size_t i = open + 1;
-    /* clean_only (parse_json's route): tabs and non-ASCII bytes REJECT
-     * — the caller falls to the strict sequence, which owns the pinned
-     * error precedences those inputs carry (the tab reject, the UTF-8
-     * gate). This replaces the entry's full-input gate_scan +
-     * tab-memchr pre-passes: same routing by construction, zero scans
-     * before the walk. */
+    /* clean_only (parse_json's route): the walk enforces the clean-input
+     * guarantees ITSELF, so no pre-pass runs — TABS REJECT (the caller
+     * falls to the strict sequence, which owns the pinned error
+     * precedences those inputs carry), replacing the entry's full-input
+     * gate_scan + tab-memchr pre-passes: same routing by construction.
+     *
+     * Non-ASCII bytes are CONTENT, not a route (#1818): JSON's
+     * structural characters are all ASCII, so a byte >= 0x80 can only
+     * live inside a string (outside one it starts no token and the
+     * value/after dispatches reject it — a grammar reject, as before).
+     * The string arm VALIDATES those bytes in place (LSTR_SCAN: one
+     * yep_utf8_validate_span over the content from its first high byte
+     * — the encoding module's DFA, the charset SSOT) instead of
+     * rejecting the whole document to the three-pass strict sequence.
+     * An ill-formed string still REJECTS here and the strict sequence
+     * re-derives the pinned verdict byte for byte (grammar first, then
+     * the encoding error at yep_utf8_validate's byte) — only the fast
+     * route's ACCEPTANCE grows; every error verdict is unchanged. The
+     * records are the same (kind, content offset, raw length) whatever
+     * the content bytes are, so the two routes agree by construction. */
     int cl = clean_only;
     if (top_kind) {
         goto lmap1;
@@ -1454,7 +1512,19 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
  * close scan) settles longer no-escape spans, with a c0 sweep over the
  * content (quote_scan never tests control bytes); the kernel runs only
  * when escapes appear — its grammar authority covers the escape rules
- * quote_scan skips. `after` names the post-member label. */
+ * quote_scan skips. `after` names the post-member label.
+ *
+ * #1818: the rounds are the ASCII fast path and keep their exact tests
+ * (a high byte is still a reason for a round not to settle). What they
+ * cannot settle — a span past their 32 bytes, an escape or C0 in the
+ * window, or NON-ASCII content — settles in the quote_scan block below:
+ * the close scan, the c0 sweep (now also locating the content's first
+ * high byte) and ONE yep_utf8_validate_span from that byte to the
+ * close — the encoding module's DFA — instead of rejecting the whole
+ * document to the three-pass strict sequence. The rounds' tests stay
+ * byte-identical to the ASCII-only walk: the first cut moved the hi
+ * test in front of the ASCII accept and cost the ASCII document 21%
+ * (measured, the #1818 round). */
 #define LSTR_SCAN(after)                                                                           \
     do {                                                                                           \
         size_t j_ = i + 1;                                                                         \
@@ -1504,7 +1574,7 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
                         goto after;                                                                \
                     }                                                                              \
                     if ((qm_ | bm_ | c0_ | hi_) != 0) {                                            \
-                        break; /* escape, c0 or hi: kernel authority */                            \
+                        break; /* escape, c0 or hi: the quote_scan block settles */                \
                     }                                                                              \
                 }                                                                                  \
             }                                                                                      \
@@ -1515,6 +1585,7 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
             ptrdiff_t r_ = kk_->quote_scan(p + j_, len - j_, '"', &esc_);                          \
             if (r_ >= 0 && esc_ == 0) {                                                            \
                 size_t cl_ = j_ + (size_t)r_;                                                      \
+                size_t hb_ = 0; /* the content's first high byte (0 = none) */                     \
                 for (size_t b_ = j_; b_ < cl_;) {                                                  \
                     size_t room_ = cl_ - b_;                                                       \
                     if (room_ >= 8) {                                                              \
@@ -1522,19 +1593,33 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
                         memcpy(&v_, p + b_, 8);                                                    \
                         uint64_t bad_ =                                                            \
                             (v_ - 0x2020202020202020ull) & ~v_ & 0x8080808080808080ull;            \
-                        if (cl) {                                                                  \
-                            bad_ |= v_ & 0x8080808080808080ull;                                    \
-                        }                                                                          \
                         if (bad_) {                                                                \
                             goto lreject;                                                          \
                         }                                                                          \
+                        if (hb_ == 0) {                                                            \
+                            uint64_t hv_ = v_ & 0x8080808080808080ull;                             \
+                            if (hv_ != 0) {                                                        \
+                                hb_ = b_ + (size_t)yep_ctz64(hv_) / 8;                             \
+                            }                                                                      \
+                        }                                                                          \
                         b_ += 8;                                                                   \
                     } else {                                                                       \
-                        if ((unsigned char)p[b_] < 0x20 || (cl && (unsigned char)p[b_] >= 0x80)) { \
+                        unsigned char uc_ = (unsigned char)p[b_];                                  \
+                        if (uc_ < 0x20) {                                                          \
                             goto lreject;                                                          \
+                        }                                                                          \
+                        if (hb_ == 0 && uc_ >= 0x80) {                                             \
+                            hb_ = b_;                                                              \
                         }                                                                          \
                         b_++;                                                                      \
                     }                                                                              \
+                }                                                                                  \
+                /* ONE DFA pass from the first high byte to the close: all before it is ASCII (the \
+                 * START state is exact there) and the close quote is ASCII (no well-formed        \
+                 * sequence crosses it); ill-formed content rejects to the strict sequence */      \
+                if (hb_ != 0 &&                                                                    \
+                    !yep_utf8_validate_span((const unsigned char*)p + hb_, cl_ - hb_)) {           \
+                    goto lreject;                                                                  \
                 }                                                                                  \
                 kinds[count] = (uint8_t)YEP_T_STR;                                                 \
                 offs[count] = (uint32_t)(j_);                                                      \
@@ -1551,15 +1636,11 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
             if (!yep_json_string(p, len, &i, &cl_, &esc_)) {                                       \
                 goto lreject;                                                                      \
             }                                                                                      \
-            if (cl) { /* escaped strings skip the sweeps above: the                                \
-                       * clean route still owes the strict sequence's                              \
-                       * byte guarantees over the content */                                       \
-                for (size_t b_ = at_ + 1; b_ < cl_; b_++) {                                        \
-                    unsigned char uc_ = (unsigned char)p[b_];                                      \
-                    if (uc_ < 0x20 || uc_ >= 0x80) {                                               \
-                        goto lreject;                                                              \
-                    }                                                                              \
-                }                                                                                  \
+            /* the kernel settled escapes and raw C0; the encoding fact over                       \
+             * the raw content (escapes are ASCII bytes) validates from the                        \
+             * content start — a sequence boundary */                                            \
+            if (cl && !yep_utf8_validate_span((const unsigned char*)p + at_ + 1, cl_ - at_ - 1)) { \
+                goto lreject;                                                                      \
             }                                                                                      \
             kinds[count] = (uint8_t)YEP_T_STR;                                                     \
             offs[count] = (uint32_t)((at_ + 1));                                                   \
@@ -2131,7 +2212,18 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape_lenient(const char* source, si
          * 1.65x, json-users 2.2x — the ledger's #85 scoping), and
          * this exact call already carried the route's verdicts as the
          * escape/C0 fallback, so acceptance is unchanged. */
-        int rc = yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0);
+        int overflow = 0;
+        int rc = yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0, &overflow);
+        if (overflow) {
+            /* a token at or past the record's 24-bit len field (16 MiB):
+             * the record route refused it rather than mask it (#1819) —
+             * the strict face's columns route carries the 32-bit span,
+             * the same hand-off the non-ASCII route above makes. A
+             * tab-carrying document is then the strict face's to reject:
+             * a refusal, never a short span. The simple-key law below
+             * still reads the verdict off the columns. */
+            rc = yeptris_parse_json_tape(source, len, tape);
+        }
         if (rc != YEPTRIS_OK) {
             return rc;
         }
@@ -2230,9 +2322,13 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape(const char* source, size_t len
 
     /* #474: the entry's full-input gate_scan pre-pass moves to the
      * reject path (the #342/#81 law on parse_json, now here): the
-     * columns-primary fused walk runs clean_only — tabs and non-ASCII
-     * bytes REJECT inline — so on accepted documents the NEON gate
-     * scan (the profile's 5% lane) never runs. A walk reject re-gates:
+     * columns-primary fused walk runs with tabs REJECTED inline — so on
+     * accepted documents the NEON gate scan (the profile's 5% lane)
+     * never runs. #1818: non-ASCII string content no longer rejects —
+     * the walk validates it in place (one DFA pass per non-ASCII
+     * string; the records are charset-independent) — so a mostly-ASCII
+     * document with a few wide runs stays on the one-pass walk instead
+     * of paying the three-pass sequence below. A walk reject re-gates:
      * the record walk and the encoding-owed decision read `gated` only
      * when actually taken, and every error precedence below is
      * unchanged (the validating sequence consumes the same bit). */
@@ -2277,9 +2373,10 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape(const char* source, size_t len
         }
 #endif
         /* the record walk — the DOM route's exact call and flags
-         * (strict numbers at record time). Non-ASCII documents stay
-         * out of it: the gate above keeps today's routing, where the
-         * validated lenient walk below owns them. */
+         * (strict numbers at record time). Gate-dirty documents stay
+         * out of it (tabs, ill-formed UTF-8 — the #1818 walk validated
+         * the well-formed ones itself): the gate above keeps today's
+         * routing, where the validating sequence below owns them. */
         YeptrisStatus st = tape_walk(source, len, off, tape, 1);
         if (st != YEPTRIS_ERROR_PARSE) {
             return st; /* OK or MEMORY; a reject falls through */

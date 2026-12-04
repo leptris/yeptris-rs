@@ -178,7 +178,10 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
                 st = YEPTRIS_ERROR_MEMORY;
                 goto jfail;
             }
-            if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0) == YEPTRIS_OK &&
+            /* span_overflow is not read here: ANY refusal falls to the
+             * strict sequence below, whose eager DOM build carries the
+             * 32-bit span a >= 16 MiB token needs (#1819) */
+            if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL) == YEPTRIS_OK &&
                 !yep_tape_long_simple_key(t)) {
                 /* strict_nums=1: the arms validated the numbers at
                  * record time — the settle pass is gone (the profile's

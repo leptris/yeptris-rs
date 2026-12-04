@@ -203,7 +203,30 @@ int yep_scan_dq_forced(const char* p, uint32_t len) {
     return 0;
 }
 
+/* The JSON string fact: a span is clean when no byte needs a JSON escape
+ * — a control byte (< 0x20), the quote, the backslash. Byte-at-a-time
+ * was the #1815 tape walk's second-largest lane (19% of the hot write:
+ * once per string per serialize) and the materializer pays the same
+ * call once per node. The word loop carries the three SWAR tests the
+ * tape's string arm already proved (tape.c LSTR_SCAN): haszero over the
+ * XOR with the byte sought, and the hasless form for the control bytes.
+ * Every 8-B load sits inside [p, p + len): the loop runs only while 8
+ * bytes remain; the tail keeps the byte loop. */
 int yep_scan_json_clean(const char* p, uint32_t len) {
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t q = w ^ 0x2222222222222222ull;           /* '"' */
+        uint64_t b = w ^ 0x5c5c5c5c5c5c5c5cull;           /* '\\' */
+        uint64_t ctrl = (w - 0x2020202020202020ull) & ~w; /* a byte < 0x20 */
+        uint64_t hit =
+            ((q - 0x0101010101010101ull) & ~q) | ((b - 0x0101010101010101ull) & ~b) | ctrl;
+        if (hit & 0x8080808080808080ull) {
+            return 0;
+        }
+        p += 8;
+        len -= 8;
+    }
     for (uint32_t k = 0; k < len; k++) {
         unsigned char c = (unsigned char)p[k];
         if (c < 0x20 || c == '"' || c == '\\') {
