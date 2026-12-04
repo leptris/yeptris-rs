@@ -12,6 +12,19 @@
 
 #define YEP_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
+/* The out-of-line switch for a helper a hot loop calls on its COLD arm
+ * only: inlined, the helper's body lands in every caller expansion and
+ * spills the hot path's registers (the writer's #1490 lesson; the tape
+ * walk's #1818 UTF-8 span validator). MSVC has no GNU attributes —
+ * __declspec(noinline) is the same switch. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define YEP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define YEP_NOINLINE __attribute__((noinline))
+#else
+#define YEP_NOINLINE
+#endif
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 static inline unsigned yep_popcount32(uint32_t v) {

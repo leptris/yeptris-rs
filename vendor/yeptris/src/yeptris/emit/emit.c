@@ -337,11 +337,15 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
  * buffer; the dry exact-sizing pass priced the compact lane ~2x
  * (the #352 slice-2 pattern). The estimate starts at the input size
  * (+64) and doubles on demand; shrink-to-fit at the end. Owns the
- * emitter's canon_names cleanup. */
-static char* yep_json_run_growable(yep_emitter* em, size_t* len) {
+ * emitter's canon_names cleanup. `tape` selects the flat-tape walk
+ * (#1815: an un-materialized lazy document — est_len is then the tape's
+ * source length); NULL runs the dnode walk. */
+static char* yep_json_run_growable(yep_emitter* em, size_t* len, size_t est_len,
+                                   const yeptris_json_tape* tape, int* declined) {
+    *declined = 0;
     /* raw malloc ON PURPOSE (#904 item 3): the buffer is RETURNED —
      * the host's free() owns it (emit.h), system allocator only */
-    size_t est = em->doc->dom->input_len + 64;
+    size_t est = est_len + 64;
     if (est < 256) {
         est = 256;
     }
@@ -355,9 +359,24 @@ static char* yep_json_run_growable(yep_emitter* em, size_t* len) {
     em->w.p = out;
     em->w.cap = est;
     em->w.grow = 1;
-    size_t wrote = yep_emit_run(em, 0);
-    em->w.grow = 0;
-    out = em->w.p; /* wr_grow reallocs through w->p — the local is stale */
+    size_t wrote;
+    if (tape != NULL) {
+        wrote = yep_emit_json_tape(em, tape, declined);
+        em->w.grow = 0;
+        if (*declined) {
+            /* not this route's tape shape: the bytes so far are this
+             * route's own buffer — drop it; the caller materializes */
+            free(em->w.p);
+            em->w.p = NULL;
+            em->w.len = 0;
+            return NULL;
+        }
+    } else {
+        wrote = yep_emit_run(em, 0);
+        em->w.grow = 0;
+    }
+    /* wr_grow reallocs through w->p — the local is stale */
+    out = em->w.p;
     if (em->w.oom || em->w.unserializable) {
         free(out);
         if (em->canon_names.sys != NULL) {
@@ -381,47 +400,101 @@ static char* yep_json_run_growable(yep_emitter* em, size_t* len) {
     return out;
 }
 
+/* The non-pretty JSON lanes' writer init (serialize_json, serialize_json_ex
+ * and the json-c compact form share every field but json_compact): one
+ * site, so the zero-every-field law has one place to hold. The three
+ * fields the dnode walk reads from the materialized tree (sv_input,
+ * sv_arena, resolver) are set by yep_json_emitter_bind once the DOM
+ * exists — the flat-tape route never reads them. */
+static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, int compact) {
+    em->doc = doc;
+    em->w.sc_dec = NULL;
+    em->w.sc_i = 0;
+    em->w.cap = 0;
+    em->w.grow = 0;
+    em->w.oom = 0;
+    em->w.bounded = 0;
+    em->w.p = NULL;
+    em->w.last = 0;
+    em->w.force_flow = 0;
+    em->w.in_flow = 0;
+    em->w.flow_item = 0;
+    em->w.unserializable = 0;
+    em->w.canonical = 0;
+    em->w.explicit_doc_start = 0; /* JSON output carries no --- */
+    em->w.json = 1;
+    em->w.json_compact = compact ? 1 : 0;
+    em->w.json_pretty = 0;
+    em->w.pretty_depth = 0;
+    em->w.best_width = 0; /* JSON: no folding (single-line output) */
+    em->w.indent = 2;
+    em->w.block_fold = 0;
+    em->w.col = 0;
+    em->w.sv_input = NULL;
+    em->w.sv_arena = NULL;
+    em->w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em->w.resolver = NULL;
+    em->w.sink = NULL;
+    em->w.watermark = 0;
+    em->w.sink_aborted = 0;
+    em->w.flushed = 0;
+    memset(&em->canon_names, 0, sizeof(em->canon_names));
+}
+
+static void yep_json_emitter_bind(yep_emitter* em, const yep_dom* dom) {
+    em->w.sv_input = dom->input_base;
+    em->w.sv_arena = dom->str;
+    em->w.resolver = dom->resolver;
+}
+
+/* #1815: the un-materialized lazy JSON document takes the flat-tape
+ * write — the tree is never built for a serialize. The decision rides
+ * the document's lazy_mu: a concurrent first tree access frees the tape
+ * under yep_doc_dom, so the tape read must own the lock (the walk leaves
+ * the tape intact for a later materialization). Returns 1 when the route
+ * answered (*out is the result, NULL on memory failure); 0 when it
+ * declined — the caller materializes and takes the dnode walk, as every
+ * tree consumer does. */
+static int yep_json_tape_route(yeptris_document* doc, yep_emitter* em, size_t* len, char** out) {
+    int answered = 0;
+    *out = NULL;
+    yep_mutex_lock(&doc->lazy_mu);
+    if (doc->dom == NULL && doc->lazy_tape != NULL && doc->lazy_kind == 0) {
+        const yeptris_json_tape* t = (const yeptris_json_tape*)doc->lazy_tape;
+        int declined = 0;
+        *out = yep_json_run_growable(em, len, t->_srclen, t, &declined);
+        answered = !declined;
+    }
+    yep_mutex_unlock(&doc->lazy_mu);
+    return answered;
+}
+
+/* The non-pretty JSON lanes' shared body: the tape route first (the
+ * unlocked probe skips the mutex on the materialized path; the
+ * lock-protected re-check inside is authoritative), then the materialized
+ * dnode walk. */
+static char* yep_serialize_json_lane(yeptris_document* doc, size_t* len, int compact) {
+    yep_emitter em;
+    yep_json_emitter_init(&em, doc, compact);
+    if (doc->dom == NULL) {
+        char* out;
+        if (yep_json_tape_route(doc, &em, len, &out)) {
+            return out;
+        }
+    }
+    if (yep_doc_dom(doc) == NULL) { /* #342 lazy */
+        return NULL;
+    }
+    yep_json_emitter_bind(&em, doc->dom);
+    int declined = 0;
+    return yep_json_run_growable(&em, len, doc->dom->input_len, NULL, &declined);
+}
+
 YEPTRIS_API char* yeptris_serialize_json(YeptrisDocument handle, size_t* len) {
     if (handle == NULL) {
         return NULL;
     }
-    yep_emitter em;
-    em.w.sc_dec = NULL;
-    em.w.sc_i = 0;
-    em.w.cap = 0;
-    em.w.grow = 0;
-    em.w.oom = 0;
-    em.w.bounded = 0;
-    em.doc = (const yeptris_document*)handle;
-    if (yep_doc_dom((yeptris_document*)handle) == NULL) { /* #342 lazy */
-        return NULL;
-    }
-    em.w.p = NULL;
-    em.w.last = 0;
-    em.w.force_flow = 0;
-    em.w.in_flow = 0;
-    em.w.flow_item = 0;
-    em.w.unserializable = 0;
-    em.w.canonical = 0;
-    em.w.explicit_doc_start = 0; /* JSON output carries no --- */
-    em.w.json = 1;
-    em.w.json_compact = 0;
-    em.w.json_pretty = 0;
-    em.w.pretty_depth = 0;
-    em.w.best_width = 0; /* JSON: no folding (single-line output) */
-    em.w.indent = 2;
-    em.w.block_fold = 0;
-    em.w.col = 0;
-    em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
-    em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
-    em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
-    em.w.resolver = handle ? ((const yeptris_document*)handle)->dom->resolver : NULL;
-    em.w.sink = NULL;
-    em.w.watermark = 0;
-    em.w.sink_aborted = 0;
-    em.w.flushed = 0;
-    memset(&em.canon_names, 0, sizeof(em.canon_names));
-    return yep_json_run_growable(&em, len);
+    return yep_serialize_json_lane((yeptris_document*)handle, len, 0);
 }
 
 YEPTRIS_API char* yeptris_serialize_json_ex(YeptrisDocument handle, size_t* len, int compact) {
@@ -431,43 +504,7 @@ YEPTRIS_API char* yeptris_serialize_json_ex(YeptrisDocument handle, size_t* len,
     if (handle == NULL) {
         return NULL;
     }
-    yep_emitter em;
-    em.w.sc_dec = NULL;
-    em.w.sc_i = 0;
-    em.w.cap = 0;
-    em.w.grow = 0;
-    em.w.oom = 0;
-    em.w.bounded = 0;
-    em.doc = (const yeptris_document*)handle;
-    if (yep_doc_dom((yeptris_document*)handle) == NULL) { /* #342 lazy */
-        return NULL;
-    }
-    em.w.p = NULL;
-    em.w.last = 0;
-    em.w.force_flow = 0;
-    em.w.in_flow = 0;
-    em.w.flow_item = 0;
-    em.w.unserializable = 0;
-    em.w.canonical = 0;
-    em.w.explicit_doc_start = 0; /* JSON output carries no --- */
-    em.w.json = 1;
-    em.w.json_compact = compact ? 1 : 0;
-    em.w.json_pretty = 0;
-    em.w.pretty_depth = 0;
-    em.w.best_width = 0; /* JSON: no folding (single-line output) */
-    em.w.indent = 2;
-    em.w.block_fold = 0;
-    em.w.col = 0;
-    em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
-    em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
-    em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
-    em.w.resolver = handle ? ((const yeptris_document*)handle)->dom->resolver : NULL;
-    em.w.sink = NULL;
-    em.w.watermark = 0;
-    em.w.sink_aborted = 0;
-    em.w.flushed = 0;
-    memset(&em.canon_names, 0, sizeof(em.canon_names));
-    return yep_json_run_growable(&em, len);
+    return yep_serialize_json_lane((yeptris_document*)handle, len, compact);
 }
 
 YEPTRIS_API char* yeptris_serialize_json_pretty(YeptrisDocument handle, size_t* len,
@@ -482,40 +519,10 @@ char* yep_serialize_json_compact(const yeptris_document* doc, size_t* len) {
     if (doc == NULL) {
         return NULL;
     }
-    yep_emitter em;
-    em.w.sc_dec = NULL;
-    em.w.sc_i = 0;
-    em.w.cap = 0;
-    em.w.grow = 0;
-    em.w.oom = 0;
-    em.w.bounded = 0;
-    em.doc = doc;
-    em.w.p = NULL;
-    em.w.last = 0;
-    em.w.force_flow = 0;
-    em.w.in_flow = 0;
-    em.w.flow_item = 0;
-    em.w.unserializable = 0;
-    em.w.canonical = 0;
-    em.w.explicit_doc_start = 0; /* JSON output carries no --- */
-    em.w.json = 1;
-    em.w.json_compact = 1;
-    em.w.json_pretty = 0;
-    em.w.pretty_depth = 0;
-    em.w.best_width = 0;
-    em.w.indent = 2;
-    em.w.block_fold = 0;
-    em.w.col = 0;
-    em.w.sv_input = doc->dom->input_base;
-    em.w.sv_arena = doc->dom->str;
-    em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
-    em.w.resolver = doc->dom->resolver;
-    em.w.sink = NULL;
-    em.w.watermark = 0;
-    em.w.sink_aborted = 0;
-    em.w.flushed = 0;
-    memset(&em.canon_names, 0, sizeof(em.canon_names));
-    return yep_json_run_growable(&em, len);
+    /* the materialization lock is the document's own; the lazy route
+     * leaves the document exactly as the caller handed it over (the
+     * const view stays true outside the lock-protected probe) */
+    return yep_serialize_json_lane((yeptris_document*)doc, len, 1);
 }
 
 char* yep_serialize_json_pretty(const yeptris_document* doc, size_t* len) {

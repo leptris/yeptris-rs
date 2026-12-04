@@ -535,6 +535,18 @@ int yep_utf8_validate(const unsigned char* p, size_t len, size_t* err_pos) {
     return validate(p, len, err_pos, 0);
 }
 
+/* The span face (#1818): verdict-only, out of line on purpose — the tape
+ * walk's string arm reaches it for non-ASCII strings alone (its quote_scan
+ * block and its escaped-string arm); inlined under LTO the DFA would land
+ * in every LSTR_SCAN expansion of the hot walk for a branch the ASCII
+ * document never takes. */
+YEP_NOINLINE int yep_utf8_validate_span(const unsigned char* p, size_t len) {
+    if (p == NULL && len != 0) {
+        return 0;
+    }
+    return validate_wellformed(p, len);
+}
+
 int yep_printable_validate(const unsigned char* p, size_t len, size_t* err_pos) {
     return validate(p, len, err_pos, 1);
 }

@@ -123,7 +123,7 @@ static void WR_NOINLINE wr_col_update_mb(yep_writer* w, const char* p, uint32_t 
 
 void wr_reserve(yep_writer* w, size_t need);
 
-static void wr_grow(yep_writer* w, size_t need) {
+void wr_grow(yep_writer* w, size_t need) {
     if (w->oom || w->p == NULL) {
         w->oom = w->p == NULL;
         return;
@@ -750,8 +750,10 @@ void emit_dq_json(yep_writer* w, const char* p, uint32_t n) {
  * route declines when the whole token cannot fit the window — the
  * general loop chunks it safely (the block specialist's decline law).
  * The trust-the-count routes (grow=0, cap==0) keep wr_put's exact
- * write contract: memcpy at p+len with no capacity reasoning. */
-static void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n) {
+ * write contract: memcpy at p+len with no capacity reasoning. Shared
+ * with the flat-tape JSON write (#1815: the same raw write, same
+ * reservation law — one engine). */
+void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n) {
     size_t total = (size_t)n + 2;
     w->last = '"';
     if (!w->skip_col) {
@@ -2173,13 +2175,11 @@ static int json_pair_value_ok(const yep_dnode* n) {
  * memcpy; longer ones ride the same piecewise writes. The
  * fixed-window streaming route never assembles past the window — the
  * piecewise arm declines per piece like emit_dq_json_raw does. */
-static int json_pair_value_token(yep_writer* w, const yep_dnode* vn, char* numbuf, const char** tp,
-                                 uint32_t* tl, int* quoted) {
-    yep_view vv = wv(w, vn->value);
-    const char* p = vv.p;
-    uint32_t len = vv.len;
+int json_typed_token(yep_writer* w, uint8_t tag, const char* p, uint32_t len, char* numbuf,
+                     const char** tp, uint32_t* tl, int* quoted) {
+    (void)w;
     *quoted = 0;
-    switch (vn->tag_id) {
+    switch (tag) {
     case YEPTRIS_TAG_NULL:
         *tp = "null";
         *tl = 4;
@@ -2228,6 +2228,13 @@ static int json_pair_value_token(yep_writer* w, const yep_dnode* vn, char* numbu
     default:
         return 0;
     }
+}
+
+/* The dnode face of json_typed_token: the DOM walk's value node. */
+static int json_pair_value_token(yep_writer* w, const yep_dnode* vn, char* numbuf, const char** tp,
+                                 uint32_t* tl, int* quoted) {
+    yep_view vv = wv(w, vn->value);
+    return json_typed_token(w, vn->tag_id, vv.p, vv.len, numbuf, tp, tl, quoted);
 }
 
 /* Returns 1 = wrote (dry counts too), 0 = declined (no bytes

@@ -64,6 +64,7 @@ set(YEPTRIS_SOURCES
     yeptris/visit/dom_visit.c
     yeptris/emit/style.c
     yeptris/emit/writer.c
+    yeptris/emit/tape_json.c
     yeptris/emit/emit.c
     yeptris/emit/float/print.c
     yeptris/emit/float/dragon.c

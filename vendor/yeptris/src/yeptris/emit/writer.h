@@ -111,9 +111,32 @@ size_t yep_emit_run(yep_emitter* em, int dry);
  * Internal: never in a public header. */
 void wr_col_update(yep_writer* w, const char* p, uint32_t n);
 void wr_reserve(yep_writer* w, size_t need);
+void wr_grow(yep_writer* w, size_t need);
 void wr_put(yep_writer* w, const char* p, uint32_t n);
 void wr_byte(yep_writer* w, char c);
 void emit_dq_json(yep_writer* w, const char* p, uint32_t n);
+void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n);
+
+/* The typed-token resolver the JSON write lanes share (#739 cut 4's
+ * resolve-before-write contract): the spelling a (tag, span) pair takes
+ * in JSON — null/true/false, a JSON-number int's source text, a float
+ * through the SAME strtod truncation bound and d2s the general arm uses
+ * (quoted when the float word is inf/nan). Returns 1 with the token
+ * (*tp, *tl, *quoted), 0 = decline (the caller quotes the span through
+ * the general arm). The dnode walk and the flat-tape walk (#1815) both
+ * route through here, so the bytes cannot drift between them. */
+int json_typed_token(yep_writer* w, uint8_t tag, const char* p, uint32_t len, char* numbuf,
+                     const char** tp, uint32_t* tl, int* quoted);
+
+/* The flat-tape JSON write (tape_json.c, #1815): one linear pass over
+ * an un-materialized document's records — the lazy route's tree is
+ * never built. Byte-identical to the dnode walk over the DOM
+ * dom_from_tape would build. Returns the byte count (the writer's
+ * oom flag reports failure); *declined = 1 when the tape is not this
+ * route's shape (a column-primary/legacy tape, a CONT record, a depth
+ * past the stack) and the caller must materialize and take the dnode
+ * walk. */
+size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* declined);
 
 /* Compact single-line JSON (internal entries for the json-c compat
  * layer's to_json_string forms). pretty selects json-c's
