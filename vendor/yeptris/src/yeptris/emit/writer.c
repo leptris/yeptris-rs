@@ -270,10 +270,51 @@ void wr_byte(yep_writer* w, char c) {
     w->p[w->len++] = c;
 }
 
+/* The block indent (#1846): `depth` spaces. Byte-at-a-time through
+ * wr_byte paid the per-byte bookkeeping (last, the column, the dry
+ * switch, the reservation) once per SPACE — on deep-nesting documents the
+ * indent is most of the output (depth 40 = 80 spaces per line), and the
+ * walk priced as a per-byte loop what is one memset. Batched, the bytes
+ * and the bookkeeping are exactly the loop's: last = ' ', the column
+ * grows by depth (an ASCII byte adds one everywhere the loop did), the
+ * dry pass counts, the wet pass takes ONE reservation for the whole run
+ * (wr_reserve refills to the remaining capacity, so the loop's per-byte
+ * refill fired at most once inside a run anyway). The fixed-window
+ * STREAMING route keeps the loop: its per-byte refill is the flush point
+ * (wr_reserve -> wr_maybe_flush), and a run wider than the window must
+ * cut where the loop cut. */
 static void wr_indent(yep_writer* w, int depth) {
-    for (int i = 0; i < depth; i++) {
-        wr_byte(w, ' ');
+    if (depth <= 0) {
+        return;
     }
+    if (w->sink != NULL && !w->grow && !w->bounded && w->cap > 0) {
+        for (int i = 0; i < depth; i++) {
+            wr_byte(w, ' '); /* the streaming route: its flush law is per byte */
+        }
+        return;
+    }
+    w->last = ' ';
+    if (!w->skip_col) {
+        w->col += depth;
+    }
+    if (w->dry) {
+        w->len += (size_t)depth;
+        return;
+    }
+    if (w->reserve < (size_t)depth) {
+        wr_reserve(w, (size_t)depth);
+        if (w->oom) {
+            w->len += (size_t)depth; /* keep counting: the caller fails on oom */
+            return;
+        }
+    }
+    if ((size_t)depth <= w->reserve) {
+        w->reserve -= (size_t)depth;
+    } else {
+        w->reserve = 0; /* grow=0 routes keep it at 0: per-call trust */
+    }
+    memset(w->p + w->len, ' ', (size_t)depth);
+    w->len += (size_t)depth;
 }
 
 /* json_pretty's per-depth indent: the default two spaces per level,
@@ -288,11 +329,62 @@ static void wr_pretty_indent(yep_writer* w, int depth) {
     }
 }
 
+/* The DQ clean run (#1846): the count of leading bytes emit_dq copies
+ * raw — everything its last accept takes (>= 0x20, not '"', not '\\',
+ * not DEL) that none of its escape arms can lead (not C2/E2/EF). Eight
+ * bytes a step: the control-byte borrow test plus one zero-detect per
+ * attention byte. The loop then decides exactly the byte the scan
+ * stopped on, through its original arms — the skipped bytes all took
+ * its clean arm (run++, i++) and nothing else. OUT OF LINE like every
+ * other SWAR helper in this file (the wr_span_ascii law): the word loop
+ * must not widen a hot caller's frame — the walks that never quote sit
+ * next to this code in the inlined emit body. */
+static uint32_t WR_NOINLINE wr_dq_clean_run(const char* p, uint32_t n) {
+    const uint64_t ONES = 0x0101010101010101ull;
+    uint32_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        uint64_t hit = (w - ONES * 0x20u) & ~w; /* a byte < 0x20 */
+        hit |= yep_swar_eq8(w, ONES * '"');     /* the splat: eq8 compares a byte */
+        hit |= yep_swar_eq8(w, ONES * '\\');
+        hit |= yep_swar_eq8(w, ONES * 0x7fu);
+        hit |= yep_swar_eq8(w, ONES * 0xc2u);
+        hit |= yep_swar_eq8(w, ONES * 0xe2u);
+        hit |= yep_swar_eq8(w, ONES * 0xefu);
+        hit &= YEP_SWAR_FLAGS;
+        if (hit) {
+            return i + (uint32_t)(yep_ctz64(hit) >> 3);
+        }
+        i += 8;
+    }
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x20 || c == '"' || c == '\\' || c == 0x7f || c == 0xc2 || c == 0xe2 || c == 0xef) {
+            break;
+        }
+    }
+    return i;
+}
+
 static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
     wr_byte(w, '"');
     uint32_t run = 0;
     for (uint32_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)p[i];
+        if (c >= 0x20 && c != '"' && c != '\\' && c != 0x7f && c != 0xc2 && c != 0xe2 &&
+            c != 0xef) {
+            if (n - i < 16) {
+                run++; /* under two words the scan's setup costs more than its loop */
+                continue;
+            }
+            /* the clean run: a plain sentence paid seven compares per
+             * byte (11% of the scalar-heavy hot write's samples) */
+            uint32_t k = wr_dq_clean_run(p + i, n - i);
+            run += k;
+            i += k - 1; /* the loop's increment takes the last byte */
+            continue;
+        }
         /* U+0085 (NEL) is a BREAK in YAML: raw it would fold on
          * re-parse. Escape it ('\N' replaces the exact UTF-8 pair, so
          * lengths stay equal). The nightly's fuzz_roundtrip
@@ -503,10 +595,29 @@ static void wr_fold_break(yep_writer* w, int fold_col) {
  * one gated body made every caller's frame pay for both loops and the
  * auto-vectorizer's prologue spills (the -6% the lanes caught). On a
  * pure span of a dirty document the dispatch still gates per span
- * (wr_span_ascii) and keeps the byte walk. */
+ * (wr_span_ascii) and keeps the byte walk.
+ *
+ * THE WIDTH SKIP (#1846): between folds the live column is fixed and the
+ * pending run counts every byte since the last fold, so the fold's own
+ * price test — col + run > best_width — is false for the whole prefix
+ * below the width. A scalar that ENDS inside the width therefore takes
+ * one run and no byte visit (the per-byte walk was 39% of the
+ * scalar-heavy hot write's samples); past the width the loop is the
+ * original verbatim, and every fold re-arms the same skip for the new
+ * line (the column is the fold column again). The character-priced
+ * twin keeps its loop: a skip there would still have to price every
+ * skipped byte in code points, which is the loop. */
 static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold_col) {
     uint32_t run = 0; /* pending flush span length */
     uint32_t i = 0;
+    /* int64: the unwrap width is INT_MAX and n is a uint32. The last
+     * candidate space sits at n - 2 (the fold needs bytes on both
+     * sides), where the run is n - 2: at or under the width there, no
+     * byte of this scalar can decide anything. */
+    if (n < 2 || (int64_t)w->col + (int64_t)n - 2 <= (int64_t)w->best_width) {
+        wr_put(w, p, n);
+        return;
+    }
     while (i < n) {
         if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > w->best_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
@@ -516,6 +627,18 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
             }
             wr_fold_break(w, fold_col);
             i++; /* the fold consumes the space (libyaml: MOVE without WRITE) */
+            /* the next fold needs a whole width of run again: skip the
+             * bytes that cannot decide anything (run is 0 here) */
+            {
+                int64_t need = (int64_t)w->best_width - w->col + 1;
+                uint32_t skip = need > 0 ? (uint32_t)need : 0u;
+                uint32_t left = n - i;
+                if (skip > left) {
+                    skip = left;
+                }
+                i += skip;
+                run += skip;
+            }
             continue;
         }
         i++;
@@ -1801,10 +1924,16 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
              * documents keep main's exact memchr probe; dirty ones scan
              * facts instead — the fold-candidate space AND the column
              * purity (#1490) ride one pass. */
-            int fold_inert = !w->block_fold || w->best_width == INT_MAX || vv.p == NULL ||
+            /* the width test FIRST (#1846): a member whose whole line ends
+             * inside the width is fold-inert by arithmetic, and on
+             * table-shaped documents that is nearly every member — the
+             * space probe below is a span scan they never needed (11% of
+             * the hot YAML walk's samples). Pure operands, so the order
+             * of the two tests cannot move the verdict. */
+            const int fits = m_start + (int)kv.len + (int)vv.len + 2 <= w->best_width;
+            int fold_inert = !w->block_fold || w->best_width == INT_MAX || vv.p == NULL || fits ||
                              (doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
-                                        : wr_span_facts(vv.p, vv.len).space == 0) ||
-                             m_start + (int)kv.len + (int)vv.len + 2 <= w->best_width;
+                                        : wr_span_facts(vv.p, vv.len).space == 0);
             uint32_t f_ind = 0, f_nl = 0, f_total = 0;
             int fused = fold_inert && kv.len > 0 && !key_written_over_limit(w, kn0) &&
                         kn0->plain_ok && (vv.len == 0 || vn0->plain_ok);

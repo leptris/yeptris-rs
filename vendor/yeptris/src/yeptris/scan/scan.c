@@ -182,6 +182,32 @@ int yep_plain_first_ok(unsigned char c) {
  * ride it per byte; see the header note). */
 
 int yep_scan_dq_forced(const char* p, uint32_t len) {
+    /* The lead-byte gate (#1846): every forced sequence below leads with a
+     * byte >= 0xC2 (NEL C2 85, LS/PS E2 80 A8/A9, the BOM EF BB BF, the
+     * noncharacters EF BF BE/BF), so an all-ASCII span is clean without a
+     * byte visit. The sweep is the SWAR high-bit test the plain/JSON facts
+     * already ride (one OR-test per word); the exact byte table — unchanged
+     * — resumes at the first non-ASCII byte (no lead can sit before it). */
+    {
+        const uint64_t HIGH = 0x8080808080808080ull;
+        uint32_t k = 0;
+        while (k + 8 <= len) {
+            uint64_t w;
+            memcpy(&w, p + k, 8);
+            if (w & HIGH) {
+                break;
+            }
+            k += 8;
+        }
+        while (k < len && ((unsigned char)p[k] & 0x80u) == 0) {
+            k++;
+        }
+        if (k >= len) {
+            return 0; /* every byte observed: ASCII, so nothing is forced */
+        }
+        p += k;
+        len -= k;
+    }
     for (uint32_t k = 0; k + 1 < len; k++) {
         if ((unsigned char)p[k] == 0xc2 && (unsigned char)p[k + 1] == 0x85) {
             return 1;
@@ -310,7 +336,13 @@ static int is_break(char c) {
     return c == '\n' || c == '\r';
 }
 
-int yep_scan_plain_safe(const char* p, uint32_t len) {
+/* The walk behind both entries below. all_ascii receives the run's
+ * purity fact ONLY on the paths that observed every byte (the all-boring
+ * accept and the full interior scan); the head's early rejects leave 0 =
+ * unknown, and the caller's no-exotic twin then takes its own scan
+ * (#1846: one pass answers both emit facts on the hot path). */
+static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii) {
+    *all_ascii = 0;
     if (len == 0) {
         return 0; /* empty needs quotes or an empty-value slot */
     }
@@ -412,6 +444,7 @@ int yep_scan_plain_safe(const char* p, uint32_t len) {
                     }
                 }
                 if (boring) {
+                    *all_ascii = 1; /* [0-9A-Za-z_] is ASCII by construction */
                     return 1;
                 }
             }
@@ -457,8 +490,13 @@ int yep_scan_plain_safe(const char* p, uint32_t len) {
             i += 8;
         }
 #undef YST_ZDET
+        /* the tail's high-byte accumulator (#1846): the words above were
+         * all-ASCII or the loop broke at the first high byte, so the run
+         * from i to the end is the only place a non-ASCII byte can sit */
+        unsigned char hb = 0;
         for (; i < len; i++) {
             char c = p[i];
+            hb |= (unsigned char)c;
             if (is_break(c) || c == '\t') {
                 return 0;
             }
@@ -480,6 +518,7 @@ int yep_scan_plain_safe(const char* p, uint32_t len) {
                 }
             }
         }
+        *all_ascii = (hb == 0); /* every byte observed on this path */
     }
     /* document markers */
     if (len >= 3 && (memcmp(p, "---", 3) == 0 || memcmp(p, "...", 3) == 0) &&
@@ -491,6 +530,25 @@ int yep_scan_plain_safe(const char* p, uint32_t len) {
         return 0;
     }
     return 1;
+}
+
+int yep_scan_plain_safe(const char* p, uint32_t len) {
+    int all_ascii;
+    return plain_safe_walk(p, len, &all_ascii);
+}
+
+int yep_scan_scalar_facts(const char* p, uint32_t len, int* plain_ok) {
+    int all_ascii = 0;
+    *plain_ok = plain_safe_walk(p, len, &all_ascii);
+    /* plain-safety does NOT imply the no-exotic verdict (a mid-token BOM
+     * and the noncharacters ride plain but force the escape), while an
+     * observed-ASCII span does: no forced sequence exists without its
+     * high lead byte. Only a non-ASCII (or head-rejected) span pays the
+     * second scan, itself gated on the same high-bit sweep. */
+    if (all_ascii) {
+        return 1;
+    }
+    return !yep_scan_dq_forced(p, len);
 }
 
 size_t yep_scan_prop_end(const char* p, size_t len, size_t pos) {

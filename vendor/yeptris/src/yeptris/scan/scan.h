@@ -121,6 +121,16 @@ int yep_scan_dq_forced(const char* p, uint32_t len);
  * rejects; mid-token BOMs ride). */
 int yep_scan_plain_safe(const char* p, uint32_t len);
 
+/* Both emit facts in ONE pass (#1846): *plain_ok receives the
+ * yep_scan_plain_safe verdict and the return is the yep_scan_dq_forced
+ * complement (1 = no exotic byte). The plain-safety walk already loads
+ * every byte and already breaks on the first high byte, so it reports
+ * whether it observed an all-ASCII span — which is no-exotic by
+ * construction (every forced sequence leads with a high byte). Only a
+ * non-ASCII or head-rejected span pays the second scan. Same verdicts as
+ * the two entries called in sequence, by construction. */
+int yep_scan_scalar_facts(const char* p, uint32_t len, int* plain_ok);
+
 /* The JSON-clean fact (#739): 1 when the span carries no byte that
  * emit_dq_json escapes — '"' (0x22), '\\' (0x5c), or C0 (0x00-0x1f).
  * DEL and every non-ASCII byte ride raw in JSON, so they stay clean.
