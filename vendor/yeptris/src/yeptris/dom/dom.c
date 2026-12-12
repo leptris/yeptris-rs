@@ -201,11 +201,16 @@ static yep_sview dom_str_in(yep_dom* d, const yep_view* v, int borrowed) {
  * skips its rescan); plain_ok is the full plain-safety verdict (the
  * emitter skips its walk — the block kernel's 35% frame). Both facts
  * ride the scan/'s SSOT predicates; every value assignment routes
- * through here so no path can leave a dirty scalar marked clean. */
+ * through here so no path can leave a dirty scalar marked clean. The
+ * two verdicts ride ONE walk (#1846): an all-ASCII span — the common
+ * case — is no-exotic by construction, so the plain-safety pass answers
+ * both and only a non-ASCII span pays the dq-forced rescan. */
 static void dom_set_value(yep_dom* d, uint32_t id, const yep_view* v, int borrowed) {
     d->nodes[id].value = dom_str_in(d, v, borrowed);
-    d->nodes[id].no_exotic = !yep_scan_dq_forced(v->p, v->len);
-    d->nodes[id].plain_ok = (uint8_t)yep_scan_plain_safe(v->p, v->len);
+    int plain_ok = 0;
+    const int no_exotic = yep_scan_scalar_facts(v->p, v->len, &plain_ok);
+    d->nodes[id].no_exotic = (uint8_t)no_exotic;
+    d->nodes[id].plain_ok = (uint8_t)plain_ok;
 }
 
 uint32_t dom_open_node(yep_dom* d, uint8_t kind, const yep_view* tag, const yep_view* anchor,
