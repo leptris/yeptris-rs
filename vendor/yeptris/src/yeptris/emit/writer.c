@@ -699,15 +699,20 @@ static void wr_fold_break(yep_writer* w, int fold_col) {
  * original verbatim, and every fold re-arms the same skip for the new
  * line (the column is the fold column again). The character-priced
  * twin keeps its loop: a skip there would still have to price every
- * skipped byte in code points, which is the loop. */
-static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+ * skipped byte in code points, which is the loop.
+ *
+ * fold_width is the column the walk folds past — wr_fold_decide's
+ * answer, not w->best_width read here: the unwrap mode rides this walk
+ * for a CONTENT break with the width test off (INT_MAX). */
+static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold_col,
+                              int fold_width) {
     uint32_t run = 0; /* pending flush span length */
     uint32_t i = 0;
     /* int64: the unwrap width is INT_MAX and n is a uint32. The last
      * candidate space sits at n - 2 (the fold needs bytes on both
      * sides), where the run is n - 2: at or under the width there, no
      * byte of this scalar can decide anything. */
-    if (n < 2 || (int64_t)w->col + (int64_t)n - 2 <= (int64_t)w->best_width) {
+    if (n < 2 || (int64_t)w->col + (int64_t)n - 2 <= (int64_t)fold_width) {
         wr_put_nonl(w, p, n); /* plain-safe: no break in the span */
         return;
     }
@@ -716,7 +721,7 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
      * can decide anything (the post-fold skip's arithmetic, at entry). The
      * long plain members paid the per-byte walk for that prefix. */
     {
-        int64_t need = (int64_t)w->best_width - w->col + 1;
+        int64_t need = (int64_t)fold_width - w->col + 1;
         uint32_t skip = need > 0 ? (uint32_t)need : 0u;
         uint32_t left = n - 1; /* the last candidate sits at n - 2 */
         if (skip > left) {
@@ -726,7 +731,7 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
         run = skip;
     }
     while (i < n) {
-        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > w->best_width &&
+        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > fold_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
             if (run) {
                 wr_put_nonl(w, p + i - run, run);
@@ -737,7 +742,7 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
             /* the next fold needs a whole width of run again: skip the
              * bytes that cannot decide anything (run is 0 here) */
             {
-                int64_t need = (int64_t)w->best_width - w->col + 1;
+                int64_t need = (int64_t)fold_width - w->col + 1;
                 uint32_t skip = need > 0 ? (uint32_t)need : 0u;
                 uint32_t left = n - i;
                 if (skip > left) {
@@ -760,12 +765,13 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
  * run priced in code points (run stays in bytes for the write). Only
  * the dispatch below ever calls it — a document that carried a high
  * byte somewhere. */
-static void emit_plain_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+static void emit_plain_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold_col,
+                                 int fold_width) {
     uint32_t run = 0; /* pending flush span length (bytes) */
     int run_cols = 0; /* the same span in characters */
     uint32_t i = 0;
     while (i < n) {
-        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + run_cols > w->best_width &&
+        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + run_cols > fold_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
             if (run) {
                 wr_put(w, p + i - run, run);
@@ -819,8 +825,12 @@ static int writer_sq_allowed(const char* p, uint32_t n) {
  * break (single-quoted clips one raw newline per content newline on
  * re-parse), each break byte writes as-is, the byte after a break run
  * re-indents to the fold column, and a trailing break re-indents
- * before the closing quote (#1268: 'x y z\n\n  '). */
-static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+ * before the closing quote (#1268: 'x y z\n\n  ').
+ *
+ * fold_width is wr_fold_decide's answer (INT_MAX in the unwrap mode):
+ * the CONTENT breaks below are written whatever it says — they are
+ * data — while the space fold stays a width decision. */
+static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_col, int fold_width) {
     if (yep_scan_sq_flat(p, n)) {
         /* the flat arm (#1815 cut 4): no break, no apostrophe, no space —
          * the loop below would write exactly one run between the quotes
@@ -864,7 +874,7 @@ static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_co
             i++;
             continue;
         }
-        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > w->best_width &&
+        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > fold_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
             if (run) {
                 wr_put(w, p + i - run, run);
@@ -887,7 +897,8 @@ static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_co
 
 /* The character-priced twin (#1490) of emit_sq_folded: same law, plus
  * the run reset at every content break. */
-static void emit_sq_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold_col) {
+static void emit_sq_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold_col,
+                              int fold_width) {
     if (yep_scan_sq_flat(p, n)) {
         /* the character-priced twin takes the same flat arm: with no
          * break and no space the loop writes one run, and wr_put prices
@@ -931,7 +942,7 @@ static void emit_sq_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold
             i++;
             continue;
         }
-        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + run_cols > w->best_width &&
+        if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + run_cols > fold_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
             if (run) {
                 wr_put(w, p + i - run, run);
@@ -1442,6 +1453,50 @@ static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, 
     }
 }
 
+/* The block-side multi-line form decision (#1890) — ONE place, read by
+ * both modes. Two independent reasons put a scalar on the fold walks:
+ *
+ *   1. WIDTH, a MODE: block_fold says block plain and single-quoted
+ *      bodies fold at best_width (libyaml's walk, #903/#1257). Off means
+ *      the walk's width test must never fire — a caller asking for
+ *      unwrapped output gets it.
+ *   2. CONTENT, DATA: a line break already IN THE VALUE is written as a
+ *      multi-line scalar whatever the mode says. The flat writers copy a
+ *      break raw, and a raw break is not a continuation: `k: 'a\nb'`
+ *      dies at re-parse ("inconsistent indentation") while the document
+ *      root `'a\nb'` re-parses as "a b" — a silent data change, in the
+ *      exact shape the WASM fidelity door asks this mode for. So
+ *      "unwrapped" means no WIDTH fold; the continuation indent of a
+ *      break that is already in the data stays (#1268's break law).
+ *
+ * Keys and flow members never ride the walks: sc_route routes a
+ * multiline key and a multiline flow body to DQ, and a breakless key or
+ * flow body is the flat writers' own shape. */
+typedef struct wr_fold_form {
+    int fold;       /* 1: the scalar rides the fold walks */
+    int fold_width; /* the column the walk folds past; INT_MAX = never */
+} wr_fold_form;
+
+static wr_fold_form wr_fold_decide(const yep_writer* w, const char* p, uint32_t len, int as_key) {
+    wr_fold_form f;
+    f.fold = 0;
+    f.fold_width = INT_MAX;
+    if (as_key || w->in_flow || len == 0) {
+        return f;
+    }
+    if (w->block_fold) {
+        f.fold = 1;
+        f.fold_width = w->best_width;
+        return f;
+    }
+    /* the unwrap mode pays ONE break scan per scalar, and only here —
+     * the fold-on mode answered above without touching the bytes. */
+    if (yep_span_has(p, len, '\n')) {
+        f.fold = 1;
+    }
+    return f;
+}
+
 static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int as_key) {
     yep_view vdec = wv(w, n->value);
     const char* p = (const char*)vdec.p;
@@ -1501,31 +1556,38 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
         }
         break; /* an empty plain value emits as nothing (libyaml's null
                   rendering, issue #290) */
-    case YEP_SC_PLAIN:
-        if (w->block_fold && !as_key && !w->in_flow && len > 0) {
+    case YEP_SC_PLAIN: {
+        /* plain-safe implies no break (scan/'s walk rejects break bytes),
+         * so the CONTENT arm of the decision cannot fire here — the arm
+         * reads the same decision as SQ anyway: one law, both styles. */
+        wr_fold_form ff = wr_fold_decide(w, p, len, as_key);
+        if (ff.fold) {
             /* #903: block-context width folding; keys never fold
              * (libyaml: allow_breaks = !simple_key_context) and flow
              * members keep the flow walk */
             if (w->doc_ascii == 1 || wr_span_ascii(p, len)) {
-                emit_plain_folded(w, p, len, parent_col + w->indent);
+                emit_plain_folded(w, p, len, parent_col + w->indent, ff.fold_width);
             } else {
-                emit_plain_folded_mb(w, p, len, parent_col + w->indent);
+                emit_plain_folded_mb(w, p, len, parent_col + w->indent, ff.fold_width);
             }
         } else {
             wr_put_nonl(w, p, len); /* plain-safe: no break in the span */
         }
         break;
-    case YEP_SC_SQ:
-        if (w->block_fold && !as_key && !w->in_flow && len > 0) {
+    }
+    case YEP_SC_SQ: {
+        wr_fold_form ff = wr_fold_decide(w, p, len, as_key);
+        if (ff.fold) {
             if (w->doc_ascii == 1 || wr_span_ascii(p, len)) {
-                emit_sq_folded(w, p, len, parent_col + w->indent);
+                emit_sq_folded(w, p, len, parent_col + w->indent, ff.fold_width);
             } else {
-                emit_sq_folded_mb(w, p, len, parent_col + w->indent);
+                emit_sq_folded_mb(w, p, len, parent_col + w->indent, ff.fold_width);
             }
         } else {
             emit_sq(w, p, len);
         }
         break;
+    }
     case YEP_SC_LITERAL:
         emit_literal(w, n, parent_col);
         break;
