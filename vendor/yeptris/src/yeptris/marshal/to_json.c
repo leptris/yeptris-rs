@@ -407,17 +407,28 @@ static int mj_value_inner(mj_ctx* c) {
             return -1;
         if (nlimbs < 1 || nlimbs > 4)
             return mj_fail(c); /* beyond 64 bits: fall back */
-        int64_t v = 0;
+        uint64_t mag = 0;
         for (int64_t i = 0; i < nlimbs; i++) {
             unsigned char lo, hi;
             if (mj_byte(c, &lo) != 0 || mj_byte(c, &hi) != 0)
                 return -1;
             /* shift in the unsigned domain: the signed form put
              * 0xFFFF into the sign bit at limb 3 (UB, UBSan-flagged) */
-            v |= (int64_t)((uint64_t)(lo | ((uint64_t)hi << 8)) << (16 * i));
+            mag |= (uint64_t)(lo | ((uint64_t)hi << 8)) << (16 * i);
         }
-        if (sign == 0x2d)
-            v = -v;
+        /* four limbs reach 2^64 - 1 but i64 stops at 2^63 - 1 ('-': 2^63
+         * is INT64_MIN): the signed OR wrapped the excess into a wrong
+         * number (2^63 printed as -2^63) and the negation of INT64_MIN
+         * was UB (r432) — past the bar is the binding's fallback */
+        if (mag > (sign == 0x2d ? ((uint64_t)1 << 63) : (uint64_t)INT64_MAX))
+            return mj_fail(c);
+        int64_t v;
+        if (mag == ((uint64_t)1 << 63)) {
+            v = INT64_MIN; /* by name: the negation is UB and the
+                            * (int64_t) cast is out of range at 2^63 */
+        } else {
+            v = sign == 0x2d ? -(int64_t)mag : (int64_t)mag;
+        }
         char buf[24];
         int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
         wr_put(c->w, buf, (uint32_t)n);
