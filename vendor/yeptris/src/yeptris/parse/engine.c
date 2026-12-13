@@ -1777,9 +1777,11 @@ static int e_skip_flow(yep_engine* e) {
 }
 
 /* Parses one flow node at the cursor into *ev. Return: 1 node parsed,
- * 0 no node (separator/close next), 2 nested opener, -1 error. */
-static int e_flow_node(yep_engine* e, yep_event* ev, int keyish) {
-    (void)keyish;
+ * 0 no node (separator/close next), 2 nested opener, -1 error.
+ * `json_prev`: the frame's just_closed — a flow collection closed at this
+ * frame and no node, ',' or ':' was seen since, so the node BEFORE the
+ * cursor is JSON-like (1.2.2 [160] c-flow-json-node). */
+static int e_flow_node(yep_engine* e, yep_event* ev, int json_prev) {
     if (e_flow_ws(e) != 0) {
         return -1;
     }
@@ -1794,13 +1796,18 @@ static int e_flow_node(yep_engine* e, yep_event* ev, int keyish) {
         return 0; /* separator / close */
     }
     if (c == ':') {
-        /* ':' separates when followed by blank/EOL/flow indicator, or
-         * directly after a flow close ("{a: b}:c" — JSON-style); ":x" is
-         * a plain scalar starting with a colon */
+        /* ':' separates when followed by blank/EOL/flow indicator ([147] the
+         * separate value), or after a JSON-like node — a flow collection that
+         * just closed, whatever separation precedes the ':' ([148] the JSON
+         * key entry + [149] its adjacent value: BOTH s-separate are optional,
+         * the same law the quoted key's colon rides below). A byte-lookbehind
+         * for the closer saw only the GLUED form and lexed "{[] :a}" into the
+         * plain ":a" (issue #1870). Otherwise ":x" is a plain scalar starting
+         * with a colon — a PLAIN key rides [147]'s lookahead instead, so
+         * "{a :b}" stays one plain key. */
         size_t n2 = e->pos + 1;
-        if (n2 >= e->len || e->p[n2] == ' ' || e->p[n2] == '\n' || e->p[n2] == '\r' ||
-            yep_ct_is((unsigned char)e->p[n2], YEP_CT_FLOW_IND) ||
-            (e->pos > 0 && (e->p[e->pos - 1] == ']' || e->p[e->pos - 1] == '}'))) {
+        if (json_prev || n2 >= e->len || e->p[n2] == ' ' || e->p[n2] == '\n' || e->p[n2] == '\r' ||
+            yep_ct_is((unsigned char)e->p[n2], YEP_CT_FLOW_IND)) {
             return 0;
         }
     }
@@ -2521,7 +2528,6 @@ static int e_flow(yep_engine* e, yep_view anchor, yep_view tag, uint32_t anchor_
             st[n - 1].entry_line = e->line;
             e->ev_scopes++;
         }
-        int keyish = (st[n - 1].kind == 1 && st[n - 1].pending_key == 0);
         int q_key = 0;
         int q_empty_key = 0; /* the '?' synthesized a null key (#741) */
         int rc;
@@ -2618,11 +2624,11 @@ static int e_flow(yep_engine* e, yep_view anchor, yep_view tag, uint32_t anchor_
                 q_key = 1;
                 q_empty_key = (st[n - 1].kind == 0);
             } else {
-                rc = e_flow_node(e, &ev, keyish);
+                rc = e_flow_node(e, &ev, st[n - 1].just_closed);
                 q_key = 1;
             }
         } else {
-            rc = e_flow_node(e, &ev, keyish);
+            rc = e_flow_node(e, &ev, st[n - 1].just_closed);
         }
         if (rc == -1) {
             return -1;
