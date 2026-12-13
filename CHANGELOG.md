@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Byte-minimal output by default, and the two hot halves of the Value walk ([#189](https://github.com/leptris/yeptris-rs/pull/189)) by @[object]
+
+### Other
+
 - The engine at v0.6.112 by @[object]
 
 ### Other
