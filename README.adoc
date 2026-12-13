@@ -171,6 +171,33 @@ The same compiled spec walks through the DOM leg too
 (`yeptris::plan::Plan` + `Document::plan_walk`) over a parsed YAML/JSON
 document; missing or null leaves mark their slot null on both legs.
 
+=== json
+
+`json::parse` builds a `Value` off the engine's strict JSON tape (one
+engine pass, one crossing) and `json::serialize` writes it back from a
+host walk. Output is BYTE-MINIMAL by default — `,` between members, `:`
+after keys, RFC 8259's canonical shape and what serde_json and the json
+gem write (#189); a container root closes with one newline, the engine's
+root law, so `json::serialize(&v)` is `serde_json::to_string(&v)` plus
+that byte. The padded `", "` / `": "` form the crate wrote through
+0.6.110 is an option:
+
+[source,rust]
+----
+use yeptris::json::{self, SerializeOptions, Spacing};
+
+let v = json::parse(r#"{"k": [1, 2]}"#).unwrap();
+assert_eq!(json::serialize(&v).unwrap(), "{\"k\":[1,2]}\n");
+
+let padded = SerializeOptions::new().spacing(Spacing::Spaced);
+assert_eq!(json::serialize_with(&v, &padded).unwrap(), "{\"k\": [1, 2]}\n");
+----
+
+`Document::serialize_json` rides the engine's own faces
+(`yeptris_serialize_json_ex`) and takes the same option through
+`Document::serialize_json_with`; `json::to_string_with` is the serde
+form.
+
 == Mapping to the C engine
 
 The crate is a binding, not a reimplementation. Rust types map onto the
