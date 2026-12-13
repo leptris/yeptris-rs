@@ -113,17 +113,29 @@ YEPTRIS_API YeptrisNode yeptris_node_new_sequence(YeptrisDocument doc);
 
 /* Memory: value copied (document lifetime). Plain style types the copy
  * through the schema resolver exactly like parse; quoted/block styles
- * force string. */
+ * force string.
+ *
+ * Returns NULL on a NULL document handle, an out-of-range style, or an
+ * ill-formed UTF-8 value (an overlong form, a lone continuation byte, a
+ * truncated sequence, a UTF-16 surrogate, a code point above U+10FFFF,
+ * raw FE/FF) — whatever the requested style, because no style can spell
+ * bytes that are not characters (YAML 1.2.2 §5.1-§5.2: output carries
+ * the printable subset, escaped where it must be — and an escape spells
+ * a code point). The reason and the offending byte offset ride
+ * yeptris_last_error(). A well-formed value is always accepted,
+ * including code points outside c-printable: the emitter escapes those. */
 YEPTRIS_API YeptrisNode yeptris_node_new_scalar(YeptrisDocument doc, const char* value, size_t len,
                                                 YeptrisScalarStyle style);
 
-/* YEPTRIS_OK, or ERROR_ARG (cross-document/detached misuse),
- * ERROR_MEMORY, ERROR_DEPTH, ERROR_PARSE (duplicate key). */
+/* YEPTRIS_OK, or ERROR_ARG (cross-document/detached misuse; an ill-formed
+ * UTF-8 key — the mapping is left exactly as it was, and the reason rides
+ * yeptris_last_error()), ERROR_MEMORY, ERROR_DEPTH, ERROR_PARSE
+ * (duplicate key). */
 YEPTRIS_API int yeptris_node_map_add(YeptrisNode map, const char* key, size_t key_len,
                                      YeptrisNode value);
 
 /* Replace-or-add: an existing key keeps its position and swaps the
- * value; a new key appends. */
+ * value; a new key appends. Statuses as yeptris_node_map_add. */
 YEPTRIS_API int yeptris_node_map_set(YeptrisNode map, const char* key, size_t key_len,
                                      YeptrisNode value);
 
@@ -174,7 +186,13 @@ _Static_assert(sizeof(YeptrisBuildEntry) == 12, "build entry layout pinned");
  * maps). Returns YEPTRIS_OK, ERROR_ARG (NULL inputs),
  * ERROR_PARSE (imbalanced walk: END on an empty stack, entries after
  * the root closed, an unclosed container, a dangling key, a bad op
- * or out-of-range slice), ERROR_DEPTH, or ERROR_MEMORY. */
+ * or out-of-range slice), ERROR_DEPTH, ERROR_MEMORY, or ERROR_ENCODING
+ * (#1882: a scalar value or key slice is not well-formed UTF-8 — the code
+ * the parse of such a document returns; the reason and the blob byte
+ * offset ride yeptris_last_error()). On EVERY error status the document is
+ * exactly as it was before the call: the root links only when the whole
+ * walk succeeded. A TAG slice is not content: the emitter spells a tag in
+ * the verbatim form with percent-escapes, so it is not gated. */
 YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument doc,
                                                  const YeptrisBuildEntry* entries, size_t count,
                                                  const char* blob, size_t blob_len);
@@ -183,7 +201,38 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument doc,
 YEPTRIS_API int yeptris_node_map_add_node(YeptrisNode map, YeptrisNode key, YeptrisNode value);
 
 /* Props on synthesized nodes (copied in). An alias node carries its
- * display name and resolves to `target` for queries/serialization. */
+ * display name and resolves to `target` for queries/serialization.
+ *
+ * THE NAME LAW (issue #1888). An anchor or alias name is written
+ * `&name` / `*name` with no quoting syntax and no escape (YAML 1.2.2
+ * §6.9.2 [101]-[103], §7.1 [104]), so a name handed to the builder must be
+ * ONE name to yeptris's own scanner, byte for byte:
+ *
+ *   - every byte is an ns-anchor-char ([102] ns-char - c-flow-indicator):
+ *     no blank (space, tab), no break, no flow indicator `[ ] { }`, no
+ *     `,`, no `#` — NEL, LS and PS end a name too;
+ *   - every code point is printable as the parser requires of input
+ *     ([1] c-printable): well-formed UTF-8, and no raw C0 control, DEL,
+ *     C1 control or U+FFFE/U+FFFF — a name has no escape to ride.
+ *
+ * yeptris_node_set_anchor returns YEPTRIS_ERROR_ARG and
+ * yeptris_node_new_alias returns NULL for any other name (and for a name
+ * longer than UINT32_MAX bytes); the reason and the offending byte ride
+ * yeptris_last_error(). On rejection the document is exactly as it was
+ * before the call: an existing anchor is not replaced, no alias node is
+ * created. Every accepted name is one the parser reads whole: the anchor
+ * reads back under the same name and the alias resolves to its target
+ * (where the serializer's own POSITION laws refuse a name out loud — a
+ * trailing ':' on a collection, an indicator byte on a collection used as
+ * a mapping key — it does so for a parsed document just the same).
+ *
+ * An EMPTY name clears the anchor (yeptris_node_set_anchor with len 0 is
+ * the no-anchor state) and is refused for an alias: `*` alone is not a
+ * node. What the PARSER accepts is not this contract — it is unchanged.
+ *
+ * A tag is not a name: yeptris_node_set_tag takes any bytes — the emitter
+ * spells a tag in the verbatim form and percent-escapes what is not a URI
+ * byte, so the document reads back with the tag byte-exact. */
 YEPTRIS_API int yeptris_node_set_anchor(YeptrisNode node, const char* name, size_t len);
 YEPTRIS_API int yeptris_node_set_tag(YeptrisNode node, const char* tag, size_t len);
 YEPTRIS_API YeptrisNode yeptris_node_new_alias(YeptrisDocument doc, YeptrisNode target,

@@ -813,7 +813,7 @@ YEP_DOM_ARM static inline int yt_replay(yep_dom* d, const yep_ytape* t, uint32_t
             ev.implicit = implicit;
             ev.flow = flow;
             ev.multiline = (uint8_t)((flags >> 9) & 1u);
-            ev.borrowed = borrowed;
+            ev.borrowed = (uint8_t)borrowed;
             ev.tag_id = tag_id;
             ev.value = value;
             if (tag_mode != YTM_ABSENT) {
