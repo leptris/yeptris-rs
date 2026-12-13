@@ -260,6 +260,14 @@ extern "C" {
         status: *mut YeptrisStatus,
     ) -> YeptrisDocument;
     pub fn yeptris_serialize_json(doc: YeptrisDocument, len: *mut usize) -> *mut c_char;
+    /* The compact variant (json.h, engine 0.2.5+): `compact != 0` writes
+     * JSON.generate's byte-minimal shape — no padding after `,` and `:`.
+     * `compact == 0` is byte-identical to yeptris_serialize_json. */
+    pub fn yeptris_serialize_json_ex(
+        doc: YeptrisDocument,
+        len: *mut usize,
+        compact: c_int,
+    ) -> *mut c_char;
 
     /* tape.h — the compact JSON tape (yeptris-rs#104). CALLER-OWNED
      * handle: parse zeroes it, yeptris_tape_free releases the block.
