@@ -622,18 +622,129 @@ static int yt_read_span(const yep_ytape* t, const uint64_t* w, uint32_t* i, uint
     return -1; /* a props word in a span slot: corruption */
 }
 
+/* The length heuristic every builder presizes by (yep_dom_prepare_len's
+ * len/2 + 64: 0.5 nodes a byte), for the tape's input. */
+static uint32_t ytp_len_guess(const yep_ytape* t) {
+    const size_t n = t->input_len / 2 + 64;
+    return n > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)n;
+}
+
+static int yt_replay_memo(yep_dom* d, const yep_ytape* t, uint32_t* at, int* sized_p);
+static int yt_replay_plain(yep_dom* d, const yep_ytape* t, uint32_t* at, int* sized_p);
+
+/* 1 when a FLOW record opens the tape (within its first 64 words): the
+ * flow-rooted class. The head is cheap to read and a false positive
+ * (a word whose top byte reads 7) only picks the older sizing. */
+static int ytp_flow_rooted(const yep_ytape* t) {
+    const uint32_t peek = t->count < 64u ? t->count : 64u;
+    for (uint32_t k = 0; k < peek; k++) {
+        if (YTP_KIND_OF(t->w[k]) == YTP_FLOW) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The seed the replay opens with: the length heuristic (yep_dom_prepare_len's
+ * len/2 + 64: 0.5 nodes a byte) capped at a block the document may not
+ * need. A table-shaped document carries ~0.1-0.35 nodes a byte, so the
+ * guess alone reserves 1.5-5x its nodes — and the node block is priced
+ * by its VIRTUAL size, not the bytes the build touches: 32,704 nodes is
+ * 1.5 MiB, the largest block macOS malloc keeps warm across documents
+ * (free above it madvise()s the pages away and the next parse re-faults
+ * every one it touches). Past the seed the tape's own bound takes over
+ * (one growth, no chain) — so the cap costs a larger document one exact
+ * reservation, never a doubling ladder. */
+#define YTP_SEED_NODES 32704u
+
 int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
     if (d == NULL || t == NULL || t->w == NULL) {
         return -1;
     }
     d->input_base = t->input;
     d->input_len = t->input_len;
-    yep_dom_prepare_len(d, t->input_len);
+    if (ytp_flow_rooted(t) != 0) {
+        /* the builders' own sizing: ONE block, as before the seed. A
+         * flow-rooted tape cannot be sized by its records (the subtree
+         * hides behind a re-walk), and a re-grown block cost its walk
+         * 3-4% on the flow shapes — an address effect, but a systematic
+         * one for this class, so the class keeps the allocation it had */
+        yep_dom_prepare_len(d, t->input_len);
+    } else {
+        const uint32_t guess = ytp_len_guess(t);
+        (void)dom_reserve_total(d, guess < YTP_SEED_NODES ? guess : YTP_SEED_NODES);
+    }
+    /* the arena AFTER the node block, as every other builder reserves it
+     * (yep_dom_prepare_len's order): the two arrays' relative placement is
+     * address-sensitive on the walk — the same bytes read 0.95x-1.10x
+     * apart across heap offsets when the order flips */
+    yep_dom_reserve(d, 0, (uint32_t)(t->input_len / 16 + 256));
+    uint32_t at = 0;
+    int sized = 0;
+    int memo = (d->memo_state & YEP_FACT_DOWN) == 0u;
+    for (;;) {
+        const int rc =
+            memo ? yt_replay_memo(d, t, &at, &sized) : yt_replay_plain(d, t, &at, &sized);
+        if (rc == 0) {
+            return 0;
+        }
+        if (rc < 0) {
+            return -1;
+        }
+        /* the hand-off: a copy answers 1 only for the other's state */
+        if (memo) {
+            memo = 0; /* the table stood down on the last record */
+        } else {
+            d->memo_state = 0u; /* the re-arm clock came due */
+            memo = 1;
+        }
+    }
+}
+
+/* The replay loop, compiled TWICE: once with the span memo and once
+ * without — `memo` is a compile-time constant per copy, so every arm folds
+ * its probe away. A document the table stood down on must not pay for it:
+ * a per-span "is the memo live?" load read 4-5% on wide-mapping and
+ * deep-nesting, its latency sitting in front of the walk. The copies hand
+ * off instead: the memo copy answers 1 the moment the table stands down,
+ * the plain copy answers 1 when the re-arm clock comes due (every 8,192
+ * words — a unique-key header can precede a table body), and
+ * dom_from_ytape resumes the other at the same word. The two wrappers
+ * below pass the constant: a single call site with a loop-carried flag
+ * compiles ONE copy with a runtime test instead. Returns 0 = the tape is
+ * built, -1 = a builder refused, 1 = switch. */
+YEP_DOM_ARM static inline int yt_replay(yep_dom* d, const yep_ytape* t, uint32_t* at, int* sized_p,
+                                        const int memo) {
     const uint64_t* w = t->w;
-    uint32_t count = t->count;
-    uint32_t i = 0;
+    const uint32_t count = t->count;
+    uint32_t i = *at;
+    int sized = *sized_p; /* the tape-sized growth runs at most once: a
+                           * refused reservation must not re-walk the tape */
     while (i < count) {
         uint8_t kind = YTP_KIND_OF(w[i]);
+        if (!memo && (i & 8191u) == 0u) {
+            break; /* the memo's re-arm clock */
+        }
+        /* no room for a record's two nodes: the seed was a guess — grow
+         * ONCE to the tape's bound for the rest (advisory: a refusal
+         * leaves the per-node growth to the builders) */
+        if (!sized && d->ncap - d->ncount < 2) {
+            /* the seed was a guess: the tape's own density so far prices
+             * the rest — no walk over the records (a kind-counting
+             * pre-pass read 4-5% of the materializer on anchor-heavy and
+             * block-heavy) — with a quarter of margin for a denser tail */
+            sized = 1;
+            const uint64_t built = d->ncount;
+            const uint64_t rest = (uint64_t)(count - i);
+            /* a refused seed leaves nothing seen at the first record: the
+             * length heuristic answers there (it is what the seed used) */
+            uint64_t est = i == 0 ? (uint64_t)ytp_len_guess(t) + 64u
+                                  : built + (built * rest) / i + (built * rest) / (4u * i) + 64u;
+            if (d->input_len != 0 && est > d->input_len + 1024) {
+                est = d->input_len + 1024; /* the bounded-parse cap */
+            }
+            (void)dom_reserve_total(d, est > UINT32_MAX ? UINT32_MAX : (uint32_t)est);
+        }
         switch (kind) {
         case YTP_EV_COMPACT: {
             yep_event ev;
@@ -649,21 +760,62 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
             uint32_t flags = (uint32_t)(w[i] & 0xFFFFFFFFu);
             uint32_t aid = (uint32_t)(w[i] >> 32) & 0xFFFFFFu;
             i++;
-            yep_event ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.type = (yep_event_type)(flags & 0xFu);
-            ev.style = (uint8_t)((flags >> 4) & 7u);
-            ev.implicit = (uint8_t)((flags >> 7) & 1u);
-            ev.flow = (uint8_t)((flags >> 8) & 1u);
-            ev.multiline = (uint8_t)((flags >> 9) & 1u);
-            ev.borrowed = (int)((flags >> 10) & 1u);
-            uint32_t tag_mode = (flags >> 11) & 3u;
-            uint32_t anchor_mode = (flags >> 13) & 3u;
-            uint32_t anchor_hi = (flags >> 15) & 1u;
-            ev.tag_id = (uint8_t)((flags >> 16) & 0xFFu);
-            if (yt_read_span(t, w, &i, count, &ev.value) != 0) {
+            const uint8_t type = (uint8_t)(flags & 0xFu);
+            const uint8_t style = (uint8_t)((flags >> 4) & 7u);
+            const uint8_t implicit = (uint8_t)((flags >> 7) & 1u);
+            const uint8_t flow = (uint8_t)((flags >> 8) & 1u);
+            const uint32_t tag_mode = (flags >> 11) & 3u;
+            const uint32_t anchor_mode = (flags >> 13) & 3u;
+            const uint32_t anchor_hi = (flags >> 15) & 1u;
+            const uint8_t tag_id = (uint8_t)((flags >> 16) & 0xFFu);
+            const int borrowed = (int)((flags >> 10) & 1u);
+            yep_view value;
+            if (yt_read_span(t, w, &i, count, &value) != 0) {
                 return -1;
             }
+            /* the fused arms first: an untagged, unanchored collection's
+             * start or end, a scalar, an alias (a decline leaves the event
+             * to the sink, on the state the decode left) */
+            if (tag_mode == YTM_ABSENT && anchor_mode == YTM_ABSENT && !anchor_hi) {
+                int rc = 0;
+                switch (type) {
+                case YEP_EV_SEQ_START:
+                    rc = dom_tape_start(d, YEP_DOM_SEQUENCE, style, implicit, flow, tag_id);
+                    break;
+                case YEP_EV_MAP_START:
+                    rc = dom_tape_start(d, YEP_DOM_MAPPING, style, implicit, flow, tag_id);
+                    break;
+                case YEP_EV_SEQ_END:
+                    rc = dom_tape_end(d, 0);
+                    break;
+                case YEP_EV_MAP_END:
+                    rc = dom_tape_end(d, 1);
+                    break;
+                case YEP_EV_SCALAR:
+                    rc = aid == 0 &&
+                         dom_tape_scalar(d, &value, borrowed, tag_id, style, implicit, flow, memo);
+                    break;
+                case YEP_EV_ALIAS:
+                    rc = dom_tape_alias(d, &value, borrowed, tag_id, style, implicit, flow, aid,
+                                        memo);
+                    break;
+                default:
+                    break;
+                }
+                if (rc) {
+                    break;
+                }
+            }
+            yep_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = (yep_event_type)type;
+            ev.style = style;
+            ev.implicit = implicit;
+            ev.flow = flow;
+            ev.multiline = (uint8_t)((flags >> 9) & 1u);
+            ev.borrowed = borrowed;
+            ev.tag_id = tag_id;
+            ev.value = value;
             if (tag_mode != YTM_ABSENT) {
                 if (yt_read_span(t, w, &i, count, &ev.tag) != 0) {
                     return -1;
@@ -697,10 +849,16 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
                 if (yt_read_span(t, w, &i, count, &v) != 0) {
                     return -1;
                 }
+                /* the fused arm first; a decline leaves the state for the
+                 * generic builder below (dom_tape_* touch nothing on 0) */
+                int vb = (v.p >= t->input && v.p <= t->input + t->input_len) ? 1 : 0;
+                if (is_item ? dom_tape_item(d, &v, vb, memo) : dom_tape_open(d, &v, memo)) {
+                    break;
+                }
                 yep_block_value bv;
                 memset(&bv, 0, sizeof(bv));
                 bv.cls = YEP_LVAL_PLAIN;
-                bv.borrowed = (v.p >= t->input && v.p <= t->input + t->input_len) ? 1 : 0;
+                bv.borrowed = (uint8_t)vb;
                 bv.value = v;
                 int rc = is_item ? dom_on_block_item(d, &bv) : dom_on_block_open(d, &v, 0, 0);
                 if (rc < 0) {
@@ -732,6 +890,11 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
                 }
                 aid = (uint32_t)w[i++];
             }
+            /* no properties, no anchor binding: the fused arm's shape */
+            if (tag_mode == YTM_ABSENT && anchor_mode == YTM_ABSENT && !anchor_hi && aid == 0 &&
+                dom_tape_scalar(d, &value, borrowed, tag_id, style, implicit, flow, memo)) {
+                break;
+            }
             if (dom_on_scalar(d, &value, tag_mode ? &tag : NULL, anchor_mode ? &anchor : NULL, aid,
                               tag_id, style, implicit, flow, borrowed) < 0) {
                 return -1;
@@ -743,6 +906,9 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
             v.p = t->input + (uint32_t)w[i];
             v.len = (uint32_t)(w[i] >> 32) & 0xFFFFFFu;
             i++;
+            if (dom_tape_item(d, &v, 1, memo)) {
+                break;
+            }
             yep_block_value bv;
             memset(&bv, 0, sizeof(bv));
             bv.cls = YEP_LVAL_PLAIN;
@@ -757,19 +923,28 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
             uint32_t flags = (uint32_t)(w[i] & 0xFFFFFFFFu);
             uint32_t aid = (uint32_t)(w[i] >> 32) & 0xFFFFFFu;
             i++;
-            yep_block_value bv;
-            memset(&bv, 0, sizeof(bv));
-            bv.cls = (uint8_t)(flags & 7u);
-            bv.borrowed = (int)((flags >> 3) & 1u);
+            uint8_t cls = (uint8_t)(flags & 7u);
+            int borrowed = (int)((flags >> 3) & 1u);
             uint32_t anchor_mode = (flags >> 4) & 3u;
             uint32_t anchor_hi = (flags >> 6) & 1u;
-            yep_view key;
+            yep_view key, val;
             if (yt_read_span(t, w, &i, count, &key) != 0) {
                 return -1;
             }
-            if (yt_read_span(t, w, &i, count, &bv.value) != 0) {
+            if (yt_read_span(t, w, &i, count, &val) != 0) {
                 return -1;
             }
+            /* the fused arm first (a plain unanchored value): a decline
+             * leaves the state for the generic builder below */
+            if (cls == YEP_LVAL_PLAIN && anchor_mode == YTM_ABSENT && !anchor_hi &&
+                dom_tape_pair(d, &key, &val, borrowed, memo)) {
+                break;
+            }
+            yep_block_value bv;
+            memset(&bv, 0, sizeof(bv));
+            bv.cls = cls;
+            bv.borrowed = (uint8_t)borrowed;
+            bv.value = val;
             if (bv.cls == YEP_LVAL_ALIAS) {
                 bv.borrowed = 1; /* the eager builder stamps alias names */
             }
@@ -793,6 +968,9 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
             key.p = t->input + (uint32_t)w[i];
             key.len = (uint32_t)(w[i] >> 32) & 0xFFFFFFu;
             i++;
+            if (dom_tape_open(d, &key, memo)) {
+                break;
+            }
             if (dom_on_block_open(d, &key, 0, 0) < 0) {
                 return -1;
             }
@@ -825,6 +1003,13 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
                 aid = (uint32_t)w[i++];
             }
             size_t close = 0;
+            /* the subtree builds through dom_open_node behind a re-walk
+             * the tape cannot size: where the length guess exceeds the
+             * room, reserve the guess (the pre-seed behavior) — a flow
+             * document never doubles up from the seed */
+            if ((size_t)(d->ncap - d->ncount) < (size_t)ytp_len_guess(t)) {
+                (void)dom_reserve_total(d, d->ncount + ytp_len_guess(t));
+            }
             if (dom_on_flow_build(d, t->input, open, len, 0, 0, anchor, tag, aid, t->max_depth,
                                   &close) != 1) {
                 return -1;
@@ -837,8 +1022,23 @@ int dom_from_ytape(yep_dom* d, const yep_ytape* t) {
         default:
             return -1; /* a span word where an op belongs: corruption */
         }
+        if (memo && (d->memo_state & YEP_FACT_DOWN) != 0u) {
+            break; /* the table stood down on this record */
+        }
     }
-    return 0;
+    *at = i;
+    *sized_p = sized;
+    return i < count ? 1 : 0;
+}
+
+YEP_DOM_ARM static inline int yt_replay_memo(yep_dom* d, const yep_ytape* t, uint32_t* at,
+                                             int* sized_p) {
+    return yt_replay(d, t, at, sized_p, 1);
+}
+
+YEP_DOM_ARM static inline int yt_replay_plain(yep_dom* d, const yep_ytape* t, uint32_t* at,
+                                              int* sized_p) {
+    return yt_replay(d, t, at, sized_p, 0);
 }
 
 /* ---- the fused block runner (TODO.restructure/79, session 3) -------

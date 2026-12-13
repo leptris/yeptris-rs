@@ -97,6 +97,30 @@ typedef struct yep_dnode {
 /* 11's node-size gate, tightened by 64-2c: <= 48 B. */
 YEPTRIS_CT_ASSERT(sizeof(yep_dnode) <= 48);
 
+/* The replay's span memo: one short span per entry (dom.c owns the law).
+ * 128 entries = 3 KiB per document — wider than any table's working set
+ * of repeated keys, far under the small-allocation class. */
+#define YEP_DOM_FACT_MEMO 128u
+typedef struct yep_fact_ent {
+    uint64_t lo, hi; /* the span's bytes, zero-padded to 16 */
+    uint8_t len;
+    uint8_t facts; /* bit 0 no_exotic | bit 1 plain_ok | bit 2 the facts
+                    * are filled | bit 3 the tag is filled */
+    uint8_t tag;   /* the resolver's verdict for the span */
+    uint8_t pad[5];
+} yep_fact_ent;
+
+/* The memo's standing (yep_dom.memo_state): the low bits keep its
+ * BALANCE — a miss adds one, a hit pays one back; the top bit is STOOD
+ * DOWN. A probe costs the walk's own price on a miss (its latency sits in
+ * front of the walk it was meant to spare), so a document that repeats
+ * nothing — wide-mapping's 200,000 distinct keys — must stop paying it:
+ * the ungated table read 0.71x on that shape. ytape.c's replay is
+ * compiled once with the memo and once without; the copies hand off at
+ * the bit. */
+#define YEP_FACT_DOWN 0x80000000u
+#define YEP_FACT_COLD 64u
+
 typedef struct yep_dom {
     const yep_allocator* sys;
     /* Memory guard (the bounded-parse law): when input_len > 0 (set by
@@ -170,6 +194,12 @@ typedef struct yep_dom {
      * their layout. Defaults to 0 (conservative: per-span gates) via
      * yep_dom_create's memset; builder/schema routes stay 0. */
     int input_ascii;
+    uint32_t memo_state; /* the span memo's standing (YEP_FACT_DOWN / the miss run) */
+    /* The replay's span memo (dom.c, the fused builders): a short span's
+     * emit facts and implicit tag by its EXACT bytes. LAST but for the
+     * same reason: the hot fields above keep their layout. Zeroed by
+     * yep_dom_create (a zero entry matches nothing). */
+    yep_fact_ent fact_memo[YEP_DOM_FACT_MEMO];
 } yep_dom;
 
 /* Decodes to the pointer view callers use (defined after yep_dom).
@@ -200,6 +230,11 @@ yep_dom* yep_dom_create(const yep_allocator* sys);
  * back to normal growth. 0 hint skips that reserve. */
 void yep_dom_reserve(yep_dom* d, uint32_t node_hint, uint32_t str_hint);
 
+/* The tape routes' reservation to an EXACT node total (a bound, not a
+ * guess: no power-of-two rounding — see dom.c). 0 ok / allocation or the
+ * bounded-parse cap refused it (advisory: the per-node growth remains). */
+int dom_reserve_total(yep_dom* d, uint32_t total);
+
 /* One-shot sizing from the input (count passes + reserve above) —
  * the single home of the heuristic; parse_impl and the memory bench
  * both call it so the measure and the product can't drift. */
@@ -226,6 +261,44 @@ void dom_link(yep_dom* d, uint32_t parent, uint32_t child);
  * (first placement = key, second = value). Shared by the event sink,
  * the direct builders, and the CBOR decoder. 0 ok, -1 OOM. */
 int dom_place(yep_dom* d, uint32_t id);
+
+/* The replay loop is compiled once per memo state (ytape.c), and THAT is
+ * what the attribute is for: a single call site with a loop-carried flag
+ * compiled one copy with a runtime test instead. It rides the DEFINITIONS
+ * only — the declarations here stay plain, so ThinLTO carries the bodies
+ * across the TU boundary and a build without LTO (or MSVC) simply calls.
+ * The builders below are plain functions: forcing them into the replay
+ * measured a wash (medium 0.995x, wide-mapping 0.978x, deep-nesting
+ * 1.000x — bands straddling 1.0), so they keep the sixteen-register
+ * prologue LTO's own cost model asked for. */
+#if defined(__GNUC__) || defined(__clang__)
+#define YEP_DOM_ARM __attribute__((always_inline))
+#else
+#define YEP_DOM_ARM
+#endif
+
+/* The tape replay's fused builders (the generation lane): the hot
+ * record shapes — a plain `key: value` pair, a scalar, a `key:` open —
+ * built in registers and placed in one round-trip, under the generic
+ * builders' own laws (dom_open_node / dom_set_value / dom_place). Each
+ * answers 1 = built, or 0 = DECLINED having touched no state (the shape
+ * is not its own: capacity, a tag/anchor/alias, an arena copy, a
+ * different frame) — the caller then runs the generic builder, so the
+ * tree is the eager path's either way (the tape differential pins it). */
+int dom_tape_pair(yep_dom* d, const yep_view* key, const yep_view* val, int val_borrowed,
+                  const int memo);
+int dom_tape_scalar(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_id, uint8_t style,
+                    uint8_t implicit, uint8_t flow, const int memo);
+int dom_tape_item(yep_dom* d, const yep_view* value, int borrowed, const int memo); /* the dash
+                                    item: the builder types it (dom_on_block_item's law) */
+int dom_tape_open(yep_dom* d, const yep_view* key, const int memo);
+int dom_tape_start(yep_dom* d, uint8_t kind, uint8_t style, uint8_t implicit, uint8_t flow,
+                   uint8_t tag_id);       /* a collection's START event */
+int dom_tape_end(yep_dom* d, int is_map); /* a collection's END event (the
+                                    odd child's null included) */
+int dom_tape_alias(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_id, uint8_t style,
+                   uint8_t implicit, uint8_t flow, uint32_t anchor_id, const int memo); /* the
+                                    ALIAS event (anchor_id = the TARGET's ordinal) */
 
 /* Mutation-only facts (64-2a): the attached flag and node depth read
  * through lazily-grown side tables; parse-built nodes are unattached

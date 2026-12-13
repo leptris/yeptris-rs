@@ -131,6 +131,7 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
     em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em.w.scr_sys = NULL; /* the raw-realloc law (the caller-buffer route names its owner) */
     em.w.resolver = handle ? ((const yeptris_document*)handle)->dom->resolver : NULL;
     em.w.sink = NULL;
     em.w.watermark = 0;
@@ -140,29 +141,61 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     if (em.w.canonical && !yep_nametab_init(&em.canon_names, emit_sys(em.doc))) {
         return 0;
     }
-    em.w.sc_dec =
-        (uint8_t*)yep_alloc(emit_sys(em.doc), em.doc->dom->ncount > 0 ? em.doc->dom->ncount : 1);
-    if (em.w.sc_dec == NULL) {
-        if (em.canon_names.sys != NULL) {
-            yep_nametab_free(&em.canon_names);
-        }
-        return 0;
-    }
-    size_t need = yep_emit_run(&em, 1);
-    if (buf == NULL || cap < need + 1) {
-        yep_free(emit_sys(em.doc), em.w.sc_dec);
+    if (buf == NULL) {
+        /* the size query: the dry pass counts, and with no wet pass to
+         * feed there is no memo to record — no allocation at all (the
+         * canonical name table, when the options asked for it, still
+         * owns its own) */
+        size_t need = yep_emit_run(&em, 1);
         if (em.canon_names.sys != NULL) {
             yep_nametab_free(&em.canon_names);
         }
         return need;
     }
-    em.w.p = buf;
+    /* ONE wet pass (#352 slice 2's law, brought to the caller buffer):
+     * the dry exact-sizing pass cost as much as the write itself — the
+     * walk is dispatch-bound, not byte-bound — and this route read about
+     * half the malloc route everywhere (into-buffer 0.21-0.49x ryml). So
+     * the bytes go once into a scratch the document's allocator owns
+     * (#904 item 3: emitter-internal, never returned — the fail-injection
+     * harness reaches it), and cross to the caller's buffer only when it
+     * holds them. The contract holds by construction: a buffer too small
+     * for the document is never touched, and the exact size falls out of
+     * the same pass. Routes derive per scalar (no memo): the malloc
+     * route's bytes, through the malloc route's engine. */
+    size_t est = em.doc->dom->input_len + 64;
+    if (est < 256) {
+        est = 256;
+    }
+    char* scr = (char*)yep_alloc(emit_sys(em.doc), est);
+    if (scr == NULL) {
+        if (em.canon_names.sys != NULL) {
+            yep_nametab_free(&em.canon_names);
+        }
+        return 0;
+    }
+    em.w.p = scr;
+    em.w.cap = est;
+    em.w.grow = 1;
+    em.w.scr_sys = emit_sys(em.doc);
     size_t wrote = yep_emit_run(&em, 0);
-    yep_free(emit_sys(em.doc), em.w.sc_dec);
+    em.w.grow = 0;
+    scr = em.w.p; /* a growth moved the scratch — the local is stale */
+    if (em.w.oom) {
+        yep_free(emit_sys(em.doc), scr);
+        if (em.canon_names.sys != NULL) {
+            yep_nametab_free(&em.canon_names);
+        }
+        return 0;
+    }
+    scr[wrote] = '\0';
+    if (cap >= wrote + 1) {
+        memcpy(buf, scr, wrote + 1); /* the document and its terminator */
+    }
+    yep_free(emit_sys(em.doc), scr);
     if (em.canon_names.sys != NULL) {
         yep_nametab_free(&em.canon_names);
     }
-    buf[wrote] = '\0';
     return wrote;
 }
 
@@ -202,6 +235,7 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
     em.w.sv_input = ((const yeptris_document*)handle)->dom->input_base;
     em.w.sv_arena = ((const yeptris_document*)handle)->dom->str;
     em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em.w.scr_sys = NULL; /* the raw-realloc law (the caller-buffer route names its owner) */
     em.w.resolver = ((const yeptris_document*)handle)->dom->resolver;
     em.w.sink = NULL;
     em.w.watermark = 0;
@@ -272,6 +306,7 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
     em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em.w.scr_sys = NULL; /* the raw-realloc law (the caller-buffer route names its owner) */
     em.w.resolver = handle ? ((const yeptris_document*)handle)->dom->resolver : NULL;
     em.w.sink = NULL;
     em.w.watermark = 0;
@@ -433,6 +468,7 @@ static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, 
     em->w.sv_input = NULL;
     em->w.sv_arena = NULL;
     em->w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em->w.scr_sys = NULL; /* the raw-realloc law */
     em->w.resolver = NULL;
     em->w.sink = NULL;
     em->w.watermark = 0;
@@ -566,6 +602,7 @@ char* yep_serialize_json_pretty_ex(const yeptris_document* doc, size_t* len, con
     em.w.sv_input = doc->dom->input_base;
     em.w.sv_arena = doc->dom->str;
     em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em.w.scr_sys = NULL; /* the raw-realloc law (the caller-buffer route names its owner) */
     em.w.resolver = doc->dom->resolver;
     em.w.sink = NULL;
     em.w.watermark = 0;
@@ -644,6 +681,7 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
     em.w.doc_ascii = -1; /* #1490: derived once in yep_emit_run */
+    em.w.scr_sys = NULL; /* the raw-realloc law (the caller-buffer route names its owner) */
     em.w.resolver = handle ? ((const yeptris_document*)handle)->dom->resolver : NULL;
     em.w.sink = sink;
     em.w.sink_ctx = ctx;

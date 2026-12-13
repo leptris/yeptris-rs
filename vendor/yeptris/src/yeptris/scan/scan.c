@@ -8,6 +8,8 @@
 
 #include "common/chartype.h"
 #include "common/simd_text.h"
+#include "encoding/encoding.h" /* the c-printable table (#1877): scan/ reads
+                                * the charset, encoding/ alone declares it */
 #include "scan.h"
 
 size_t yep_scan_break_len(const char* p, size_t len, size_t pos) {
@@ -182,46 +184,86 @@ int yep_plain_first_ok(unsigned char c) {
  * ride it per byte; see the header note). */
 
 int yep_scan_dq_forced(const char* p, uint32_t len) {
-    /* The lead-byte gate (#1846): every forced sequence below leads with a
+    /* The lead-byte gate (#1846): every forced SEQUENCE below leads with a
      * byte >= 0xC2 (NEL C2 85, LS/PS E2 80 A8/A9, the BOM EF BB BF, the
      * noncharacters EF BF BE/BF), so an all-ASCII span is clean without a
      * byte visit. The sweep is the SWAR high-bit test the plain/JSON facts
      * already ride (one OR-test per word); the exact byte table — unchanged
-     * — resumes at the first non-ASCII byte (no lead can sit before it). */
+     * — resumes at the first non-ASCII byte (no lead can sit before it).
+     *
+     * #1877: the gate also stops on the ASCII half of the non-printable
+     * class — a C0 control or DEL, the bytes c-printable excludes — because
+     * those force the escape from INSIDE an all-ASCII span. The masks are
+     * the same two the plain walk rides (a byte < 0x20, the DEL splat), so
+     * the gate stays one branch per word. #1881 adds the one c-printable
+     * member of that byte class, CR: the word mask already stops on it, so
+     * only the tail's byte loop names it. */
     {
+        const uint64_t ONES = 0x0101010101010101ull;
         const uint64_t HIGH = 0x8080808080808080ull;
         uint32_t k = 0;
         while (k + 8 <= len) {
             uint64_t w;
             memcpy(&w, p + k, 8);
-            if (w & HIGH) {
+            if ((w & HIGH) | ((w - ONES * 0x20u) & ~w & HIGH) | yep_swar_eq8(w, ONES * 0x7fu)) {
                 break;
             }
             k += 8;
         }
-        while (k < len && ((unsigned char)p[k] & 0x80u) == 0) {
+        while (k < len && (unsigned char)p[k] != 0x0Du && ((unsigned char)p[k] & 0x80u) == 0 &&
+               yep_ascii_printable((unsigned char)p[k])) {
             k++;
         }
         if (k >= len) {
-            return 0; /* every byte observed: ASCII, so nothing is forced */
+            return 0; /* every byte observed: printable ASCII, nothing forced */
         }
         p += k;
         len -= k;
     }
-    for (uint32_t k = 0; k + 1 < len; k++) {
-        if ((unsigned char)p[k] == 0xc2 && (unsigned char)p[k + 1] == 0x85) {
+    for (uint32_t k = 0; k < len; k++) {
+        unsigned char c = (unsigned char)p[k];
+        /* #1877: the ASCII half of the class — a C0 control save TAB/LF/CR,
+         * or DEL. The range pair comes first so an ordinary byte costs two
+         * compares; the FACT is the table's (encoding/'s — the parser's own
+         * validator), read only on the path where it decides. This arm reads
+         * ONE byte, so the loop runs to the span's last byte: the old
+         * pair-shaped bound (k + 1 < len) would have missed a trailing DEL,
+         * which is exactly where a suffix leaves it.
+         *
+         * #1881: CR is the one byte that is c-printable AND a line break
+         * (b-break ::= CR | LF | CRLF). It rides this arm because the table
+         * clears it, so the break test is named here, where the byte is
+         * already in hand: a raw CR in scalar content is folded by the
+         * single-quoted style (to a space — silent data loss as a value) and
+         * cannot sit in a simple key at all (the re-parse dies), while a
+         * block scalar normalizes its line breaks away — only the
+         * double-quoted \r escape hands the byte back. */
+        if (c < 0x20u || c == 0x7fu) {
+            return c == 0x0Du || !yep_ascii_printable(c);
+        }
+        if (c < 0x80u) {
+            continue;
+        }
+        if (k + 1 >= len) {
+            break; /* a trailing high byte: ill-formed, no pair to test */
+        }
+        /* the C1 controls (c2 80..c2 9f): NEL is a break whose only stable
+         * spelling is its escape, and the rest of the range is not
+         * c-printable at all — one range test covers both (#1877; the
+         * NEL-only pair test this replaces left the range uncovered) */
+        if (c == 0xc2 && (unsigned char)p[k + 1] >= 0x80 && (unsigned char)p[k + 1] <= 0x9f) {
             return 1;
         }
         /* LS/PS are breaks like NEL: only their escapes are stable */
-        if ((unsigned char)p[k] == 0xe2 && k + 2 < len && (unsigned char)p[k + 1] == 0x80 &&
+        if (c == 0xe2 && k + 2 < len && (unsigned char)p[k + 1] == 0x80 &&
             ((unsigned char)p[k + 2] == 0xa8 || (unsigned char)p[k + 2] == 0xa9)) {
             return 1;
         }
-        if ((unsigned char)p[k] == 0xef && k + 2 < len && (unsigned char)p[k + 1] == 0xbb &&
+        if (c == 0xef && k + 2 < len && (unsigned char)p[k + 1] == 0xbb &&
             (unsigned char)p[k + 2] == 0xbf) {
             return 1;
         }
-        if ((unsigned char)p[k] == 0xef && k + 2 < len && (unsigned char)p[k + 1] == 0xbf &&
+        if (c == 0xef && k + 2 < len && (unsigned char)p[k + 1] == 0xbf &&
             ((unsigned char)p[k + 2] == 0xbe || (unsigned char)p[k + 2] == 0xbf)) {
             return 1; /* noncharacter: only its escape re-parses */
         }
@@ -332,17 +374,31 @@ static int is_blank(char c) {
     return c == ' ' || c == '\t';
 }
 
-static int is_break(char c) {
-    return c == '\n' || c == '\r';
-}
+/* is_break() lived here until #1877: the walk's byte loops now reject the
+ * whole class below 0x20 in one range test (a break is inside it), so the
+ * named helper had no caller left. scan/'s break CLASS is still declared
+ * once — yep_break_stopset and yep_scan_break_len above. */
 
 /* The walk behind both entries below. all_ascii receives the run's
  * purity fact ONLY on the paths that observed every byte (the all-boring
  * accept and the full interior scan); the head's early rejects leave 0 =
  * unknown, and the caller's no-exotic twin then takes its own scan
- * (#1846: one pass answers both emit facts on the hot path). */
-static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii) {
+ * (#1846: one pass answers both emit facts on the hot path).
+ *
+ * not_printable receives the #1877 fact: the span carries a code point
+ * OUTSIDE c-printable (the C0 controls save TAB/LF/CR, DEL, or a C1
+ * control save NEL). Those bytes end the plain verdict like a break
+ * does, but they are a different fact: a break is printable and merely
+ * ends a plain scalar, while a non-printable has NO style at all — only
+ * its double-quoted escape can carry it — so every style must demote to
+ * DQ and the fact must survive the all-ASCII early return (DEL and the
+ * C0 range are ASCII bytes). The table itself is encoding/'s
+ * (yep_ascii_printable, the charset SSOT): this walk and the parser's
+ * printable validator read the same predicate, so the emitter can never
+ * write what the parser rejects. */
+static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii, int* not_printable) {
     *all_ascii = 0;
+    *not_printable = 0;
     if (len == 0) {
         return 0; /* empty needs quotes or an empty-value slot */
     }
@@ -467,8 +523,27 @@ static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii) {
             uint64_t blank = space | tab;
             uint64_t colon = YST_ZDET(w, ':');
             uint64_t hash = YST_ZDET(w, '#');
-            /* tab and the breaks reject outright */
-            if (tab | YST_ZDET(w, '\n') | YST_ZDET(w, '\r')) {
+            /* tab and the breaks reject outright — and so does everything
+             * else below 0x20 plus DEL (#1877: the c-printable ASCII half,
+             * the same table the validator enforces). One masked test for
+             * the whole class; the three printable members are sorted out
+             * only on the reject path, where the fact decides whether the
+             * value merely cannot be PLAIN (tab, a break) or cannot ride
+             * any style at all (the rest of C0, DEL).
+             *
+             * Both masks are the borrow-chain form, so either can flag a
+             * printable lane sitting ABOVE a real hit (a space over a tab,
+             * '~' over DEL). That over-reports the FACT on a span that is
+             * being rejected anyway, and the fact is re-derived EXACTLY
+             * wherever it decides anything: yep_scan_dq_forced runs the
+             * byte table from the first suspicious byte. The byte loop
+             * below is exact per byte. */
+            uint64_t low = (w - ONES * 0x20u) & ~w & HIGH; /* a byte < 0x20 */
+            uint64_t del = YST_ZDET(w, 0x7fu);
+            if (low | del) {
+                if ((low & ~(tab | YST_ZDET(w, '\n') | YST_ZDET(w, '\r'))) | del) {
+                    *not_printable = 1;
+                }
                 return 0;
             }
             /* ':' + blank next: (blank >> 8) pulls lane i+1's flag down
@@ -497,15 +572,33 @@ static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii) {
         for (; i < len; i++) {
             char c = p[i];
             hb |= (unsigned char)c;
-            if (is_break(c) || c == '\t') {
+            if ((unsigned char)c < 0x20u || (unsigned char)c == 0x7Fu) {
+                /* the union of c-printable's ASCII exclusions with the three
+                 * whitespace members that end a plain scalar — ONE range
+                 * pair, so the ordinary byte pays two compares and no call
+                 * (the accept-list form of the same table costs five). The
+                 * FACT stays the table's: it is read only on this path. */
+                *not_printable = !yep_ascii_printable((unsigned char)c);
                 return 0;
             }
             if ((unsigned char)c == 0xE2 && i + 2 < len && (unsigned char)p[i + 1] == 0x80 &&
                 ((unsigned char)p[i + 2] & 0xFE) == 0xA8) {
                 return 0; /* a raw LS/PS re-parses as a line break */
             }
-            if ((unsigned char)c == 0xC2 && i + 1 < len && (unsigned char)p[i + 1] == 0x85) {
-                return 0; /* a raw NEL ditto */
+            /* the C1 controls (the UTF-8 pairs c2 80..c2 9f): NEL is a BREAK
+             * in YAML — raw it would fold on re-parse — and the rest of the
+             * range is not c-printable at all, so no style but the escape
+             * carries it (#1877; the NEL-only test this replaces was the
+             * one member of the range that was covered) */
+            if ((unsigned char)c == 0xC2 && i + 1 < len) {
+                unsigned char c1 = (unsigned char)p[i + 1];
+                if (c1 == 0x85u) {
+                    return 0;
+                }
+                if (c1 >= 0x80u && c1 <= 0x9Fu) {
+                    *not_printable = 1;
+                    return 0;
+                }
             }
             if (c == ':') {
                 if (i + 1 >= len || is_blank(p[i + 1])) {
@@ -534,17 +627,27 @@ static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii) {
 
 int yep_scan_plain_safe(const char* p, uint32_t len) {
     int all_ascii;
-    return plain_safe_walk(p, len, &all_ascii);
+    int not_printable;
+    return plain_safe_walk(p, len, &all_ascii, &not_printable);
 }
 
 int yep_scan_scalar_facts(const char* p, uint32_t len, int* plain_ok) {
     int all_ascii = 0;
-    *plain_ok = plain_safe_walk(p, len, &all_ascii);
+    int not_printable = 0;
+    *plain_ok = plain_safe_walk(p, len, &all_ascii, &not_printable);
     /* plain-safety does NOT imply the no-exotic verdict (a mid-token BOM
      * and the noncharacters ride plain but force the escape), while an
      * observed-ASCII span does: no forced sequence exists without its
      * high lead byte. Only a non-ASCII (or head-rejected) span pays the
-     * second scan, itself gated on the same high-bit sweep. */
+     * second scan, itself gated on the same high-bit sweep.
+     *
+     * #1877: a non-printable is the one forced class that IS ASCII (DEL and
+     * the C0 controls) — the walk above saw it and answered, so the fact
+     * rides out here instead of through the all-ASCII early return that
+     * used to hide it. */
+    if (not_printable) {
+        return 0;
+    }
     if (all_ascii) {
         return 1;
     }

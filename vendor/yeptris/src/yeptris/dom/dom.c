@@ -13,6 +13,9 @@
 
 #include <yeptris/resolve.h> /* the tag-id SSOT (the strict literal arm) */
 
+#include "resolve/resolver.h" /* yep_tag_id + the resolver vtable (the tape
+                                 replay's fused builders type through it) */
+
 /* The bounded-parse caps: each node consumes at least one input byte
  * (the grammar guarantees it), so len + 1024 is airtight for valid
  * documents; docs and anchors are sparser still. The arena copies
@@ -196,6 +199,31 @@ static yep_sview dom_str_in(yep_dom* d, const yep_view* v, int borrowed) {
  * given metadata; tag/anchor views encode through dom_str_in (tags and
  * event-path anchors copy to the arena; input-backed views borrow).
  * tag_id stays 0 — the caller resolves (scalars) or leaves 0. */
+
+/* The two fact bits as one byte (the replay's memo carries them so). */
+#define YEP_FACT_NOEXOTIC 1u
+#define YEP_FACT_PLAINOK 2u
+#define YEP_FACT_HAVE 4u
+#define YEP_FACT_TAG 8u
+
+/* dom_set_value's two verdicts for one span, priced by its recorded
+ * STYLE. A single- or double-quoted scalar is never written plain: the
+ * route reads plain_ok for the plain and the block styles only, and the
+ * fused member takes plain-styled pairs — so a quoted one carries the
+ * no-exotic verdict alone (the dq-forced sweep: an ASCII span answers
+ * it without a byte visit) and plain_ok stays 0 = unknown = derive, the
+ * value every mutation-built node already has. The walk, never the memo:
+ * this is the generic builders' entry (the fused arms' twin is below).
+ * Every builder has set the node's style before the value arrives. */
+static inline uint8_t dom_facts_of(const yep_view* v, uint8_t style) {
+    if (style == YEP_STYLE_SINGLE_QUOTED || style == YEP_STYLE_DOUBLE_QUOTED) {
+        return yep_scan_dq_forced(v->p, v->len) ? 0u : YEP_FACT_NOEXOTIC;
+    }
+    int plain_ok = 0;
+    const int no_exotic = yep_scan_scalar_facts(v->p, v->len, &plain_ok);
+    return (uint8_t)((no_exotic ? YEP_FACT_NOEXOTIC : 0u) | (plain_ok ? YEP_FACT_PLAINOK : 0u));
+}
+
 /* Value assign + the emit-side fact bits (issues #352 lanes 2-3):
  * no_exotic is "verified clean" of the dq-forced byte set (sc_route
  * skips its rescan); plain_ok is the full plain-safety verdict (the
@@ -204,14 +232,24 @@ static yep_sview dom_str_in(yep_dom* d, const yep_view* v, int borrowed) {
  * through here so no path can leave a dirty scalar marked clean. The
  * two verdicts ride ONE walk (#1846): an all-ASCII span — the common
  * case — is no-exotic by construction, so the plain-safety pass answers
- * both and only a non-ASCII span pays the dq-forced rescan. */
+ * both and only a non-ASCII span pays the dq-forced rescan. Priced by the
+ * recorded style (dom_facts_of): a quoted scalar needs the one verdict. */
 static void dom_set_value(yep_dom* d, uint32_t id, const yep_view* v, int borrowed) {
     d->nodes[id].value = dom_str_in(d, v, borrowed);
-    int plain_ok = 0;
-    const int no_exotic = yep_scan_scalar_facts(v->p, v->len, &plain_ok);
-    d->nodes[id].no_exotic = (uint8_t)no_exotic;
-    d->nodes[id].plain_ok = (uint8_t)plain_ok;
+    const uint8_t f = dom_facts_of(v, d->nodes[id].style);
+    d->nodes[id].no_exotic = (uint8_t)(f & YEP_FACT_NOEXOTIC);
+    d->nodes[id].plain_ok = (uint8_t)((f >> 1) & 1u);
 }
+
+/* The fresh-node template (TODO.restructure/73): one 48 B move replaces
+ * memset + four sentinel patches — the hot per-node init. File-scope so
+ * the tape replay's fused builders compose the same node in registers. */
+static const yep_dnode k_dnode_init = {
+    .first_child = UINT32_MAX,
+    .last_child = UINT32_MAX,
+    .next_sibling = UINT32_MAX,
+    .target = UINT32_MAX,
+};
 
 uint32_t dom_open_node(yep_dom* d, uint8_t kind, const yep_view* tag, const yep_view* anchor,
                        int anchor_borrowed, uint8_t style, uint8_t implicit, uint8_t flow) {
@@ -219,15 +257,7 @@ uint32_t dom_open_node(yep_dom* d, uint8_t kind, const yep_view* tag, const yep_
         return UINT32_MAX;
     }
     yep_dnode* n = &d->nodes[d->ncount];
-    /* template copy: one 48 B move replaces memset + four sentinel
-     * patches (TODO.restructure/73) — the hot per-node init */
-    static const yep_dnode k_init = {
-        .first_child = UINT32_MAX,
-        .last_child = UINT32_MAX,
-        .next_sibling = UINT32_MAX,
-        .target = UINT32_MAX,
-    };
-    *n = k_init;
+    *n = k_dnode_init;
     n->kind = kind;
     n->tag = dom_str_in(d, tag, 0);
     n->anchor = dom_str_in(d, anchor, anchor_borrowed);
@@ -433,6 +463,418 @@ int dom_place(yep_dom* d, uint32_t id) {
     return 0;
 }
 
+/* ---- the tape replay's fused builders (the generation lane) ----
+ *
+ * The lazy route's materializer built each record through the generic
+ * path: dom_open_node (the grow check, the 48 B template copy, two NULL
+ * tag/anchor encodings), dom_set_value (the value encode + the two fact
+ * bits), dom_place (the frame walk) — six to eight calls per `key: value`
+ * pair — and every node's header went to memory as four separate bitfield
+ * read-modify-writes AFTER the template's wide stores.
+ *
+ * These arms build the hot shapes in registers instead: the node is
+ * composed whole (header, facts, tag, view) and stored with plain wide
+ * moves, a pair's two links form in one placement round-trip, and the
+ * span memo answers a repeated span's facts and tag without the walk. Every
+ * law is the generic path's — dom_open_node's template, dom_set_value's
+ * encode + facts, dom_place's pairing, the event sink's frame push and
+ * pop — and each arm DECLINES (returns 0)
+ * on anything but the shape it owns, having touched no state, so the
+ * caller runs the generic builder on exactly the state it had. A document
+ * cannot take a different tree for the fusion.
+ *
+ * Shape owned: capacity already in hand (no growth, no arena write —
+ * the span borrows the input window or is empty), no tag, no anchor, no
+ * alias BINDING (an ALIAS event's target lookup is owned; its anchor and
+ * tag views are not). A pair lands in the mapping on the stack top with the frame's
+ * key slot free (the key takes the slot, the value pairs with it); a
+ * scalar follows dom_place's law under the top (the slot flip, the
+ * pairing, or a sequence link); an open places the fresh mapping there
+ * and parks the key in ITS frame. Anything else is the generic path's. */
+
+/* The input-borrowed value encode of dom_str_in's zero-copy arm (the
+ * empty span's encoding included) — 0 when the span would need the arena
+ * (an engine-pool span, or one the builder must copy: borrowed = 0). */
+static inline int dom_borrow_span(yep_sview* sv, const yep_dom* d, const yep_view* v,
+                                  int borrowed) {
+    if (v->len == 0) {
+        sv->off = 0;
+        sv->len = 0;
+        return 1;
+    }
+    if (!borrowed || d->input_base == NULL ||
+        (size_t)(v->p - d->input_base) + v->len > d->input_len) {
+        return 0;
+    }
+    *sv = yep_sv_input(d, *v);
+    return 1;
+}
+
+/* ---- the replay's span memo ----
+ *
+ * The two emit facts and the implicit tag are functions of a span's BYTES
+ * alone, and table-shaped documents repeat a handful of short spans — every
+ * key of every row — tens of thousands of times. The walk that prices the
+ * facts is the materializer's majority (61% of its CPU time on medium.yaml;
+ * the dom-generation ledger row carries the differential), so the replay
+ * answers a repeated span from a small per-document table.
+ *
+ * The key is EXACT — the span's bytes, zero-padded to 16, with its length —
+ * never a hash: a hit IS the same bytes, so the memo cannot answer a
+ * different verdict than the walk. The table is direct-mapped off a cheap
+ * mix; a collision evicts. Not memoizable: a span under four bytes (the
+ * walk is the probe's own price there — deep-nesting's two-byte keys read
+ * 0.98x ungated), one past 16 bytes, and one the input window cannot serve
+ * 16 safe bytes of (an engine-pool span, one at the window's end).
+ *
+ * A MISS is not free: the probe's latency sits in front of the walk it
+ * meant to spare, so on a document that repeats nothing the table is pure
+ * cost — wide-mapping's 200,000 distinct keys read 0.71x ungated. The memo
+ * keeps the BALANCE — a miss adds one, a hit pays one back — and STANDS
+ * DOWN when it is YEP_FACT_COLD behind (a hit saves about what a miss
+ * costs, so the break-even is half the probes); the replay's own clock
+ * re-arms it, since a unique-key header can precede a table body.
+ *
+ * Build-held: the table lives in the document and only the fused builders
+ * under the lazy materialization's mutex touch it; the eager builders and
+ * the mutation API never do. */
+
+/* Probe: *hit = 1 with the entry holding the span's facts; 0 with the
+ * entry CLAIMED for the span (the caller fills it), or NULL when the span
+ * is not memoizable. */
+static inline yep_fact_ent* dom_span_memo(yep_dom* d, const yep_view* v, int* hit) {
+    const uint32_t len = v->len;
+    if (len < 4 || len > 16 || d->input_base == NULL) {
+        return NULL; /* under four bytes the walk is the probe's own price */
+    }
+    uint32_t st = d->memo_state; /* "stood down" is the CALLER's test: the
+                                  * replay runs a copy that never probes */
+    const size_t off = (size_t)(v->p - d->input_base);
+    if (off > d->input_len || d->input_len - off < 16) {
+        return NULL; /* outside the window, or under 16 bytes of headroom */
+    }
+    /* the zero-padding, by table: never a variable shift — the first
+     * version masked the low word with `1ull << (len * 8)`, a shift by 64
+     * at exactly eight bytes (UB; a ZERO key on arm64, so every 8-byte
+     * span false-hit the first one), and the fix's first draft indexed this
+     * table with the length itself, past its end for a span over eight
+     * bytes. The UBSan gate caught both; test_ytape's
+     * SpanMemoIsExactAtEightBytes pins the consequence of each. The
+     * Release parity corpus passed on BOTH — 1,974 files, by luck. */
+    static const uint64_t k_pad[9] = {
+        0u,           0xffu,         0xffffu,         0xffffffu,
+        0xffffffffu,  0xffffffffffu, 0xffffffffffffu, 0xffffffffffffffu,
+        ~(uint64_t)0u};
+    uint64_t lo, hi = 0;
+    memcpy(&lo, v->p, 8);
+    if (len <= 8) {
+        lo &= k_pad[len]; /* the bytes past the span read as zero */
+    } else {
+        memcpy(&hi, v->p + 8, 8); /* the low word is all span */
+        hi &= k_pad[len - 8];
+    }
+    yep_fact_ent* e =
+        &d->fact_memo[(((lo ^ hi) * 0x9E3779B97F4A7C15ull) >> 57) & (YEP_DOM_FACT_MEMO - 1u)];
+    *hit = (e->facts & YEP_FACT_HAVE) != 0 && e->len == (uint8_t)len && e->lo == lo && e->hi == hi;
+    if (*hit) {
+        if (st != 0u) {
+            d->memo_state = st - 1u; /* a hit pays a miss back */
+        }
+        return e;
+    }
+    d->memo_state = ++st >= YEP_FACT_COLD ? YEP_FACT_DOWN : st;
+    e->len = (uint8_t)len;
+    e->lo = lo;
+    e->hi = hi;
+    e->facts = 0;
+    return e;
+}
+
+/* dom_set_value's two facts for one span, through the memo or the walk.
+ * `memo` is a compile-time constant per replay copy (ytape.c): the probe
+ * folds away entirely in the copy that runs without the table. A quoted
+ * style takes dom_facts_of directly: its one verdict is the sweep the
+ * probe would cost anyway. */
+static inline uint8_t dom_span_facts(yep_dom* d, const yep_view* v, uint8_t style, const int memo) {
+    if (!memo || style == YEP_STYLE_SINGLE_QUOTED || style == YEP_STYLE_DOUBLE_QUOTED) {
+        return dom_facts_of(v, style);
+    }
+    int hit = 0;
+    yep_fact_ent* e = dom_span_memo(d, v, &hit);
+    if (hit) {
+        return (uint8_t)(e->facts & (YEP_FACT_NOEXOTIC | YEP_FACT_PLAINOK));
+    }
+    const uint8_t f = dom_facts_of(v, style);
+    if (e != NULL) {
+        e->facts = (uint8_t)(f | YEP_FACT_HAVE);
+    }
+    return f;
+}
+
+/* The facts plus the span's implicit tag. The built-in resolvers are pure
+ * functions of the bytes with no ctx; one carrying a ctx is never memoized
+ * (it may keep state). */
+static inline uint8_t dom_span_facts_tag(yep_dom* d, const yep_view* v, const yep_resolver* r,
+                                         yep_tag_id* tag, const int memo) {
+    const int pure = r->ctx == NULL;
+    int hit = 0;
+    yep_fact_ent* e = memo ? dom_span_memo(d, v, &hit) : NULL;
+    if (hit && (!pure || (e->facts & YEP_FACT_TAG))) { /* hit: the facts
+                                       are filled; the tag only when pure */
+        *tag = e->tag;
+        return (uint8_t)(e->facts & (YEP_FACT_NOEXOTIC | YEP_FACT_PLAINOK));
+    }
+    uint8_t f;
+    if (hit) {
+        f = (uint8_t)(e->facts & (YEP_FACT_NOEXOTIC | YEP_FACT_PLAINOK));
+    } else {
+        f = dom_facts_of(v, YEP_STYLE_PLAIN); /* the callers are plain implicit */
+        if (e != NULL) {
+            e->facts = (uint8_t)(f | YEP_FACT_HAVE);
+        }
+    }
+    *tag = r->resolve(NULL, v->p, v->len);
+    if (pure && e != NULL) {
+        e->tag = *tag;
+        e->facts |= YEP_FACT_TAG;
+    }
+    return f;
+}
+
+/* A plain implicit scalar composed whole: the template, the kind, the
+ * borrowed view, dom_set_value's two facts, the resolved tag. */
+static inline yep_dnode dom_tape_node(yep_sview value, uint8_t facts, uint8_t style,
+                                      uint8_t implicit, uint8_t flow, yep_tag_id tag_id) {
+    yep_dnode n = k_dnode_init;
+    n.kind = YEP_DOM_SCALAR;
+    n.style = style;
+    n.implicit = implicit;
+    n.flow = flow;
+    n.no_exotic = (uint8_t)(facts & YEP_FACT_NOEXOTIC);
+    n.plain_ok = (uint8_t)((facts >> 1) & 1u);
+    n.tag_id = tag_id;
+    n.value = value;
+    return n;
+}
+
+/* The capacity + state guard every fused arm opens with. */
+static inline int dom_tape_room(const yep_dom* d, uint32_t nodes) {
+    return d->depth > 0 && !d->oom && d->ncap - d->ncount >= nodes;
+}
+
+int dom_tape_pair(yep_dom* d, const yep_view* key, const yep_view* val, int val_borrowed,
+                  const int memo) {
+    if (!dom_tape_room(d, 2)) {
+        return 0;
+    }
+    const uint32_t top = d->stack[d->depth - 1];
+    if (d->nodes[top].kind != YEP_DOM_MAPPING || d->map_pending_key[d->depth - 1]) {
+        return 0;
+    }
+    yep_sview ksv, vsv;
+    if (!dom_borrow_span(&ksv, d, key, 1) || !dom_borrow_span(&vsv, d, val, val_borrowed)) {
+        return 0;
+    }
+    const yep_resolver* r = yep_dom_resolver(d);
+    const uint32_t kid = d->ncount;
+    const uint32_t vid = kid + 1;
+    yep_tag_id ktag = 0, vtag = 0; /* out-params first: an argument's
+                                    * evaluation is unsequenced */
+    const uint8_t kf = dom_span_facts_tag(d, key, r, &ktag, memo);
+    const uint8_t vf = dom_span_facts_tag(d, val, r, &vtag, memo);
+    yep_dnode kn = dom_tape_node(ksv, kf, YEP_STYLE_PLAIN, 1, 0, ktag);
+    yep_dnode vn = dom_tape_node(vsv, vf, YEP_STYLE_PLAIN, 1, 0, vtag);
+    kn.next_sibling = vid;
+    d->nodes[kid] = kn;
+    d->nodes[vid] = vn;
+    d->ncount = vid + 1;
+    /* dom_place(kid) — the frame's free slot — then dom_place(vid): both
+     * links off one hot parent line */
+    yep_dnode* p = &d->nodes[top];
+    if (p->count == 0) {
+        p->first_child = kid;
+    } else {
+        d->nodes[p->last_child].next_sibling = kid;
+    }
+    p->last_child = vid;
+    p->count += 2;
+    d->child_cache_id = UINT32_MAX; /* every link invalidates (#377) */
+    d->child_cache_len = 0;
+    return 1;
+}
+
+/* dom_place's law under the stack top, for a node the arm has just
+ * stored: a mapping's free slot takes it, a filled one pairs with it,
+ * anything else links it. */
+static void dom_tape_place(yep_dom* d, uint32_t id) {
+    const uint32_t top = d->stack[d->depth - 1];
+    yep_dnode* p = &d->nodes[top];
+    if (p->kind == YEP_DOM_MAPPING) {
+        if (!d->map_pending_key[d->depth - 1]) {
+            d->pending_key_id[d->depth - 1] = id;
+            d->map_pending_key[d->depth - 1] = 1;
+            return;
+        }
+        d->map_pending_key[d->depth - 1] = 0;
+        dom_link(d, top, d->pending_key_id[d->depth - 1]); /* key */
+        dom_link(d, top, id);                              /* value */
+        return;
+    }
+    dom_link(d, top, id);
+}
+
+static int dom_tape_scalar_impl(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_id,
+                                uint8_t style, uint8_t implicit, uint8_t flow, int resolve_tag,
+                                const int memo) {
+    if (!dom_tape_room(d, 1)) {
+        return 0;
+    }
+    yep_sview vsv;
+    if (!dom_borrow_span(&vsv, d, value, borrowed)) {
+        return 0;
+    }
+    const yep_resolver* r = yep_dom_resolver(d);
+    uint8_t f;
+    if (resolve_tag) {
+        f = dom_span_facts_tag(d, value, r, &tag_id, memo);
+    } else {
+        f = dom_span_facts(d, value, style, memo);
+    }
+    const uint32_t id = d->ncount;
+    d->nodes[id] = dom_tape_node(vsv, f, style, implicit, flow, tag_id);
+    d->ncount = id + 1;
+    dom_tape_place(d, id);
+    return 1;
+}
+
+int dom_tape_scalar(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_id, uint8_t style,
+                    uint8_t implicit, uint8_t flow, const int memo) {
+    return dom_tape_scalar_impl(d, value, borrowed, tag_id, style, implicit, flow, 0, memo);
+}
+
+/* The dash item's twin (dom_on_block_item): a plain implicit scalar the
+ * BUILDER types through the resolver — the record carries no tag. */
+int dom_tape_item(yep_dom* d, const yep_view* value, int borrowed, const int memo) {
+    return dom_tape_scalar_impl(d, value, borrowed, 0, YEP_STYLE_PLAIN, 1, 0, 1, memo);
+}
+
+/* An ALIAS event: the target resolves through the anchor table, the node
+ * carries the name and the target, then the placement. An unbound target
+ * is the event path's -1 (the arm declines; the sink answers it). */
+int dom_tape_alias(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_id, uint8_t style,
+                   uint8_t implicit, uint8_t flow, uint32_t anchor_id, const int memo) {
+    const uint32_t target = dom_anchor_get(d, anchor_id);
+    if (target == UINT32_MAX || !dom_tape_room(d, 1)) {
+        return 0;
+    }
+    yep_sview vsv;
+    if (!dom_borrow_span(&vsv, d, value, borrowed)) {
+        return 0;
+    }
+    const uint32_t id = d->ncount;
+    yep_dnode n =
+        dom_tape_node(vsv, dom_span_facts(d, value, style, memo), style, implicit, flow, tag_id);
+    n.kind = YEP_DOM_ALIAS;
+    n.target = target;
+    d->nodes[id] = n;
+    d->ncount = id + 1;
+    dom_tape_place(d, id);
+    return 1;
+}
+
+/* A collection's START event (the YEP_EV_SEQ_START / MAP_START case):
+ * the node, its placement under the top, then the push of its own frame
+ * with the key slot free. An anchored collection is the generic path's
+ * (the binding is dom_anchor_set's). */
+int dom_tape_start(yep_dom* d, uint8_t kind, uint8_t style, uint8_t implicit, uint8_t flow,
+                   uint8_t tag_id) {
+    if (!dom_tape_room(d, 1) || d->depth >= YEP_DOM_MAX_DEPTH) {
+        return 0;
+    }
+    const uint32_t id = d->ncount;
+    yep_dnode n = k_dnode_init;
+    n.kind = kind;
+    n.style = style;
+    n.implicit = implicit;
+    n.flow = flow;
+    n.tag_id = tag_id;
+    d->nodes[id] = n;
+    d->ncount = id + 1;
+    dom_tape_place(d, id);
+    d->map_pending_key[d->depth] = 0;
+    d->stack[d->depth] = id;
+    d->depth++;
+    return 1;
+}
+
+/* A collection's END event: the frame pops — a mapping's unpaired key
+ * takes its null first (the event path's law: "k:" with nothing is a
+ * null in every other position). */
+int dom_tape_end(yep_dom* d, int is_map) {
+    if (d->depth == 0) {
+        return 0; /* the event path answers -1 for an unbalanced end */
+    }
+    if (is_map) {
+        const uint32_t top = d->stack[d->depth - 1];
+        if (d->nodes[top].kind == YEP_DOM_MAPPING && d->map_pending_key[d->depth - 1]) {
+            if (d->oom || d->ncap - d->ncount < 1) {
+                return 0;
+            }
+            const uint32_t nid = d->ncount;
+            yep_dnode n = k_dnode_init;
+            n.kind = YEP_DOM_SCALAR;
+            n.style = YEP_STYLE_PLAIN;
+            n.implicit = 1;
+            d->nodes[nid] = n;
+            d->ncount = nid + 1;
+            dom_link(d, top, d->pending_key_id[d->depth - 1]);
+            dom_link(d, top, nid);
+            d->map_pending_key[d->depth - 1] = 0;
+        }
+    }
+    d->depth--;
+    return 1;
+}
+
+int dom_tape_open(yep_dom* d, const yep_view* key, const int memo) {
+    if (!dom_tape_room(d, 2) || d->depth >= YEP_DOM_MAX_DEPTH) {
+        return 0;
+    }
+    yep_sview ksv;
+    if (!dom_borrow_span(&ksv, d, key, 1)) {
+        return 0;
+    }
+    const uint32_t mid = d->ncount;
+    const uint32_t kid = mid + 1;
+    const uint32_t top = d->stack[d->depth - 1];
+    yep_dnode* p = &d->nodes[top];
+    if (p->kind == YEP_DOM_MAPPING) {
+        if (!d->map_pending_key[d->depth - 1]) {
+            d->pending_key_id[d->depth - 1] = mid; /* dom_place(mid): the slot */
+            d->map_pending_key[d->depth - 1] = 1;
+        } else {
+            d->map_pending_key[d->depth - 1] = 0;
+            dom_link(d, top, d->pending_key_id[d->depth - 1]);
+            dom_link(d, top, mid);
+        }
+    } else {
+        dom_link(d, top, mid);
+    }
+    const yep_resolver* r = yep_dom_resolver(d);
+    yep_tag_id ktag = 0;
+    const uint8_t kf = dom_span_facts_tag(d, key, r, &ktag, memo);
+    yep_dnode mn = k_dnode_init;
+    mn.kind = YEP_DOM_MAPPING;
+    d->nodes[mid] = mn;
+    d->nodes[kid] = dom_tape_node(ksv, kf, YEP_STYLE_PLAIN, 1, 0, ktag);
+    d->ncount = kid + 1;
+    d->map_pending_key[d->depth] = 1; /* the new frame: its key is pending */
+    d->pending_key_id[d->depth] = kid;
+    d->stack[d->depth] = mid;
+    d->depth++;
+    return 1;
+}
+
 int yep_dom_on_event(void* ctx, const yep_event* ev) {
     yep_dom* d = (yep_dom*)ctx;
     switch (ev->type) {
@@ -546,6 +988,37 @@ void yep_dom_reserve(yep_dom* d, uint32_t node_hint, uint32_t str_hint) {
     if (str_hint > d->str_cap) {
         (void)str_grow(d, str_hint);
     }
+}
+
+/* An advisory reservation to an EXACT node total (the tape routes).
+ * yep_dom_reserve rounds a hint up to a power of two — right for a
+ * content-derived guess, which may overshoot by anything up to 2x but
+ * must not fall short. A tape's count is a BOUND, not a guess: the
+ * rounding would only be block the document never touches, and the node
+ * block's cost is its VIRTUAL size — on macOS malloc a block past ~1.5
+ * MiB is madvise(d) away at free and every document re-faults each page
+ * it touches, where a smaller one keeps its pages warm between parses
+ * (the generation-lane row carries the measurement). Capacity for
+ * `total` nodes, rounded to 64; growth stays on the doubling law past it. */
+int dom_reserve_total(yep_dom* d, uint32_t total) {
+    if (total <= d->ncap) {
+        return 1;
+    }
+    /* the bounded-parse cap, on the target: a node consumes an input byte */
+    if (d->input_len != 0 && (size_t)total > d->input_len + 1024) {
+        return 0;
+    }
+    const uint32_t cap = total > UINT32_MAX - 63u ? UINT32_MAX : (total + 63u) & ~63u;
+    yep_dnode* nd = yep_pool_alloc(d->pool, (size_t)cap * sizeof(yep_dnode), 16);
+    if (nd == NULL) {
+        return 0;
+    }
+    if (d->ncount > 0) {
+        memcpy(nd, d->nodes, (size_t)d->ncount * sizeof(yep_dnode));
+    }
+    d->nodes = nd;
+    d->ncap = cap;
+    return 1;
 }
 
 /* Content-derived sizing (TODO.impl/06): three SIMD count passes,
@@ -714,7 +1187,6 @@ void yep_dom_destroy(yep_dom* d) {
  * trees cannot diverge (the flow-direct-diff ctest pins it). */
 
 #include "parse/scalars.h"
-#include "resolve/resolver.h"
 #include "scan/json.h"
 #include "scan/scan.h"
 
@@ -1089,8 +1561,12 @@ int dom_from_tape(yep_dom* d, const yeptris_json_tape* t) {
      * document, each retired block staying in the pool until the
      * document dies). The other materializers pre-size from the input
      * length (yep_dom_prepare_len); this one never did. Advisory: the
-     * per-node growth stays for OOM and the odd-child pairing. */
-    yep_dom_reserve(d, t->count > UINT32_MAX ? UINT32_MAX : (uint32_t)t->count, 0);
+     * per-node growth stays for OOM and the odd-child pairing (whose
+     * nulls are the +64: one node past the record count per odd map). The
+     * reservation is exact — a record count is a bound, not a guess
+     * (dom_reserve_total). */
+    (void)dom_reserve_total(d,
+                            t->count >= UINT32_MAX - 64u ? UINT32_MAX : (uint32_t)t->count + 64u);
     const char* src = (const char*)t->_src;
     d->depth = 0;
     for (uint32_t i = 0; i < t->count; i++) {

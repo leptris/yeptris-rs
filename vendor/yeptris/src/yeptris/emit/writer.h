@@ -71,10 +71,16 @@ typedef struct yep_writer {
     int oom;
     int bounded; /* #352: caller-owned fixed buffer — an oversized write
                     sets oom and keeps counting (the needed size falls
-                    out of the same pass); wr_grow is never called */
+                    out of the same pass); wr_grow is never called.
+                    * #1876: the law holds in EVERY write primitive — the
+                    * fused spans carry their own copy of the same test
+                    * (they bypass wr_reserve), and the terminator never
+                    * lands at or past p + cap */
     /* #739 lane 1: writable bytes guaranteed at w->p + w->len. The
      * grow/flush checks run once per refill instead of once per byte;
-     * 0 at run entry and whenever the guarantee lapses. */
+     * 0 at run entry and whenever the guarantee lapses. The bounded
+     * route holds one too (#1876): cap - len - 1, the room the law
+     * actually allows, so the bound is priced per refill, not per write. */
     size_t reserve;
     int in_flow;                         /* scalars inside flow collections: plain must drop
                                             ',', '[', ']', '{', '}' — flow terminators */
@@ -96,6 +102,23 @@ typedef struct yep_writer {
                                             gates per span (wr_span_ascii); -1 = not yet
                                             computed (yep_emit_run derives it once, shared
                                             dry/wet) */
+    /* The flow segment assembler (writer.c): a line segment of flow output
+     * gathered on yep_emit_run's stack and handed to wr_put in ONE put —
+     * the flow walks' per-token writes (quote, key, ": ", value) were
+     * 60-70% dispatch and primitive-call overhead. NULL = inactive (the
+     * marshal reader's writers never enter the YAML walk). Appended
+     * AFTER doc_ascii on purpose: the hot fields above keep main's exact
+     * offsets and cache-line layout. */
+    char* seg;
+    uint32_t seg_len;
+    /* The owner of a route's SCRATCH output buffer (#904 item 3): when
+     * set, wr_grow allocates the bigger block through this allocator and
+     * copies — no realloc may touch a block the allocator owns. Only the
+     * caller-buffer route (yeptris_serialize_into) sets it: its buffer is
+     * emitter-internal, never returned, so the document's allocator owns
+     * it and the fail-injection harness reaches it. NULL everywhere else:
+     * the raw-realloc law (returned buffers, the caller's own bytes). */
+    const yep_allocator* scr_sys;
 } yep_writer;
 
 typedef struct yep_emitter {

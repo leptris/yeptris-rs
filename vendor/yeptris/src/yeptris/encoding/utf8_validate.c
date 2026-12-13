@@ -19,6 +19,11 @@
  * except TAB/LF/CR, DEL, C1 except NEL (U+0085), and U+FFFE/U+FFFF are
  * rejected wherever they appear. Escape sequences are decoded later —
  * printable applies to source bytes only.
+ *
+ * The table itself is declared in encoding.h (yep_ascii_printable /
+ * yep_cp_printable, #1877): the emit-side walks — scan/'s plain-safety
+ * reject and its dq-forced predicate — read the SAME two predicates, so
+ * the emitter can never write a code point this validator rejects.
  */
 
 #include <stdint.h>
@@ -31,17 +36,7 @@ static int ascii_ok(unsigned char b, int printable) {
     if (!printable) {
         return 1;
     }
-    /* c-printable ASCII: TAB, LF, CR, 0x20..0x7E */
-    if (b == '\t' || b == '\n' || b == '\r') {
-        return 1;
-    }
-    return b >= 0x20 && b <= 0x7E;
-}
-
-/* Code point >= 0x80 allowed by c-printable? (surrogates are already
- * rejected by the well-formedness rules above). */
-static int cp_printable(uint32_t cp) {
-    return cp == 0x85 || (cp >= 0xA0 && cp <= 0xFFFD) || cp >= 0x10000;
+    return yep_ascii_printable(b);
 }
 
 /* The exact per-byte walk: ASCII gate check plus the multibyte DFA.
@@ -132,7 +127,7 @@ static int step(const unsigned char* p, size_t len, size_t* i, size_t* err_pos, 
             cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) |
                  ((uint32_t)(p[at + 2] & 0x3F) << 6) | (uint32_t)(p[at + 3] & 0x3F);
         }
-        if (!cp_printable(cp)) {
+        if (!yep_cp_printable(cp)) {
             if (err_pos != NULL) {
                 *err_pos = at;
             }
