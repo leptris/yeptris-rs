@@ -123,6 +123,17 @@ static void WR_NOINLINE wr_col_update_mb(yep_writer* w, const char* p, uint32_t 
 
 void wr_reserve(yep_writer* w, size_t need);
 
+/* The writer gives up through ONE door (#1876). oom means "count on,
+ * touch nothing" — and the primitives consult w->reserve BEFORE they
+ * consult oom (wr_byte and wr_put_raw both refill only when the
+ * reservation is exhausted), so a reservation left standing behind a
+ * refused write is a write past the buffer. Every site that sets oom
+ * goes through here; the invariant is oom => reserve == 0. */
+static inline void wr_oom(yep_writer* w) {
+    w->oom = 1;
+    w->reserve = 0;
+}
+
 void wr_grow(yep_writer* w, size_t need) {
     if (w->oom || w->p == NULL) {
         w->oom = w->p == NULL;
@@ -132,24 +143,37 @@ void wr_grow(yep_writer* w, size_t need) {
     if (want < w->cap * 2) {
         want = w->cap * 2;
     }
+    if (w->scr_sys != NULL) {
+        /* an OWNED scratch: the bigger block comes from its allocator and
+         * the bytes cross (realloc may not touch what an allocator owns);
+         * a failed allocation is the route's oom — the count runs on */
+        char* own = (char*)yep_alloc(w->scr_sys, want);
+        if (own == NULL) {
+            wr_oom(w);
+            return;
+        }
+        memcpy(own, w->p, w->len);
+        yep_free(w->scr_sys, w->p);
+        w->p = own;
+        w->cap = want;
+        return;
+    }
     /* raw realloc ON PURPOSE (#904 item 3): w->p is either the buffer
      * the serializers RETURN (release contract: the host's free(),
      * emit.h) or the caller's own bytes — no document allocator may
      * own either, or the host's free() breaks */
     char* np = (char*)realloc(w->p, want);
     if (np == NULL) {
-        w->oom = 1;
+        wr_oom(w);
         return;
     }
     w->p = np;
     w->cap = want;
 }
 
-void wr_put(yep_writer* w, const char* p, uint32_t n) {
-    if (n > 0) {
-        w->last = p[n - 1];
-    }
-    wr_col_update(w, p, n);
+/* wr_put's write half: everything after the last-byte/column bookkeeping.
+ * The fused span writers below (wr_put_nonl) own that bookkeeping themselves. */
+static void wr_put_raw(yep_writer* w, const char* p, uint32_t n) {
     if (w->dry) {
         w->len += n;
         return;
@@ -206,18 +230,78 @@ void wr_put(yep_writer* w, const char* p, uint32_t n) {
         w->reserve = 0; /* grow=0 trusts the count: the write rides past
                          * the bookkeeping exactly as before */
     }
-    memcpy(w->p + w->len, p, n);
+    /* the short spans inline (#1815 cut 3's law, applied to the YAML
+     * walk): the walk's spans are 2-12 bytes (a key, a quoted word, a
+     * run between folds) and the memcpy CALL was 7-10% of the hot
+     * write's samples on every shape; wr_copy's overlapping moves never
+     * read outside [p, p + n) and never overlap q (the output buffer vs
+     * the input, the arena or a stack scratch — memcpy's own contract) */
+    if (n > 16) {
+        memcpy(w->p + w->len, p, n);
+    } else {
+        wr_copy(w->p + w->len, p, n);
+    }
     w->len += n;
+}
+
+void wr_put(yep_writer* w, const char* p, uint32_t n) {
+    if (n > 0) {
+        w->last = p[n - 1];
+    }
+    wr_col_update(w, p, n);
+    wr_put_raw(w, p, n);
+}
+
+/* A span PROVEN to carry no break (a plain-safe scalar — plain-safety
+ * rejects '\n' and '\r' —, a double-quoted clean run — '\n' is an
+ * attention byte there —, a literal body line, a fixed separator): on a
+ * pure-ASCII document the column is arithmetic. wr_put's own update
+ * walks the span BACKWARD for the last '\n' once per put, and the hot
+ * YAML write is a stream of such puts (wr_put + memcpy were 38% of the
+ * scalar-heavy samples, 33% of flow-json's). The dirty-document twin
+ * keeps wr_put: its column is priced in characters, which is the walk.
+ * Callers hold the no-break proof — never pass a span that may carry
+ * one. */
+static inline void wr_put_nonl(yep_writer* w, const char* p, uint32_t n) {
+    if (w->doc_ascii != 1) {
+        wr_put(w, p, n);
+        return;
+    }
+    if (n > 0) {
+        w->last = p[n - 1];
+    }
+    if (!w->skip_col) {
+        w->col += (int)n;
+    }
+    wr_put_raw(w, p, n);
 }
 
 /* #739 lane 1: refill the writable reservation. The grow and flush
  * checks move from every byte to every refill; the watermark law is
  * unchanged in spirit (append-only output — any crossing is a safe
  * cut, a sink just sees chunks up to one reserve past the mark).
- * ONLY the growing routes hold a reservation: the caller-buffer and
- * trusted-count routes keep cap bookkeeping that is not the writer's
- * to reason about (several set cap=0), so their writes stay exactly
- * the old per-call trust. */
+ * ONLY the growing routes hold a reservation: the cap==0 trusted-count
+ * routes keep cap bookkeeping that is not the writer's to reason about,
+ * so their writes stay exactly the old per-call trust.
+ *
+ * #1876 — THE BOUNDED LAW lives here, in the one primitive every write
+ * that is not a fused span goes through (wr_put_raw behind wr_put /
+ * wr_put_nonl / seg_flush, wr_byte, wr_indent). The fused writers carry
+ * their own copy of the same test because they bypass the primitives
+ * (fused_room, emit_dq_json_raw, the JSON pair); a route with
+ * bounded=1 is a CALLER-OWNED buffer, so a write that does not fit
+ * stops there: oom is set, the count keeps running (the caller reads
+ * the exact size off the same pass) and not one byte lands past cap.
+ * Before this the route fell into the `reserve = 0` arm below, which
+ * let wr_put_raw/wr_byte memcpy straight on and the entry put the
+ * terminator at buf + cap — a heap out-of-bounds write on the
+ * documented partial-document path (a guard page one byte past the
+ * buffer faulted on every flow shape at cap = need / 2).
+ *
+ * The reservation the law leaves behind is the room that is actually
+ * writable (cap - len - 1: the -1 is the terminator slot), so the
+ * primitives stop re-entering this function per write — the bounded
+ * route pays the bound ONCE per refill, not per byte. */
 void wr_reserve(yep_writer* w, size_t need) {
     /* the FLUSH runs for every route: the fixed-window streaming route
      * (grow=0) has no reservation, so this refill path is its ONLY
@@ -227,6 +311,15 @@ void wr_reserve(yep_writer* w, size_t need) {
      * allocator freed-corrupted, macOS's slack absorbed it). */
     wr_maybe_flush(w);
     if (!w->grow || w->bounded) {
+        if (w->bounded) {
+            /* the bounded law (#1876): oversized is oom, counting goes on */
+            if (w->oom || w->len + need + 1 > w->cap) {
+                wr_oom(w);
+                return;
+            }
+            w->reserve = w->cap - w->len - 1;
+            return;
+        }
         w->reserve = 0;
         return;
     }
@@ -391,10 +484,10 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
          * byte-instability crasher, "\"1 \\N\"". */
         if (c == 0xc2 && i + 1 < n && (unsigned char)p[i + 1] == 0x85) {
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
-            wr_put(w, "\\N", 2);
+            wr_put_nonl(w, "\\N", 2);
             i++;
             continue;
         }
@@ -404,10 +497,10 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
         if (c == 0xe2 && i + 2 < n && (unsigned char)p[i + 1] == 0x80 &&
             ((unsigned char)p[i + 2] == 0xa8 || (unsigned char)p[i + 2] == 0xa9)) {
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
-            wr_put(w, (unsigned char)p[i + 2] == 0xa8 ? "\\L" : "\\P", 2);
+            wr_put_nonl(w, (unsigned char)p[i + 2] == 0xa8 ? "\\L" : "\\P", 2);
             i += 2;
             continue;
         }
@@ -421,7 +514,7 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
             (unsigned char)p[i + 1] <= 0x9f) {
             static const char hd[] = "0123456789ABCDEF";
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
             wr_byte(w, '\\');
@@ -438,10 +531,10 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
         if (c == 0xef && i + 2 < n && (unsigned char)p[i + 1] == 0xbf &&
             ((unsigned char)p[i + 2] == 0xbe || (unsigned char)p[i + 2] == 0xbf)) {
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
-            wr_put(w, (unsigned char)p[i + 2] == 0xbe ? "\\uFFFE" : "\\uFFFF", 6);
+            wr_put_nonl(w, (unsigned char)p[i + 2] == 0xbe ? "\\uFFFE" : "\\uFFFF", 6);
             i += 2;
             continue;
         }
@@ -451,10 +544,10 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
         if (c == 0xef && i + 2 < n && (unsigned char)p[i + 1] == 0xbb &&
             (unsigned char)p[i + 2] == 0xbf) {
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
-            wr_put(w, "\\uFEFF", 6);
+            wr_put_nonl(w, "\\uFEFF", 6);
             i += 2;
             continue;
         }
@@ -463,18 +556,18 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
             continue;
         }
         if (run) {
-            wr_put(w, p + i - run, run);
+            wr_put_nonl(w, p + i - run, run);
             run = 0;
         }
         if (c == '"' || c == '\\') {
             wr_byte(w, '\\');
             wr_byte(w, (char)c);
         } else if (c == '\n') {
-            wr_put(w, "\\n", 2);
+            wr_put_nonl(w, "\\n", 2);
         } else if (c == '\r') {
-            wr_put(w, "\\r", 2);
+            wr_put_nonl(w, "\\r", 2);
         } else if (c == '\t') {
-            wr_put(w, "\\t", 2);
+            wr_put_nonl(w, "\\t", 2);
         } else if (c < 0x20 || c == 0x7f) {
             static const char* named[6] = {"\\0", "\\a", "\\b", "\\v", "\\f", "\\e"};
             static const unsigned char code[6] = {0x00, 0x07, 0x08, 0x0b, 0x0c, 0x1b};
@@ -485,16 +578,16 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
                 }
             }
             if (k < 6) {
-                wr_put(w, named[k], 2);
+                wr_put_nonl(w, named[k], 2);
             } else {
                 static const char hd[] = "0123456789abcdef";
                 char hex[4] = {'\\', 'x', hd[(c >> 4) & 0xf], hd[c & 0xf]};
-                wr_put(w, hex, 4);
+                wr_put_nonl(w, hex, 4);
             }
         }
     }
     if (run) {
-        wr_put(w, p + n - run, run);
+        wr_put_nonl(w, p + n - run, run);
     }
     wr_byte(w, '"');
 }
@@ -615,14 +708,28 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
      * sides), where the run is n - 2: at or under the width there, no
      * byte of this scalar can decide anything. */
     if (n < 2 || (int64_t)w->col + (int64_t)n - 2 <= (int64_t)w->best_width) {
-        wr_put(w, p, n);
+        wr_put_nonl(w, p, n); /* plain-safe: no break in the span */
         return;
+    }
+    /* THE ENTRY SKIP: the first fold needs a whole width of run too — a
+     * candidate's column is col + run, so no position below width - col + 1
+     * can decide anything (the post-fold skip's arithmetic, at entry). The
+     * long plain members paid the per-byte walk for that prefix. */
+    {
+        int64_t need = (int64_t)w->best_width - w->col + 1;
+        uint32_t skip = need > 0 ? (uint32_t)need : 0u;
+        uint32_t left = n - 1; /* the last candidate sits at n - 2 */
+        if (skip > left) {
+            skip = left;
+        }
+        i = skip;
+        run = skip;
     }
     while (i < n) {
         if (p[i] == ' ' && i > 0 && i + 1 < n && w->col + (int)run > w->best_width &&
             p[i - 1] != ' ' && p[i + 1] != ' ' && p[i - 1] != '\t' && p[i + 1] != '\t') {
             if (run) {
-                wr_put(w, p + i - run, run);
+                wr_put_nonl(w, p + i - run, run);
                 run = 0;
             }
             wr_fold_break(w, fold_col);
@@ -645,7 +752,7 @@ static void emit_plain_folded(yep_writer* w, const char* p, uint32_t n, int fold
         run++;
     }
     if (run) {
-        wr_put(w, p + n - run, run);
+        wr_put_nonl(w, p + n - run, run);
     }
 }
 
@@ -722,7 +829,7 @@ static void emit_sq_folded(yep_writer* w, const char* p, uint32_t n, int fold_co
          * quoted timestamp, id and path paid a per-byte decision for
          * content that carries none of the three. */
         wr_byte(w, '\'');
-        wr_put(w, p, n);
+        wr_put_nonl(w, p, n); /* the flat scan: no break in the span */
         wr_byte(w, '\'');
         return;
     }
@@ -786,7 +893,7 @@ static void emit_sq_folded_mb(yep_writer* w, const char* p, uint32_t n, int fold
          * break and no space the loop writes one run, and wr_put prices
          * its columns (the multibyte walk is wr_put's) */
         wr_byte(w, '\'');
-        wr_put(w, p, n);
+        wr_put_nonl(w, p, n); /* the flat scan: no break in the span */
         wr_byte(w, '\'');
         return;
     }
@@ -917,7 +1024,7 @@ void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n) {
     if (w->grow && w->bounded) {
         /* the caller-buffer route: oversized is oom, counting goes on */
         if (w->len + total + 1 > w->cap) {
-            w->oom = 1;
+            wr_oom(w);
             w->len += total;
             return;
         }
@@ -979,14 +1086,27 @@ static void emit_literal(yep_writer* w, const yep_dnode* n, int parent_col) {
     wr_byte(w, '\n');
     int pad = parent_col + w->indent;
     wr_indent(w, pad);
-    for (uint32_t i = 0; i < body; i++) {
-        wr_byte(w, p[i]);
-        if (p[i] == '\n' && i + 1 < body) {
-            if (p[i + 1] == '\n') {
-                continue; /* blank interior lines ride unpadded (libyaml) */
-            }
+    /* the body in LINES: each line is one break-free put (the per-byte
+     * loop paid wr_byte's bookkeeping once per byte — a literal body is
+     * the one place the emitter copies long raw spans one byte at a
+     * time). Bytes and indent law exactly the loop's: the break writes,
+     * then a following blank line rides unpadded, anything else re-pads. */
+    for (uint32_t i = 0; i < body;) {
+        uint32_t j = i;
+        while (j < body && p[j] != '\n') {
+            j++;
+        }
+        if (j > i) {
+            wr_put_nonl(w, p + i, j - i);
+        }
+        if (j >= body) {
+            break;
+        }
+        wr_byte(w, '\n');
+        if (j + 1 < body && p[j + 1] != '\n') {
             wr_indent(w, pad);
         }
+        i = j + 1;
     }
     /* The keep spelling writes exactly the parsed trailing breaks:
      * written N reads N. (The round-32 extra break for tab-carrying
@@ -1125,8 +1245,9 @@ enum { YEP_SC_NOTHING = 0, YEP_SC_PLAIN, YEP_SC_SQ, YEP_SC_DQ, YEP_SC_LITERAL, Y
 #define YEP_SC_MEMO_MIN 32u /* bytes; derive-below, memoize-above */
 
 /* U+0085 is a break (only its \\N escape is byte-stable), U+FEFF raw is
- * the BOM (re-parse would strip it), and U+2028/29 plus the
- * noncharacters are their twins: content carrying any of these forces
+ * the BOM (re-parse would strip it), U+2028/29 plus the
+ * noncharacters are their twins, and (#1881) so is the content CR: content
+ * carrying any of these forces
  * the double-quoted route BEFORE the plain fast path can take it (the
  * nightly's fuzz_roundtrip crashers). The NEL scan matches the UTF-8
  * PAIR only — a lone 0x85 is a continuation byte (U+315B = E3 85 9B).
@@ -1391,7 +1512,7 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
                 emit_plain_folded_mb(w, p, len, parent_col + w->indent);
             }
         } else {
-            wr_put(w, p, len);
+            wr_put_nonl(w, p, len); /* plain-safe: no break in the span */
         }
         break;
     case YEP_SC_SQ:
@@ -1705,6 +1826,9 @@ static void emit_props_tail(yep_writer* w, const yep_dnode* n) {
 }
 
 static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key);
+static void emit_node_p(yep_emitter* em, const yep_dnode* n, int parent_col, int as_key);
+static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_col);
+static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_col);
 
 /* The simple-key law counts the WRITTEN token. A quoted render
  * expands escapes (a '"' doubles, controls ride \xNN, non-ASCII may);
@@ -1773,12 +1897,421 @@ static int key_written_over_limit(yep_writer* w, const yep_dnode* kn) {
     return est > 1024u;
 }
 
-static void emit_flow(yep_emitter* em, uint32_t id) {
+/* The cursor for a FUSED write of `total` bytes: one reservation covers
+ * the whole span (the block member's line, a sequence item's line). NULL
+ * = the bytes must not land through this path — the dry pass and a failed
+ * growth keep counting (`w->len += total`), and the fixed streaming window
+ * that cannot hold the whole span DECLINES: the caller falls back to the
+ * piecewise writes, which chunk safely (the same bytes). cap==0 routes
+ * are the old trusted-count forms: the writer cannot reason about their
+ * capacity, and they keep the fused write. The caller owns the last-byte
+ * and column bookkeeping, then `w->len += total; wr_maybe_flush(w);`. */
+static char* fused_room(yep_writer* w, uint32_t total) {
+    if (w->dry) {
+        return NULL;
+    }
+    if (!w->grow && w->cap != 0 && w->len + (size_t)total + 1 > w->cap) {
+        return NULL; /* declined: the window */
+    }
+    if (w->oom) {
+        return NULL;
+    }
+    if (w->grow && w->len + (size_t)total + 1 > w->cap) {
+        if (w->bounded) {
+            wr_oom(w); /* keep counting: the trusted caller reads the size */
+            return NULL;
+        }
+        wr_grow(w, total);
+        if (w->oom) {
+            return NULL;
+        }
+    }
+    /* the fused write bypasses wr_put/wr_byte: keep the reservation
+     * honest (the #739 lane-1 law) */
+    w->reserve = (size_t)total <= w->reserve ? w->reserve - (size_t)total : 0;
+    return w->p + w->len;
+}
+
+/* ============================================================
+ * The flow segment assembler — the flow shapes' lane.
+ *
+ * The profile of every flow shape (flow-json, flow-single, json-users;
+ * PR #1847 left them at 0.43-0.47x ryml) was dispatch, not bytes: per
+ * token the general walk paid emit_node (an id lookup, the kind/flow
+ * ladder, a tag call and an anchor call that both return at once),
+ * emit_scalar, sc_route, emit_dq's loop and three writer primitives
+ * whose own bookkeeping (the reservation, the column, a memcpy CALL for
+ * a two-byte key) cost more than the bytes — 60-70% of the samples.
+ *
+ * So a flow collection gathers its bytes into ONE line segment on
+ * yep_emit_run's stack and hands the segment to wr_put in one put:
+ * separators, keys, ": ", values, brackets. The bytes are exactly the
+ * general walk's, by three laws:
+ *
+ *  1. A token the assembler writes itself is one whose general route is
+ *     PROVEN by its class (flow_tok below): the proof is spelled against
+ *     sc_route's arms and emit_dq's clean arm — anything not proven
+ *     declines.
+ *  2. A declining member FLUSHES the segment first and takes the very
+ *     general member writer (flow_member) — the reference path, not a
+ *     copy of it.
+ *  3. The segment never holds a break except the wrap's own ",\n", so
+ *     wr_put's column update is exact for the whole segment; the live
+ *     column between flushes is w->col + seg_len (pure-ASCII documents
+ *     only: bytes are columns there — a dirty document keeps the
+ *     general walk, whose column is priced in characters).
+ *
+ * Nested flow collections append to the SAME buffer (no per-level
+ * buffer, no flush at their close); the segment flushes at a wrap, when
+ * full, before a general write, and at the outermost collection's close.
+ * ============================================================ */
+
+#define YEP_FLOW_SEG_CAP 512u
+
+static void emit_flow_n(yep_emitter* em, const yep_dnode* n);
+
+/* A plain token's byte classes + the two attention sets, one table:
+ *   01 a plain-token byte at any interior position
+ *   02 allowed as a plain token's FIRST byte (no leading '.')
+ *   04 an emit_dq attention byte (an escape arm's lead)
+ *   08 an alias-name byte that rides raw in flow context */
+#define YEP_FT_PLAIN 0x01u
+#define YEP_FT_FIRST 0x02u
+#define YEP_FT_DQATT 0x04u
+#define YEP_FT_ALIAS 0x08u
+
+/* [0-9A-Za-z_+.-]: none is a c-indicator, a blank, a break, ':' or '#',
+ * so plain_safe_walk's head switch takes its default arm and its interior
+ * scan rejects nothing — the span is plain-SAFE. Flow context's extra
+ * rule (sc_route's indicator loop: , [ ] { } " \ ' ! & * : ?) rejects
+ * none of them either, and every dq-forced sequence leads a high byte.
+ * So a span of this class routed style-plain is PLAIN in flow, raw. */
+static const uint8_t k_flow_tok[256] = {
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x0b, 0x09, 0x00,
+    0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+    0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x04, 0x00, 0x00, 0x0b,
+    0x00, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+    0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0b, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* flow_tok's answers: the token's spelling in the segment. */
+enum { YEP_TOK_NONE = 0, YEP_TOK_PLAIN = 1, YEP_TOK_DQ = 2, YEP_TOK_ALIAS = 3 };
+
+/* The token a scalar (or alias) takes in the segment, or NONE:
+ *
+ *  PLAIN — an unpropertied style-plain scalar whose bytes are the plain
+ *          class: sc_route answers PLAIN (the proof at the table) and
+ *          emit_scalar writes the span raw (flow members never fold).
+ *  DQ    — an unpropertied style-double-quoted (or any) scalar with no
+ *          attention byte: sc_route's first arm answers DQ and emit_dq's
+ *          clean arm copies every byte between two quotes.
+ *  ALIAS — an alias whose name is plain-class: emit_alias_ex's flow
+ *          checks (wr_anchor_check's indicator set, the trailing ':')
+ *          reject none of it, so the name rides raw after '*'.
+ * A leading '-' needs a second byte (a lone dash is the dash
+ * indicator), and "---" is the document marker (quoted by the walk). */
+static int flow_tok(const yep_writer* w, const yep_dnode* n, yep_view* v) {
+    if (n->anchor.len != 0 || n->tag.len != 0) {
+        return YEP_TOK_NONE; /* properties write through emit_node */
+    }
+    if (n->kind == 3) {
+        *v = wv(w, n->value);
+        if (v->len == 0) {
+            return YEP_TOK_NONE;
+        }
+        for (uint32_t i = 0; i < v->len; i++) {
+            if ((k_flow_tok[(unsigned char)v->p[i]] & YEP_FT_ALIAS) == 0) {
+                return YEP_TOK_NONE;
+            }
+        }
+        return YEP_TOK_ALIAS;
+    }
+    if (n->kind != 0) {
+        return YEP_TOK_NONE;
+    }
+    *v = wv(w, n->value);
+    if (n->style == 3 || n->style == 0) {
+        if (v->len >= 16) {
+            return wr_dq_clean_run(v->p, v->len) == v->len ? YEP_TOK_DQ : YEP_TOK_NONE;
+        }
+        for (uint32_t i = 0; i < v->len; i++) {
+            if (k_flow_tok[(unsigned char)v->p[i]] & YEP_FT_DQATT) {
+                return YEP_TOK_NONE;
+            }
+        }
+        return YEP_TOK_DQ;
+    }
+    if (n->style != 1 || v->len == 0) {
+        return YEP_TOK_NONE;
+    }
+    const unsigned char* p = (const unsigned char*)v->p;
+    if (p[0] == '-') {
+        if (v->len == 1) {
+            return YEP_TOK_NONE;
+        }
+        if (v->len == 3 && p[1] == '-' && p[2] == '-') {
+            return YEP_TOK_NONE; /* the document marker */
+        }
+    } else if ((k_flow_tok[p[0]] & YEP_FT_FIRST) == 0) {
+        return YEP_TOK_NONE;
+    }
+    for (uint32_t i = 1; i < v->len; i++) {
+        if ((k_flow_tok[p[i]] & YEP_FT_PLAIN) == 0) {
+            return YEP_TOK_NONE;
+        }
+    }
+    return YEP_TOK_PLAIN;
+}
+
+/* The segment leaves through ONE raw put. The assembler runs only on
+ * pure-ASCII documents (bytes are columns there), and a segment carries a
+ * break only as the wrap's own trailing ",\n" (every token class is
+ * break-free) — so the column is arithmetic here too: wr_put's own update
+ * would walk the whole segment for that one possible break. */
+static inline void seg_flush(yep_writer* w) {
+    uint32_t n = w->seg_len;
+    if (n != 0) {
+        const char* p = w->seg;
+        w->seg_len = 0;
+        w->last = p[n - 1];
+        if (!w->skip_col) {
+            w->col = p[n - 1] == '\n' ? 0 : w->col + (int)n; /* the wrap resets */
+        }
+        wr_put_raw(w, p, n);
+    }
+}
+
+static inline void seg_byte(yep_writer* w, char c) {
+    if (w->seg_len == YEP_FLOW_SEG_CAP) {
+        seg_flush(w);
+    }
+    w->seg[w->seg_len++] = c;
+}
+
+static inline void seg_lit2(yep_writer* w, char a, char b) {
+    if (w->seg_len + 2 > YEP_FLOW_SEG_CAP) {
+        seg_flush(w);
+    }
+    char* q = w->seg + w->seg_len;
+    q[0] = a;
+    q[1] = b;
+    w->seg_len += 2;
+}
+
+/* One token into the segment (its lead byte, its bytes, its trail
+ * byte). A token longer than the whole buffer goes out through the
+ * piecewise writes — the same bytes emit_dq / the plain route write. */
+static void seg_tok(yep_writer* w, const yep_view* v, int tok) {
+    uint32_t lead = tok == YEP_TOK_DQ ? 2u : (tok == YEP_TOK_ALIAS ? 1u : 0u);
+    if (v->len > YEP_FLOW_SEG_CAP - lead) {
+        seg_flush(w);
+        if (tok == YEP_TOK_DQ) {
+            wr_byte(w, '"');
+        } else if (tok == YEP_TOK_ALIAS) {
+            wr_byte(w, '*');
+        }
+        wr_put_nonl(w, v->p, v->len); /* the token classes carry no break */
+        if (tok == YEP_TOK_DQ) {
+            wr_byte(w, '"');
+        }
+        return;
+    }
+    if (w->seg_len + v->len + lead > YEP_FLOW_SEG_CAP) {
+        seg_flush(w);
+    }
+    char* q = w->seg + w->seg_len;
+    if (tok == YEP_TOK_DQ) {
+        *q++ = '"';
+    } else if (tok == YEP_TOK_ALIAS) {
+        *q++ = '*';
+    }
+    wr_copy(q, v->p, v->len); /* inline up to 16 B: no call per token */
+    q += v->len;
+    if (tok == YEP_TOK_DQ) {
+        *q++ = '"';
+    }
+    w->seg_len = (uint32_t)(q - w->seg);
+}
+
+/* The separator before every member but the first: ", " — or past
+ * best_width the break AFTER the previous value and the re-indent to
+ * the opening bracket's column (the 13B flow wrap, value boundaries
+ * only). The wrap's ",\n" closes the segment (the pad opens the next). */
+static void seg_sep(yep_writer* w, int flow_indent) {
+    if (w->best_width > 0 && w->col + (int)w->seg_len > w->best_width) {
+        seg_lit2(w, ',', '\n');
+        seg_flush(w);
+        if (flow_indent > 0) {
+            if ((uint32_t)flow_indent > YEP_FLOW_SEG_CAP) {
+                wr_indent(w, flow_indent); /* same bytes: the pad is spaces */
+                return;
+            }
+            memset(w->seg, ' ', (size_t)flow_indent);
+            w->seg_len = (uint32_t)flow_indent;
+        }
+        return;
+    }
+    seg_lit2(w, ',', ' ');
+}
+
+/* The general key/value separator behind a flow map's key (the JSON
+ * lanes' spellings included — the general walk serves them). */
+static void flow_key_sep(yep_emitter* em) {
     yep_writer* w = &em->w;
+    if (w->json_pretty) {
+        wr_put(w, ": ", 2);
+    } else if (w->json_compact) {
+        wr_byte(w, ':');
+    } else {
+        wr_put(w, ": ", 2);
+    }
+}
+
+/* The general flow map member — the REFERENCE path: the explicit
+ * "? key : " form when the key cannot ride simple, else the key and its
+ * separator. The value follows through emit_node at the call site. */
+static void flow_member(yep_emitter* em, uint32_t child, int explicit_key) {
+    yep_writer* w = &em->w;
+    if (explicit_key) {
+        wr_put(w, "? ", 2);
+        emit_node(em, child, 0, 1);
+        /* a collection key is a nested flow collection: its bytes sit in
+           the segment — hand them over before the separator writes */
+        seg_flush(w);
+        wr_put(w, " : ", 3);
+        return;
+    }
+    emit_node(em, child, 0, 1);
+    seg_flush(w);
+    flow_key_sep(em);
+}
+
+static void emit_flow_asm(yep_emitter* em, const yep_dnode* n) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    int saved_flow = w->in_flow;
+    w->in_flow = 1;
+    if (n->tag.len > 0 || n->anchor.len > 0) {
+        seg_flush(w); /* the properties write ahead of the bracket */
+        if (n->tag.len > 0) {
+            emit_tag(w, n);
+        }
+        if (n->anchor.len > 0) {
+            emit_anchor_ex(em, n);
+        }
+    }
+    int map = (n->kind == 2);
+    seg_byte(w, map ? '{' : '[');
+    /* the wrap re-indents to the opening bracket's column: the live one */
+    int flow_indent = w->col + (int)w->seg_len;
+    uint32_t child = n->first_child;
+    uint32_t idx = 0;
+    while (child != UINT32_MAX) {
+        const yep_dnode* cn = yep_dom_node(d, child);
+        if (idx > 0) {
+            seg_sep(w, flow_indent);
+        }
+        if (map) {
+            uint32_t vid = cn->next_sibling;
+            yep_view kv;
+            int kt = flow_tok(w, cn, &kv);
+            if (kt == YEP_TOK_ALIAS) {
+                kt = YEP_TOK_NONE; /* a key is scalar: an alias key rides
+                                      the explicit form (kind != 0) */
+            }
+            if (kt == YEP_TOK_NONE) {
+                int explicit_key = cn->anchor.len > 0 || cn->tag.len > 0 || cn->kind != 0;
+                if (!explicit_key && key_written_over_limit(w, cn)) {
+                    /* the quoted render's span vs the simple-key law
+                     * (the general walk's comment) */
+                    explicit_key = 1;
+                }
+                seg_flush(w);
+                flow_member(em, child, explicit_key);
+            } else {
+                if (kv.len > 255 && key_written_over_limit(w, cn)) {
+                    /* a >1024-token key cannot ride simple (the general
+                     * walk's law): the explicit form carries it */
+                    seg_flush(w);
+                    flow_member(em, child, 1);
+                    kt = YEP_TOK_NONE;
+                } else {
+                    seg_tok(w, &kv, kt);
+                    seg_lit2(w, ':', ' ');
+                }
+            }
+            const yep_dnode* vn = yep_dom_node(d, vid);
+            if (vn != NULL) {
+                if (vn->kind == 1 || vn->kind == 2) {
+                    /* == emit_node for a collection inside flow context
+                     * (the catch-55 law: every nested collection renders
+                     * flow); it appends to the same segment */
+                    emit_flow_n(em, vn);
+                } else {
+                    yep_view vv;
+                    int vt = flow_tok(w, vn, &vv);
+                    if (vt != YEP_TOK_NONE) {
+                        seg_tok(w, &vv, vt);
+                    } else {
+                        seg_flush(w);
+                        emit_node(em, vid, 0, 0);
+                    }
+                }
+            }
+            /* the next member follows the VALUE (the general walk's step);
+               a key with no value ends the collection */
+            child = vn != NULL ? vn->next_sibling : vid;
+        } else {
+            yep_view vv;
+            int vt = flow_tok(w, cn, &vv);
+            if (vt != YEP_TOK_NONE) {
+                seg_tok(w, &vv, vt);
+                /* the general walk's per-item law: it sets flow_item around
+                 * EVERY sequence item and clears it after. A token never
+                 * reads the flag, but the member after a sequence KEY does
+                 * — "[? [a]]" renders "{? [a] : }" while "[? {b: 1}]" keeps
+                 * its '~' (Parse.FlowExplicitKeyWithoutColonKeepsItsKey) */
+                w->flow_item = 0;
+            } else {
+                seg_flush(w);
+                w->flow_item = 1; /* a null item must ride '~' */
+                emit_node(em, child, 0, 0);
+                w->flow_item = 0;
+            }
+            child = cn->next_sibling;
+        }
+        idx++;
+    }
+    seg_byte(w, map ? '}' : ']');
+    if (saved_flow == 0) {
+        seg_flush(w); /* the outermost flow collection hands the line over
+                         — the block walks read w->last and w->col next */
+    }
+    w->in_flow = saved_flow;
+}
+
+/* The by-pointer entry: the walks already hold the node (the DOM is const
+ * during emit), so a collection costs no second id lookup. */
+static void emit_flow_n(yep_emitter* em, const yep_dnode* n) {
+    yep_writer* w = &em->w;
+    if (w->seg != NULL && !w->json && !w->canonical && w->doc_ascii == 1) {
+        emit_flow_asm(em, n);
+        return;
+    }
     int saved_flow = w->in_flow;
     w->in_flow = 1;
     const yep_dom* d = em->doc->dom;
-    const yep_dnode* n = yep_dom_node(d, id);
     emit_tag(w, n);
     emit_anchor_ex(em, n);
     int map = (n->kind == 2);
@@ -1824,20 +2357,7 @@ static void emit_flow(yep_emitter* em, uint32_t id) {
                     explicit_key = 1;
                 }
             }
-            if (explicit_key) {
-                wr_put(w, "? ", 2);
-                emit_node(em, child, 0, 1);
-                wr_put(w, " : ", 3);
-            } else {
-                emit_node(em, child, 0, 1);
-                if (w->json_pretty) {
-                    wr_put(w, ": ", 2);
-                } else if (w->json_compact) {
-                    wr_byte(w, ':');
-                } else {
-                    wr_put(w, ": ", 2);
-                }
-            }
+            flow_member(em, child, explicit_key);
             emit_node(em, cn->next_sibling, 0, 0);
             child = cn->next_sibling;
             cn = yep_dom_node(d, child);
@@ -1881,10 +2401,9 @@ static void WR_NOINLINE wr_fused_cols_mb(yep_writer* w, yep_view kv, yep_view vv
 
 /* Block map: first key at the cursor (the caller placed it at
  * content_col = parent_col+2); following keys on new lines there. */
-static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
+static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_col) {
     yep_writer* w = &em->w;
     const yep_dom* d = em->doc->dom;
-    const yep_dnode* n = yep_dom_node(d, id);
     uint32_t child = n->first_child;
     uint32_t pair = 0;
     /* #1490: the run's purity fact, cached for the loop (fixed for the
@@ -1976,7 +2495,8 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                 } else {
                     if (w->grow && w->len + f_total + 1 > w->cap) {
                         if (w->bounded) {
-                            w->oom = 1; /* keep counting: the trusted caller reads the size */
+                            wr_oom(w); /* keep counting: the trusted caller reads
+                                        * the size */
                         } else {
                             wr_grow(w, f_total);
                         }
@@ -2009,6 +2529,167 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                 pair++;
                 child = vn0->next_sibling;
                 continue;
+            }
+        } else if (!w->canonical && !w->json && !w->force_flow && vn0 != NULL && kn0->kind == 0 &&
+                   kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
+                   kn0->count == 0 && kn0->plain_ok) {
+            /* The member's OTHER arms — the general body's remaining simple
+             * shapes, each proven by the exact predicates its own path
+             * consults. They sit in their own branch ON PURPOSE: the plain
+             * member above is the table shapes' whole walk (~100 cycles a
+             * member on wide-mapping), and one extra arm test on that path
+             * measured -15% there.
+             *   2  an ANCHORED plain scalar value: "k: &a v" — the name is
+             *      printable ASCII, so anchor_name_unspellable's rejects (a
+             *      break, NEL, LS/PS; the colon tail only fails
+             *      block-style/non-scalar nodes) cannot fire and block
+             *      context's wr_anchor_check is a no-op; the value is
+             *      plain-safe AND no-exotic (sc_route's dq-forced arm stays
+             *      silent), so it rides raw — fold-inert, as above
+             *   3  an ALIAS value: "k: *a" — a block alias rides raw
+             *      (emit_alias_ex's flow checks never run here); the name
+             *      is plain-class (flow_tok's proof)
+             *   4  a nested block collection on its own lines: "k:\n<pad>"
+             *      with no properties (emit_props_tail writes nothing)
+             *   5  an inline empty collection: "k: []" / "k: {}" with no
+             *      properties
+             * The anchor-heavy, deep-nesting and block-heavy profiles paid
+             * the general body's dispatch (two guard calls, the key's
+             * emit_scalar + sc_route, a wr_byte pair, a props call, a
+             * memset call) once per member for shapes this arm writes in
+             * one go. */
+            yep_view kv = wv(w, kn0->value);
+            yep_view vv = wv(w, vn0->value);
+            yep_view av = {NULL, 0}; /* the anchor's (2) or the alias's (3) name */
+            int arm = 0;
+            if (vn0->kind == 0) {
+                if (vn0->style == 1 && vn0->tag.len == 0 && vn0->count == 0 &&
+                    vn0->anchor.len > 0 && vv.len > 0 && vn0->plain_ok && vn0->no_exotic) {
+                    arm = 2;
+                    av = wv(w, vn0->anchor);
+                    for (uint32_t i = 0; i < av.len; i++) {
+                        unsigned char c = (unsigned char)av.p[i];
+                        if (c < 0x20 || c >= 0x80) {
+                            arm = 0; /* the general body decides (and fails
+                                        the unspellable names) */
+                        }
+                    }
+                    if (arm == 2 && w->block_fold && w->best_width != INT_MAX) {
+                        /* the value's line must end inside the width, or
+                         * carry no fold candidate (the plain arm's law) */
+                        int m_start = (pair == 0 || w->last == '\n') ? content_col : w->col;
+                        int64_t line = (int64_t)m_start + (int64_t)kv.len + (int64_t)av.len +
+                                       (int64_t)vv.len + 4;
+                        if (line > (int64_t)w->best_width &&
+                            !(doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
+                                        : wr_span_facts(vv.p, vv.len).space == 0)) {
+                            arm = 0;
+                        }
+                    }
+                }
+            } else if (vn0->kind == 3) {
+                if (flow_tok(w, vn0, &av) == YEP_TOK_ALIAS) {
+                    arm = 3;
+                }
+            } else if (vn0->tag.len == 0 && vn0->anchor.len == 0) {
+                if (!vn0->flow && vn0->count > 0) {
+                    arm = 4;
+                } else if (vn0->count == 0) {
+                    arm = 5; /* flow is irrelevant to an empty collection's
+                                inline form */
+                }
+            }
+            int val_col = 0;
+            if (arm != 0 && kv.len > 0 && !key_written_over_limit(w, kn0)) {
+                uint32_t f_ind = pair > 0 ? (uint32_t)content_col : 0u;
+                uint32_t f_nl = (pair > 0 && w->last != '\n') ? 1u : 0u;
+                uint32_t f_total = f_nl + f_ind + kv.len + 1u;
+                if (arm == 2) {
+                    f_total += av.len + vv.len + 3u;
+                } else if (arm == 3) {
+                    f_total += av.len + 2u;
+                } else if (arm == 4) {
+                    /* libyaml parity (#95): a SEQUENCE value sits at the
+                     * key's column, a mapping indents one level (#903) */
+                    val_col = vn0->kind == 1 ? content_col : content_col + w->indent;
+                    f_total += (uint32_t)val_col + 1u;
+                } else {
+                    f_total += 3u; /* arm 5 */
+                }
+                /* ONE reservation covers the whole member line (the plain
+                 * arm's law); a NULL room is the dry pass, a failed growth
+                 * (both count), or the fixed streaming window that cannot
+                 * hold the line — the general body writes the same bytes */
+                char* q = fused_room(w, f_total);
+                if (q != NULL || w->dry || w->oom) {
+                    if (arm == 4) {
+                        /* the line ends in the pad: the break reset the
+                         * column and the pad is its whole width (spaces are
+                         * columns on every document) */
+                        w->last = ' ';
+                        w->col = val_col;
+                    } else {
+                        w->last = arm == 3   ? (char)av.p[av.len - 1]
+                                  : arm == 5 ? (vn0->kind == 1 ? ']' : '}')
+                                             : (char)vv.p[vv.len - 1];
+                        /* the column in characters (#1490): a clean
+                         * document prices the line in bytes; a dirty one
+                         * re-prices its high-byte spans (the name and the
+                         * brackets are ASCII), out of line */
+                        if (doc_clean) {
+                            if (f_nl) {
+                                w->col = (int)(f_total - 1u); /* the break resets, then the line */
+                            } else {
+                                w->col += (int)f_total;
+                            }
+                        } else {
+                            wr_fused_cols_mb(w, kv, vv, f_total, f_nl);
+                        }
+                    }
+                    if (q != NULL) {
+                        if (f_nl) {
+                            *q++ = '\n';
+                        }
+                        for (uint32_t i = 0; i < f_ind; i++) {
+                            *q++ = ' ';
+                        }
+                        wr_copy(q, kv.p, kv.len);
+                        q += kv.len;
+                        *q++ = ':';
+                        if (arm == 2) {
+                            *q++ = ' ';
+                            *q++ = '&';
+                            wr_copy(q, av.p, av.len);
+                            q += av.len;
+                            *q++ = ' ';
+                            wr_copy(q, vv.p, vv.len);
+                        } else if (arm == 3) {
+                            *q++ = ' ';
+                            *q++ = '*';
+                            wr_copy(q, av.p, av.len);
+                        } else if (arm == 4) {
+                            *q++ = '\n';
+                            memset(q, ' ', (size_t)val_col);
+                        } else {
+                            *q++ = ' ';
+                            *q++ = vn0->kind == 1 ? '[' : '{';
+                            *q++ = vn0->kind == 1 ? ']' : '}';
+                        }
+                        w->len += f_total;
+                        wr_maybe_flush(w);
+                    } else {
+                        w->len += f_total; /* keep counting: the caller fails on oom */
+                    }
+                    pair++;
+                    if (arm == 4) {
+                        /* emit_block_seq dashes at parent_col+indent: pass
+                         * val_col-indent so the dashes land at val_col exactly
+                         * (the general body's call) */
+                        emit_node_p(em, vn0, val_col - w->indent, 0);
+                    }
+                    child = vn0->next_sibling;
+                    continue;
+                }
             }
         }
         const yep_dnode* kn = yep_dom_node(d, child);
@@ -2081,7 +2762,7 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                  * emission) */
                 emit_dq(w, (const char*)wv(w, kn->value).p, (uint32_t)wv(w, kn->value).len);
             } else {
-                emit_node(em, child, content_col, 1);
+                emit_node_p(em, kn, content_col, 1);
             }
             wr_byte(w, '\n');
             wr_indent(w, content_col);
@@ -2102,9 +2783,9 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                     emit_props_tail(w, vn);
                     wr_byte(w, '\n');
                     wr_indent(w, val_col);
-                    emit_node(em, kn->next_sibling, val_col - w->indent, 0);
+                    emit_node_p(em, vn, val_col - w->indent, 0);
                 } else {
-                    emit_node(em, kn->next_sibling, content_col, 0);
+                    emit_node_p(em, vn, content_col, 0);
                 }
             }
         } else {
@@ -2125,7 +2806,7 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                 if (!empty_plain) {
                     wr_byte(w, ' ');
                 }
-                emit_node(em, kn->next_sibling, content_col, 0);
+                emit_node_p(em, vn, content_col, 0);
             } else {
                 /* nested block collection: next line. libyaml parity:
                  * a SEQUENCE value sits at the key's column (zero
@@ -2138,7 +2819,7 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
                 wr_indent(w, val_col);
                 /* emit_block_seq dashes at parent_col+indent: pass
                  * val_col-indent so the dashes land at val_col exactly */
-                emit_node(em, kn->next_sibling, val_col - w->indent, 0);
+                emit_node_p(em, vn, val_col - w->indent, 0);
             }
         }
         pair++;
@@ -2147,14 +2828,92 @@ static void emit_block_map(yep_emitter* em, uint32_t id, int content_col) {
 }
 
 /* Block seq: "- item" lines at content_col = parent_col+2. */
-static void emit_block_seq(yep_emitter* em, uint32_t id, int content_col) {
+static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_col) {
     yep_writer* w = &em->w;
     const yep_dom* d = em->doc->dom;
-    const yep_dnode* n = yep_dom_node(d, id);
     uint32_t child = n->first_child;
     uint32_t idx = 0;
+    const int doc_clean = w->doc_ascii == 1;
+    /* wr_indent's law: a non-positive depth writes nothing. A sequence
+     * value at its key's column reaches this walk with content_col minus
+     * the indent option when the option exceeds that column (the caller's
+     * "val_col - indent" pass-through) — the dash line then sits at column
+     * 0, exactly as the general body's wr_indent renders it. */
+    const int col0 = content_col > 0 ? content_col : 0;
     while (child != UINT32_MAX) {
         const yep_dnode* cn = yep_dom_node(d, child);
+        if (!w->canonical && !w->json && cn->kind == 0 && cn->style == 1 && cn->anchor.len == 0 &&
+            cn->tag.len == 0 && cn->count == 0) {
+            /* the SCALAR item line in one write: the break, the indent, the
+             * dash — and the value when its route is the general path's
+             * PLAIN (the block member's plain arm's law: plain_ok, and
+             * fold-inert — the line ends inside the width, or the value
+             * carries no fold candidate). An empty plain item is libyaml's
+             * bare dash. flow-json's walk paid three writer calls and the
+             * null-item probe's per-item dispatch for each of these. */
+            yep_view vv = wv(w, cn->value);
+            int take = 0;
+            if (vv.len == 0) {
+                take = 1; /* a null item: "-" + the break */
+            } else if (cn->plain_ok) {
+                /* the value starts at col0 + 2: the fold walk's own entry
+                 * test is col + n - 2 <= best_width */
+                int64_t line = (int64_t)col0 + (int64_t)vv.len;
+                if (!w->block_fold || w->best_width == INT_MAX || line <= (int64_t)w->best_width ||
+                    (doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
+                               : wr_span_facts(vv.p, vv.len).space == 0)) {
+                    take = 2;
+                }
+            }
+            if (take != 0) {
+                uint32_t nl = (idx > 0 && w->last != '\n') ? 1u : 0u;
+                uint32_t ind = idx > 0 ? (uint32_t)col0 : 0u;
+                uint32_t total = nl + ind + 2u + (take == 1 ? 0u : vv.len);
+                char* q = fused_room(w, total);
+                if (q != NULL || w->dry || w->oom) {
+                    if (take == 1) {
+                        w->last = '\n';
+                        w->col = 0;
+                    } else {
+                        w->last = (char)vv.p[vv.len - 1];
+                        if (doc_clean) {
+                            if (nl) {
+                                w->col = (int)(total - 1u); /* the break resets, then the line */
+                            } else {
+                                w->col += (int)total;
+                            }
+                        } else {
+                            static const yep_view k_no_span = {NULL, 0};
+                            wr_fused_cols_mb(w, k_no_span, vv, total, nl);
+                        }
+                    }
+                    if (q != NULL) {
+                        if (nl) {
+                            *q++ = '\n';
+                        }
+                        for (uint32_t i = 0; i < ind; i++) {
+                            *q++ = ' ';
+                        }
+                        *q++ = '-';
+                        if (take == 1) {
+                            *q++ = '\n';
+                        } else {
+                            *q++ = ' ';
+                            wr_copy(q, vv.p, vv.len);
+                        }
+                        w->len += total;
+                        wr_maybe_flush(w);
+                    } else {
+                        w->len += total; /* keep counting: the caller fails on oom */
+                    }
+                    idx++;
+                    child = cn->next_sibling;
+                    continue;
+                }
+                /* declined (the fixed window): the general body below writes
+                 * the same bytes through the chunking puts */
+            }
+        }
         if (idx > 0) {
             if (w->last != '\n') {
                 wr_byte(w, '\n'); /* keep-chomped bodies own their break */
@@ -2182,7 +2941,7 @@ static void emit_block_seq(yep_emitter* em, uint32_t id, int content_col) {
             emit_props_tail(w, cn);
             wr_byte(w, '\n');
             wr_indent(w, content_col + w->indent);
-            emit_node(em, child, content_col, 0);
+            emit_node_p(em, cn, content_col, 0);
         } else {
             /* compact: a block collection starts right after "- " */
             wr_put(w, "- ", 2);
@@ -2194,7 +2953,7 @@ static void emit_block_seq(yep_emitter* em, uint32_t id, int content_col) {
                  * aliases and empty/flow collections keep "- x" */
                 wr_indent(w, w->indent - 2);
             }
-            emit_node(em, child, content_col, 0);
+            emit_node_p(em, cn, content_col, 0);
         }
         idx++;
         child = cn->next_sibling;
@@ -2202,9 +2961,14 @@ static void emit_block_seq(yep_emitter* em, uint32_t id, int content_col) {
 }
 
 static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key) {
+    emit_node_p(em, yep_dom_node(em->doc->dom, id), parent_col, as_key);
+}
+
+/* The by-pointer body: the walks carry the nodes they already looked up
+ * (the JSON walk's lesson, #739 slice 3 — an id re-lookup per node per
+ * level was part of the block walks' per-member overhead). */
+static void emit_node_p(yep_emitter* em, const yep_dnode* n, int parent_col, int as_key) {
     yep_writer* w = &em->w;
-    const yep_dom* d = em->doc->dom;
-    const yep_dnode* n = yep_dom_node(d, id);
     if (n == NULL) {
         return;
     }
@@ -2220,7 +2984,7 @@ static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key) 
          * node nested inside a flow member renders FLOW — its block
          * dashes are not node content there (the nightly's run
          * 38168927841) */
-        emit_flow(em, id);
+        emit_flow_n(em, n);
         return;
     }
     if (n->kind == 2) { /* mapping */
@@ -2232,7 +2996,7 @@ static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key) 
             /* the root (parent_col < 0, the caller's -2) rides column
              * 0; every nesting level adds the indent option (#903) */
             int base = (parent_col < 0) ? parent_col + 2 : parent_col + w->indent;
-            emit_block_map(em, id, base);
+            emit_block_map_n(em, n, base);
         }
         return;
     }
@@ -2243,7 +3007,7 @@ static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key) 
             wr_put(w, "[]", 2);
         } else {
             int base = (parent_col < 0) ? parent_col + 2 : parent_col + w->indent;
-            emit_block_seq(em, id, base);
+            emit_block_seq_n(em, n, base);
         }
         return;
     }
@@ -2439,7 +3203,7 @@ static int emit_json_pair_fused(yep_writer* w, const yep_dnode* kn, const yep_dn
             }
             w->reserve = w->cap - w->len - 1;
         } else if (w->grow && w->bounded && w->len + (size_t)total + 1 > w->cap) {
-            w->oom = 1;
+            wr_oom(w);
             w->len += total;
             return 1;
         }
@@ -2637,6 +3401,9 @@ static void emit_json_node_p(yep_emitter* em, const yep_dnode* n) {
 size_t yep_emit_run(yep_emitter* em, int dry) {
     yep_writer* w = &em->w;
     const yep_dom* d = em->doc->dom;
+    /* the flow segment assembler's buffer: one line segment, shared by
+     * every nesting level of the pass (the assembler's own comment) */
+    char seg[YEP_FLOW_SEG_CAP];
     /* The doc-level purity fact (#1490's gate, hoisted): an all-ASCII
      * document keeps the byte arithmetic everywhere (the hot loops stay
      * byte-priced, no per-span scans); a multibyte document arms the
@@ -2664,6 +3431,8 @@ size_t yep_emit_run(yep_emitter* em, int dry) {
      * assignment per run covers every em.w init site (the ledger's
      * zero-every-field law). */
     w->skip_col = w->json && !w->json_pretty;
+    w->seg = seg;
+    w->seg_len = 0;
     yep_nametab_clear(&em->canon_names);
     if (w->json) {
         /* JSON has no multi-document streams and no document marker */
@@ -2726,6 +3495,8 @@ size_t yep_emit_run(yep_emitter* em, int dry) {
             wr_byte(w, '\n');
         }
         emit_node(em, d->docs[i], -2, 0); /* root content at column 0 */
+        seg_flush(w);                     /* belt and braces: the outermost flow collection
+                                             already handed its line over */
         if (w->last != '\n') {
             wr_byte(w, '\n');
         }
