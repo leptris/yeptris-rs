@@ -1,6 +1,6 @@
 [package]
 name = "yeptris"
-version = "0.6.110"
+version = "0.6.111"
 edition = "2021"
 description = "Rust bindings for libyeptris — fast YAML 1.2 parsing, DOM, serialization"
 license = "MIT"
