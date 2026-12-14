@@ -2896,11 +2896,12 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
     uint32_t child = n->first_child;
     uint32_t idx = 0;
     const int doc_clean = w->doc_ascii == 1;
-    /* wr_indent's law: a non-positive depth writes nothing. A sequence
-     * value at its key's column reaches this walk with content_col minus
-     * the indent option when the option exceeds that column (the caller's
-     * "val_col - indent" pass-through) — the dash line then sits at column
-     * 0, exactly as the general body's wr_indent renders it. */
+    /* wr_indent's law: a non-positive depth writes nothing, so the fused
+     * arm's pad is priced as an unsigned count off this clamp. The
+     * sequence's own column arrives non-negative — the "val_col - indent"
+     * pass-through of a key at column 0 is normalized where the child's
+     * column is computed (child_content_col, issue #1894) — the clamp is
+     * the guard, not the derivation. */
     const int col0 = content_col > 0 ? content_col : 0;
     while (child != UINT32_MAX) {
         const yep_dnode* cn = yep_dom_node(d, child);
@@ -3026,6 +3027,30 @@ static void emit_node(yep_emitter* em, uint32_t id, int parent_col, int as_key) 
     emit_node_p(em, yep_dom_node(em->doc->dom, id), parent_col, as_key);
 }
 
+/* The content column of a nested block collection: every level adds the
+ * indent option to the parent's column (#903), and the DOCUMENT ROOT — the
+ * walk's -2 sentinel — rides column 0.
+ *
+ * The callers that place a collection at an explicit column pass
+ * "column - indent" so this addition lands exactly there (the indentless
+ * sequence under a key: `val_col - indent`). When the target column is
+ * SHALLOWER than the indent option — a sequence value under a root-level
+ * key, val_col 0 at indent 4 — that pass-through arrives below the root
+ * sentinel, and the bare `parent_col + 2` handed the walk a negative
+ * column. The sequence's own dash lines survived that (wr_indent writes
+ * nothing at a non-positive depth), but each ITEM was then handed the
+ * same negative column and took the root arm right here, so a mapping
+ * item's continuation keys were written at column 0 instead of at the
+ * item's level column: the emission re-parsed to a different tree, or not
+ * at all (issue #1894). A column is never negative — clamp. */
+static int child_content_col(int parent_col, int indent) {
+    if (parent_col < 0) {
+        const int at_root = parent_col + 2;
+        return at_root < 0 ? 0 : at_root;
+    }
+    return parent_col + indent;
+}
+
 /* The by-pointer body: the walks carry the nodes they already looked up
  * (the JSON walk's lesson, #739 slice 3 — an id re-lookup per node per
  * level was part of the block walks' per-member overhead). */
@@ -3055,10 +3080,7 @@ static void emit_node_p(yep_emitter* em, const yep_dnode* n, int parent_col, int
             emit_anchor_ex(em, n);
             wr_put(w, "{}", 2);
         } else {
-            /* the root (parent_col < 0, the caller's -2) rides column
-             * 0; every nesting level adds the indent option (#903) */
-            int base = (parent_col < 0) ? parent_col + 2 : parent_col + w->indent;
-            emit_block_map_n(em, n, base);
+            emit_block_map_n(em, n, child_content_col(parent_col, w->indent));
         }
         return;
     }
@@ -3068,8 +3090,7 @@ static void emit_node_p(yep_emitter* em, const yep_dnode* n, int parent_col, int
             emit_anchor_ex(em, n);
             wr_put(w, "[]", 2);
         } else {
-            int base = (parent_col < 0) ? parent_col + 2 : parent_col + w->indent;
-            emit_block_seq_n(em, n, base);
+            emit_block_seq_n(em, n, child_content_col(parent_col, w->indent));
         }
         return;
     }
