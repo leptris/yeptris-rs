@@ -95,6 +95,24 @@ static const yep_allocator* emit_sys(const yeptris_document* doc) {
     return doc->sys != NULL ? doc->sys : yep_system_allocator();
 }
 
+/* The growing routes' FIRST estimate (#352 slice 2): the input length —
+ * plus the margin a block re-emission adds. The default emission's own
+ * growth over its input is the fold continuation (a break and the indent
+ * where a space stood: a folded line gains `indent` bytes), so a document
+ * lands a hair ABOVE its input or below it, never far past it. Without the
+ * margin the hair-above case took the growth path for its last lines: the
+ * doubling realloc copied the whole document into a fresh block, and the
+ * shrink-to-fit then handed the allocator a block whose pages it discards
+ * — the next route's writes re-faulted every page (13% of that lane's
+ * thread CPU on macOS; the copy and its syscalls on glibc). The margin is
+ * never touched below the output's end (a scratch pays nothing for it) and
+ * the malloc route returns it as the allocation's slack: at most 1/64 of
+ * the input plus 256 bytes. A document past the margin grows exactly as
+ * before. */
+static size_t emit_est_first(size_t input_len) {
+    return input_len + input_len / 64u + 256u;
+}
+
 YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
                                              const yeptris_emit_options* opts, char* buf,
                                              size_t cap) {
@@ -163,7 +181,7 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
      * for the document is never touched, and the exact size falls out of
      * the same pass. Routes derive per scalar (no memo): the malloc
      * route's bytes, through the malloc route's engine. */
-    size_t est = em.doc->dom->input_len + 64;
+    size_t est = emit_est_first(em.doc->dom->input_len);
     if (est < 256) {
         est = 256;
     }
@@ -318,14 +336,14 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     }
     /* #352 slice 2: ONE wet pass into a growable buffer — the dry
      * exact-sizing pass measured 0.54-0.73x of this route on CI-fresh
-     * runners (the emit-split table's 2p/1p column). The estimate
-     * starts at the input size (+64) and doubles on demand; a final
-     * shrink-to-fit keeps the returned allocation tight. No dry pass,
-     * so no decisions table. */
+     * runners (the emit-split table's 2p/1p column). The estimate starts
+     * at the input size plus its fold margin (emit_est_first) and doubles
+     * on demand; a final shrink-to-fit keeps the returned allocation
+     * tight. No dry pass, so no decisions table. */
     /* raw malloc ON PURPOSE (#904 item 3): this buffer is RETURNED —
      * the release contract is the host's free() (emit.h), so it must
      * come from the system allocator, not the document's */
-    size_t est = em.doc->dom->input_len + 64;
+    size_t est = emit_est_first(em.doc->dom->input_len);
     if (est < 256) {
         est = 256;
     }

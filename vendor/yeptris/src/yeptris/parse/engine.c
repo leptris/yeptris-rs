@@ -1550,22 +1550,63 @@ static void e_props(yep_engine* e, yep_view* anchor, yep_view* tag) {
 
 /* ------------------------------------------------------------- aliases */
 
-static int e_alias(yep_engine* e, yep_event* ev) {
-    size_t star = e->pos;
-    size_t start = ++e->pos;
-    while (e->pos < e->len && yep_scan_prop_char((unsigned char)e->p[e->pos])) {
-        if (e->p[e->pos] == ':') {
-            /* ':' separates only before blank or flow indicators; at
-             * EOL it belongs to the name ("*a:" — 2SXE), and interior
-             * colons always do ("*an:chor" — Y2GN) */
-            size_t n2 = e->pos + 1;
+/* An alias node carries no properties of its own. YAML 1.2.2 §7.1 [104]
+ * c-ns-alias-node ::= c-alias ns-anchor-name, with the prose "an alias node
+ * must not specify any properties or content, as these were already
+ * specified at the first occurrence of the node". The grammar agrees:
+ * [159] ns-flow-yaml-node and [161] ns-flow-node offer c-ns-properties only
+ * before CONTENT or an empty node ("A complete flow node also has optional
+ * node properties, except for alias nodes"), and a block node reaches an
+ * alias through [196]/[197]'s ns-flow-node — so "&a *b", "!t *b" and a
+ * props-only line whose node is the alias are not derivable ([200] admits
+ * the properties before a COLLECTION only: the suite's 26DV hands them to
+ * the mapping an alias KEY opens). libfyaml rejects every violating form in
+ * both dialects ("unexpected alias", at the star); libyaml's parser reads
+ * the props as an anchored empty node and then fails on the alias token
+ * ("did not find expected ',' or ']'" / "did not find expected key"); the
+ * engine used to attach the props to the alias and drop them silently
+ * (issue #1905). Fails at the alias star, the position libfyaml marks. */
+static int e_alias_props(yep_engine* e, size_t star) {
+    return e_fail_msg(e, YEP_ERR_UNEXPECTED, star, "an alias node must not specify any properties");
+}
+
+/* The alias name's end, by the engine's own cut: ':' separates only before
+ * a blank or a flow indicator; at EOL it belongs to the name ("*a:" —
+ * 2SXE), and interior colons always do ("*an:chor" — Y2GN). */
+static size_t e_alias_name_end(const yep_engine* e, size_t star) {
+    size_t p = star + 1;
+    while (p < e->len && yep_scan_prop_char((unsigned char)e->p[p])) {
+        if (e->p[p] == ':') {
+            size_t n2 = p + 1;
             if (n2 < e->len && (e->p[n2] == ' ' || e->p[n2] == '\t' ||
                                 yep_ct_is((unsigned char)e->p[n2], YEP_CT_FLOW_IND))) {
                 break;
             }
         }
-        e->pos++;
+        p++;
     }
+    return p;
+}
+
+/* Would the alias at `star` open a block mapping (a ':' after its name)?
+ * A side-effect-free look-ahead: the cursor is restored. */
+static int e_alias_opens_map(yep_engine* e, size_t star) {
+    size_t save = e->pos;
+    e->pos = e_alias_name_end(e, star);
+    if (e->pos == star + 1) {
+        e->pos = save;
+        return 0; /* an empty name: e_alias's own error */
+    }
+    e_skip_inline_space(e);
+    int key = e_colon_at(e, e->pos);
+    e->pos = save;
+    return key;
+}
+
+static int e_alias(yep_engine* e, yep_event* ev) {
+    size_t star = e->pos;
+    size_t start = star + 1;
+    e->pos = e_alias_name_end(e, star);
     yep_view name = {e->p + start, (uint32_t)(e->pos - start)};
     if (name.len == 0) {
         return e_fail(e, YEP_ERR_UNEXPECTED, star);
@@ -1888,6 +1929,12 @@ static int e_flow_node(yep_engine* e, yep_event* ev, int json_prev) {
         return e_quoted_floor(e, ev, 0, 0) == 0 ? 1 : -1;
     }
     if (c == '*') {
+        if (!yep_view_is_empty(anchor) || !yep_view_is_empty(tag)) {
+            /* properties before an alias: "&b *a", "!t *a", "!t &b *a",
+             * and the run that spanned a break above ("&b\n*a") — the
+             * alias node is complete without them (issue #1905) */
+            return e_alias_props(e, e->pos);
+        }
         if (e_alias(e, ev) != 0) {
             return -1;
         }
@@ -3945,9 +3992,34 @@ static int e_node(yep_engine* e, yep_ctx ctx, uint32_t floor_col) {
     }
 
     if (c == '*') {
+        const size_t star = e->pos;
         if (!yep_view_is_empty(anchor) || !yep_view_is_empty(tag)) {
-            return e_fail(e, YEP_ERR_UNEXPECTED, e->pos); /* "&a *b" */
+            /* same-line properties before the alias: "&a *b", "!t *b" —
+             * [197]'s ns-flow-node cannot derive them (issue #1905) */
+            return e_alias_props(e, star);
         }
+        if ((!yep_view_is_empty(pend_a) || !yep_view_is_empty(pend_t) || pend_aid != 0) &&
+            !e_alias_opens_map(e, star)) {
+            /* the alias IS the node a props-only line announced ("k: &b\n
+             * *a"): neither [197]'s ns-flow-node nor [200]'s
+             * c-ns-properties s-l-comments <collection> derives a
+             * properties-carrying alias — libfyaml and libyaml both
+             * reject the form. Checked before the name is resolved so the
+             * law is reported ahead of a dangling alias on every route
+             * (the same order as the same-line check; libfyaml's). */
+            return e_alias_props(e, star);
+        }
+        /* The alias node carries no property on either path below. On the
+         * key path a props-only line's pend props belong to the MAPPING
+         * the key line opens (1.2.2 [200]: c-ns-properties s-l-comments
+         * l+block-mapping — the suite's 26DV: "top3: &node3\n  *alias1 :
+         * scalar3" is +MAP &node3 / =ALI *alias1 / =VAL :scalar3); they
+         * were riding the alias EVENT too, so the DOM's alias node held
+         * the mapping's anchor (issue #1905). */
+        ev.anchor.p = NULL;
+        ev.anchor.len = 0;
+        ev.tag.p = NULL;
+        ev.tag.len = 0;
         if (e_alias(e, &ev) != 0) {
             return -1;
         }

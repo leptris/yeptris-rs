@@ -1266,6 +1266,65 @@ enum { YEP_SC_NOTHING = 0, YEP_SC_PLAIN, YEP_SC_SQ, YEP_SC_DQ, YEP_SC_LITERAL, Y
  * a key whose content demotes to DQ re-parses as a QUOTED key and must
  * ride simple, or round two's render differs (the nightly's round 118). */
 
+/* The block_allowed facts of one multiline span (#1264's family-A control)
+ * in ONE SWAR pass: nonws (a byte that is neither a blank nor a break),
+ * has_cr, and space_break — a blank immediately before a break, byte to
+ * byte across the word edges. Eight bytes a step, the tail on the byte
+ * loop, and every read inside [p, p + n). The per-byte walk was the whole
+ * derive cost of a literal-styled value — its content IS the document's
+ * long text (scalar-heavy's `b: |` members paid ~70 decisions a member on
+ * every serialize). OUT OF LINE like every other SWAR helper in this file:
+ * inlined, the word loop widens the caller's frame (the wr_span_ascii
+ * law). */
+typedef struct wr_block_facts {
+    int nonws;
+    int has_cr;
+    int space_break;
+} wr_block_facts;
+
+static wr_block_facts WR_NOINLINE wr_block_scan(const char* p, uint32_t n) {
+    const uint64_t ONES = 0x0101010101010101ull;
+    const uint64_t F = YEP_SWAR_FLAGS;
+    uint64_t nonws = 0, cr = 0, sbrk = 0, prev_blank = 0;
+    uint32_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        uint64_t blank = yep_swar_eq8(w, ONES * ' ') | yep_swar_eq8(w, ONES * '\t');
+        uint64_t r = yep_swar_eq8(w, ONES * '\r');
+        uint64_t brk = yep_swar_eq8(w, ONES * '\n') | r;
+        nonws |= ~(blank | brk) & F;
+        cr |= r;
+        sbrk |= blank & (brk >> 8);           /* byte i a blank, byte i + 1 a break */
+        sbrk |= (prev_blank >> 56) & brk & F; /* the word edge: lane 7 meets lane 0 */
+        prev_blank = blank;
+        i += 8;
+    }
+    wr_block_facts f;
+    f.nonws = nonws != 0;
+    f.has_cr = cr != 0;
+    f.space_break = sbrk != 0;
+    /* the edge between the last word and the tail's first byte */
+    if (i < n && (prev_blank >> 63) != 0 && (p[i] == '\n' || p[i] == '\r')) {
+        f.space_break = 1;
+    }
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        int b = (c == ' ' || c == '\t');
+        int k = (c == '\n' || c == '\r');
+        if (!b && !k) {
+            f.nonws = 1;
+        }
+        if (c == '\r') {
+            f.has_cr = 1;
+        }
+        if (b && i + 1 < n && (p[i + 1] == '\n' || p[i + 1] == '\r')) {
+            f.space_break = 1;
+        }
+    }
+    return f;
+}
+
 /* The flow arm below is a per-byte switch ON PURPOSE (#904 item 4's
  * measured skip): the stopset SIMD kernel variant was measured at
  * ~+3% median on flow-json emit (the only shape that enters the arm;
@@ -1352,28 +1411,16 @@ static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, 
          * special characters kill the block forms (#1264's family-A
          * control: "x \ny" stays DQ, not `|-` with a trailing-space
          * line); the all-whitespace and CR exclusions are the
-         * engine's established law */
-        int allws = 1;
-        int has_cr = 0;
-        int space_break = 0;
+         * engine's established law. The three whole-span facts ride
+         * wr_block_scan; the trailing one is the last byte's own. */
+        wr_block_facts bf = wr_block_scan(p, len);
         int trailing_blank = 0;
-        for (uint32_t i = 0; i < len; i++) {
-            unsigned char c = (unsigned char)p[i];
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-                allws = 0;
-            }
-            if (c == '\r') {
-                has_cr = 1;
-            }
-            if ((c == ' ' || c == '\t') && i + 1 < len && (p[i + 1] == '\n' || p[i + 1] == '\r')) {
-                space_break = 1;
-            }
-        }
         if (len > 0) {
             unsigned char last = (unsigned char)p[len - 1];
             trailing_blank = last == ' ' || last == '\t';
         }
-        blockable = !allws && !has_cr && !space_break && !trailing_blank;
+        /* nonws IS "! all-whitespace": a block scalar needs content */
+        blockable = bf.nonws && !bf.has_cr && !bf.space_break && !trailing_blank;
     }
     uint8_t sty = sty_in;
     if (sty == 4 || sty == 5) {
@@ -2206,6 +2253,55 @@ static void seg_tok(yep_writer* w, const yep_view* v, int tok) {
     w->seg_len = (uint32_t)(q - w->seg);
 }
 
+/* A flow map pair whose key and value are both tokens — `"key": value` —
+ * in ONE capacity check and ONE contiguous write. The assembler wrote it as
+ * three pieces (the key, ": ", the value): three calls and three checks per
+ * pair, and flow-single's maps are three pairs of two-to-six-byte tokens.
+ * Declines (0, nothing written) when the pair cannot fit even an empty
+ * segment or the key is an alias (the explicit form is the caller's): the
+ * caller then takes the per-token path — the same bytes, since a segment
+ * flush between pieces is transparent to the byte stream. */
+static inline int seg_pair(yep_writer* w, const yep_view* kv, int kt, const yep_view* vv, int vt) {
+    uint32_t total = kv->len + vv->len + 2u; /* ": " */
+    if (kt == YEP_TOK_DQ) {
+        total += 2u;
+    }
+    if (vt == YEP_TOK_DQ) {
+        total += 2u;
+    } else if (vt == YEP_TOK_ALIAS) {
+        total += 1u;
+    }
+    if (total > YEP_FLOW_SEG_CAP) {
+        return 0;
+    }
+    if (w->seg_len + total > YEP_FLOW_SEG_CAP) {
+        seg_flush(w);
+    }
+    char* q = w->seg + w->seg_len;
+    if (kt == YEP_TOK_DQ) {
+        *q++ = '"';
+    }
+    wr_copy(q, kv->p, kv->len);
+    q += kv->len;
+    if (kt == YEP_TOK_DQ) {
+        *q++ = '"';
+    }
+    *q++ = ':';
+    *q++ = ' ';
+    if (vt == YEP_TOK_DQ) {
+        *q++ = '"';
+    } else if (vt == YEP_TOK_ALIAS) {
+        *q++ = '*';
+    }
+    wr_copy(q, vv->p, vv->len);
+    q += vv->len;
+    if (vt == YEP_TOK_DQ) {
+        *q++ = '"';
+    }
+    w->seg_len = (uint32_t)(q - w->seg);
+    return 1;
+}
+
 /* The separator before every member but the first: ", " — or past
  * best_width the break AFTER the previous value and the re-indent to
  * the opening bracket's column (the 13B flow wrap, value boundaries
@@ -2292,38 +2388,46 @@ static void emit_flow_asm(yep_emitter* em, const yep_dnode* n) {
                 kt = YEP_TOK_NONE; /* a key is scalar: an alias key rides
                                       the explicit form (kind != 0) */
             }
-            if (kt == YEP_TOK_NONE) {
-                int explicit_key = cn->anchor.len > 0 || cn->tag.len > 0 || cn->kind != 0;
-                if (!explicit_key && key_written_over_limit(w, cn)) {
-                    /* the quoted render's span vs the simple-key law
-                     * (the general walk's comment) */
-                    explicit_key = 1;
-                }
-                seg_flush(w);
-                flow_member(em, child, explicit_key);
-            } else {
-                if (kv.len > 255 && key_written_over_limit(w, cn)) {
-                    /* a >1024-token key cannot ride simple (the general
-                     * walk's law): the explicit form carries it */
-                    seg_flush(w);
-                    flow_member(em, child, 1);
-                    kt = YEP_TOK_NONE;
-                } else {
-                    seg_tok(w, &kv, kt);
-                    seg_lit2(w, ':', ' ');
-                }
-            }
             const yep_dnode* vn = yep_dom_node(d, vid);
-            if (vn != NULL) {
-                if (vn->kind == 1 || vn->kind == 2) {
-                    /* == emit_node for a collection inside flow context
-                     * (the catch-55 law: every nested collection renders
-                     * flow); it appends to the same segment */
-                    emit_flow_n(em, vn);
+            /* the value's token class (a nested collection is not a token:
+             * it appends through emit_flow_n) */
+            yep_view vv;
+            int vt = YEP_TOK_NONE;
+            if (vn != NULL && vn->kind != 1 && vn->kind != 2) {
+                vt = flow_tok(w, vn, &vv);
+            }
+            if (kt != YEP_TOK_NONE && vt != YEP_TOK_NONE &&
+                !(kv.len > 255 && key_written_over_limit(w, cn)) && seg_pair(w, &kv, kt, &vv, vt)) {
+                /* the pair is written: one check, one contiguous span */
+            } else {
+                if (kt == YEP_TOK_NONE) {
+                    int explicit_key = cn->anchor.len > 0 || cn->tag.len > 0 || cn->kind != 0;
+                    if (!explicit_key && key_written_over_limit(w, cn)) {
+                        /* the quoted render's span vs the simple-key law
+                         * (the general walk's comment) */
+                        explicit_key = 1;
+                    }
+                    seg_flush(w);
+                    flow_member(em, child, explicit_key);
                 } else {
-                    yep_view vv;
-                    int vt = flow_tok(w, vn, &vv);
-                    if (vt != YEP_TOK_NONE) {
+                    if (kv.len > 255 && key_written_over_limit(w, cn)) {
+                        /* a >1024-token key cannot ride simple (the general
+                         * walk's law): the explicit form carries it */
+                        seg_flush(w);
+                        flow_member(em, child, 1);
+                        kt = YEP_TOK_NONE;
+                    } else {
+                        seg_tok(w, &kv, kt);
+                        seg_lit2(w, ':', ' ');
+                    }
+                }
+                if (vn != NULL) {
+                    if (vn->kind == 1 || vn->kind == 2) {
+                        /* == emit_node for a collection inside flow context
+                         * (the catch-55 law: every nested collection renders
+                         * flow); it appends to the same segment */
+                        emit_flow_n(em, vn);
+                    } else if (vt != YEP_TOK_NONE) {
                         seg_tok(w, &vv, vt);
                     } else {
                         seg_flush(w);
@@ -2367,6 +2471,40 @@ static void emit_flow_asm(yep_emitter* em, const yep_dnode* n) {
  * during emit), so a collection costs no second id lookup. */
 static void emit_flow_n(yep_emitter* em, const yep_dnode* n) {
     yep_writer* w = &em->w;
+    /* THE flow_item BOUNDARY (issue #1904). The flag is the flow-SEQ-item
+     * fact "the NEXT scalar is itself an item, so an empty one must ride
+     * '~'" (the NOTHING route below). Both seq walks set it around
+     * emit_node of EVERY item, collections included — and without this
+     * line it survived the descent, so every empty scalar INSIDE a
+     * collection that happened to be a sequence item inherited a fact
+     * about a position it does not occupy:
+     *     "[{{}}]"  -> "[{? {} : ~}]"     the value behind the explicit key
+     *     "[{a: }]" -> "[{a: ~}]"         a plain key's value
+     *     "[{a: {b: }}]" -> "[{a: {b: ~}}]"  through a nested value too
+     * `~` and the empty scalar both resolve to null, but they are
+     * DIFFERENT serialization trees — the value bytes moved, so
+     * serialize(parse(serialize(x))) was not tree-stable (the r440 sweep's
+     * 116 DATA rows, all 22 faces). The empty spelling is the correct one
+     * here: 1.2.2 [147] c-ns-flow-map-separate-value ::= c-mapping-value
+     * [lookahead != ns-plain-safe(c)] ((s-separate ns-flow-node) | e-node),
+     * the "value may be completely empty since its existence is indicated
+     * by the ':'" prose in 7.4.2, and 7.2 [106] e-node ::= e-scalar — the
+     * spec's own Example 7.3 spells the shape "{ ? foo :°, ... }" with an
+     * empty value. Both comparators agree no '~' belongs here, measured on
+     * the pinned builds: libfyaml dumps "{{}: }" with the value empty, and
+     * libyaml re-styles it to '' — the value BYTES stay empty and the tree
+     * survives; only yeptris moved the bytes.
+     * Cleared, never restored: the item is finished when this returns, and
+     * a restore would re-arm the stale fact for the rest of the enclosing
+     * member list ("[{a: {b: }, c: }]" would keep re-spelling its `c:`).
+     * An empty scalar ITEM is unaffected — it never reaches a collection
+     * walk, so "? -\n: b" still renders its key as "[~]" (without that
+     * '~' the item would read as a leading comma, rejected by libyaml and
+     * Psych alike). This is the single descent point: emit_flow_asm is
+     * reachable only from here, and a collection nested in flow context
+     * always renders flow (the catch-55 law), so no block walk can be
+     * entered with the flag set. */
+    w->flow_item = 0;
     if (w->seg != NULL && !w->json && !w->canonical && w->doc_ascii == 1) {
         emit_flow_asm(em, n);
         return;
@@ -2461,6 +2599,317 @@ static void WR_NOINLINE wr_fused_cols_mb(yep_writer* w, yep_view kv, yep_view vv
     }
 }
 
+/* The general route of ONE block-map member: the member's arms (2-5) and
+ * the general body — everything but the fused plain member the map's
+ * loops write themselves. OUT OF LINE ON PURPOSE: the arms' fused writes
+ * and the general body's ladders are most of the map's code, and inlined
+ * into the map loop they priced every FUSED member too (the loop's frame,
+ * its spills and its layout: #1875's three layout reverts). A member this
+ * function takes is one the caller's fused write declined, so the call is
+ * paid only there. `pair` is the member's ordinal in the map (0 = first):
+ * the first member's line needs no break and no indent. *next receives the
+ * KEY id of the member that follows (UINT32_MAX at the map's end). */
+static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int content_col,
+                                          uint32_t pair, uint32_t* next) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    const int doc_clean = w->doc_ascii == 1;
+    const yep_dnode* kn0 = yep_dom_node(d, child);
+    const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
+    if (!w->canonical && !w->json && !w->force_flow && vn0 != NULL && kn0->kind == 0 &&
+        kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 && kn0->count == 0 &&
+        kn0->plain_ok) {
+        /* The member's OTHER arms — the general body's remaining simple
+         * shapes, each proven by the exact predicates its own path
+         * consults. They sit in their own branch ON PURPOSE: the plain
+         * member above is the table shapes' whole walk (~100 cycles a
+         * member on wide-mapping), and one extra arm test on that path
+         * measured -15% there.
+         *   2  an ANCHORED plain scalar value: "k: &a v" — the name is
+         *      printable ASCII, so anchor_name_unspellable's rejects (a
+         *      break, NEL, LS/PS; the colon tail only fails
+         *      block-style/non-scalar nodes) cannot fire and block
+         *      context's wr_anchor_check is a no-op; the value is
+         *      plain-safe AND no-exotic (sc_route's dq-forced arm stays
+         *      silent), so it rides raw — fold-inert, as above
+         *   3  an ALIAS value: "k: *a" — a block alias rides raw
+         *      (emit_alias_ex's flow checks never run here); the name
+         *      is plain-class (flow_tok's proof)
+         *   4  a nested block collection on its own lines: "k:\n<pad>"
+         *      with no properties (emit_props_tail writes nothing)
+         *   5  an inline empty collection: "k: []" / "k: {}" with no
+         *      properties
+         * The anchor-heavy, deep-nesting and block-heavy profiles paid
+         * the general body's dispatch (two guard calls, the key's
+         * emit_scalar + sc_route, a wr_byte pair, a props call, a
+         * memset call) once per member for shapes this arm writes in
+         * one go. */
+        yep_view kv = wv(w, kn0->value);
+        yep_view vv = wv(w, vn0->value);
+        yep_view av = {NULL, 0}; /* the anchor's (2) or the alias's (3) name */
+        int arm = 0;
+        if (vn0->kind == 0) {
+            if (vn0->style == 1 && vn0->tag.len == 0 && vn0->count == 0 && vn0->anchor.len > 0 &&
+                vv.len > 0 && vn0->plain_ok && vn0->no_exotic) {
+                arm = 2;
+                av = wv(w, vn0->anchor);
+                for (uint32_t i = 0; i < av.len; i++) {
+                    unsigned char c = (unsigned char)av.p[i];
+                    if (c < 0x20 || c >= 0x80) {
+                        arm = 0; /* the general body decides (and fails
+                                    the unspellable names) */
+                    }
+                }
+                if (arm == 2 && w->block_fold && w->best_width != INT_MAX) {
+                    /* the value's line must end inside the width, or
+                     * carry no fold candidate (the plain arm's law) */
+                    int m_start = (pair == 0 || w->last == '\n') ? content_col : w->col;
+                    int64_t line =
+                        (int64_t)m_start + (int64_t)kv.len + (int64_t)av.len + (int64_t)vv.len + 4;
+                    if (line > (int64_t)w->best_width &&
+                        !(doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
+                                    : wr_span_facts(vv.p, vv.len).space == 0)) {
+                        arm = 0;
+                    }
+                }
+            }
+        } else if (vn0->kind == 3) {
+            if (flow_tok(w, vn0, &av) == YEP_TOK_ALIAS) {
+                arm = 3;
+            }
+        } else if (vn0->tag.len == 0 && vn0->anchor.len == 0) {
+            if (!vn0->flow && vn0->count > 0) {
+                arm = 4;
+            } else if (vn0->count == 0) {
+                arm = 5; /* flow is irrelevant to an empty collection's
+                            inline form */
+            }
+        }
+        int val_col = 0;
+        if (arm != 0 && kv.len > 0 && !key_written_over_limit(w, kn0)) {
+            uint32_t f_ind = pair > 0 ? (uint32_t)content_col : 0u;
+            uint32_t f_nl = (pair > 0 && w->last != '\n') ? 1u : 0u;
+            uint32_t f_total = f_nl + f_ind + kv.len + 1u;
+            if (arm == 2) {
+                f_total += av.len + vv.len + 3u;
+            } else if (arm == 3) {
+                f_total += av.len + 2u;
+            } else if (arm == 4) {
+                /* libyaml parity (#95): a SEQUENCE value sits at the
+                 * key's column, a mapping indents one level (#903) */
+                val_col = vn0->kind == 1 ? content_col : content_col + w->indent;
+                f_total += (uint32_t)val_col + 1u;
+            } else {
+                f_total += 3u; /* arm 5 */
+            }
+            /* ONE reservation covers the whole member line (the plain
+             * arm's law); a NULL room is the dry pass, a failed growth
+             * (both count), or the fixed streaming window that cannot
+             * hold the line — the general body writes the same bytes */
+            char* q = fused_room(w, f_total);
+            if (q != NULL || w->dry || w->oom) {
+                if (arm == 4) {
+                    /* the line ends in the pad: the break reset the
+                     * column and the pad is its whole width (spaces are
+                     * columns on every document) */
+                    w->last = ' ';
+                    w->col = val_col;
+                } else {
+                    w->last = arm == 3   ? (char)av.p[av.len - 1]
+                              : arm == 5 ? (vn0->kind == 1 ? ']' : '}')
+                                         : (char)vv.p[vv.len - 1];
+                    /* the column in characters (#1490): a clean
+                     * document prices the line in bytes; a dirty one
+                     * re-prices its high-byte spans (the name and the
+                     * brackets are ASCII), out of line */
+                    if (doc_clean) {
+                        if (f_nl) {
+                            w->col = (int)(f_total - 1u); /* the break resets, then the line */
+                        } else {
+                            w->col += (int)f_total;
+                        }
+                    } else {
+                        wr_fused_cols_mb(w, kv, vv, f_total, f_nl);
+                    }
+                }
+                if (q != NULL) {
+                    if (f_nl) {
+                        *q++ = '\n';
+                    }
+                    for (uint32_t i = 0; i < f_ind; i++) {
+                        *q++ = ' ';
+                    }
+                    wr_copy(q, kv.p, kv.len);
+                    q += kv.len;
+                    *q++ = ':';
+                    if (arm == 2) {
+                        *q++ = ' ';
+                        *q++ = '&';
+                        wr_copy(q, av.p, av.len);
+                        q += av.len;
+                        *q++ = ' ';
+                        wr_copy(q, vv.p, vv.len);
+                    } else if (arm == 3) {
+                        *q++ = ' ';
+                        *q++ = '*';
+                        wr_copy(q, av.p, av.len);
+                    } else if (arm == 4) {
+                        *q++ = '\n';
+                        memset(q, ' ', (size_t)val_col);
+                    } else {
+                        *q++ = ' ';
+                        *q++ = vn0->kind == 1 ? '[' : '{';
+                        *q++ = vn0->kind == 1 ? ']' : '}';
+                    }
+                    w->len += f_total;
+                    wr_maybe_flush(w);
+                } else {
+                    w->len += f_total; /* keep counting: the caller fails on oom */
+                }
+                if (arm == 4) {
+                    /* emit_block_seq dashes at parent_col+indent: pass
+                     * val_col-indent so the dashes land at val_col exactly
+                     * (the general body's call) */
+                    emit_node_p(em, vn0, val_col - w->indent, 0);
+                }
+                *next = vn0->next_sibling;
+                return;
+            }
+        }
+    }
+    const yep_dnode* kn = yep_dom_node(d, child);
+    const yep_dnode* vn = yep_dom_node(d, kn->next_sibling);
+    if (pair > 0) {
+        if (w->last != '\n') {
+            wr_byte(w, '\n'); /* keep-chomped bodies own their break */
+        }
+        wr_indent(w, content_col);
+    }
+    int complex_key = (kn->kind != 0);
+    /* a literal/folded key cannot ride the simple form: the value
+     * separator would glue onto the block's CONTENT line (colons
+     * are data there) and the re-parse reads a different tree —
+     * the explicit "? key" form carries it. An EMPTY block-styled
+     * key rides simple: it has no content line for the separator
+     * to glue onto, and sc_route demotes it to the quoted form
+     * anyway (the nightly's run 38177622733, ":\n! |-\n r\n:") */
+    if (!complex_key && kn->style >= 4 && kn->style <= 5 && kn->value.len > 0 && kn->tag.len > 0 &&
+        memchr(wv(w, kn->value).p, '\n', wv(w, kn->value).len) == NULL &&
+        (kn->no_exotic || !yep_scan_dq_forced(wv(w, kn->value).p, wv(w, kn->value).len))) {
+        /* a TAGGED SINGLE-LINE literal/folded key keeps the block
+         * form in sc_route (the #290 law), so the value separator
+         * would glue onto the block's CONTENT line (colons are
+         * data there) and the re-parse reads a different tree —
+         * the explicit "? key" form carries it, and it keeps the
+         * block form there too, so both renders agree. A MULTILINE
+         * tagged key demotes to quoted even in the explicit path
+         * (as_key), so promoting it would UNSTABILIZE it: round
+         * two parses a quoted style and rides simple. Untagged and
+         * empty block styles demote likewise (the nightly's runs
+         * 38177622733 ":\n! |-\n r\n:" and 38181819580
+         * ":\n! |\n r\n:") — and so does content carrying
+         * NEL/BOM/LS/PS/noncharacters (sc_dq_forced): a BOM in a
+         * key's content demoted the explicit form's key to DQ and
+         * round two rode simple, one render behind (the nightly's
+         * round 118) */
+        complex_key = 1;
+    }
+    if (!complex_key && key_written_over_limit(w, kn)) {
+        /* the simple-key law, block side: a >1024 key cannot ride
+         * as a block simple key either — the explicit "? key" form
+         * carries it (the flow member writer gained the same law;
+         * the nightly's run 38143486175) */
+        complex_key = 1;
+    }
+    if (complex_key) {
+        w->force_flow = 1; /* collections as flow keys: compact and
+                              free of the block '?' layout edges */
+        wr_put(w, "? ", 2);
+        /* the props emit ONCE: the DQ-promoted path writes its own
+         * (emit_dq is bare), everything else lets emit_node/
+         * emit_flow carry tag+anchor inline — the pre-emit made
+         * every non-DQ explicit key re-emit its props ("? !\n  ! |-
+         " — the catch-56 law, explicit-key side) */
+        int dq_promoted = (kn->kind == 0 && key_written_over_limit(w, kn));
+        if (dq_promoted) {
+            emit_props_tail(w, kn);
+            if (kn->anchor.len > 0 || kn->tag.len > 0) {
+                wr_byte(w, '\n');
+                wr_indent(w, content_col + 2);
+            }
+        }
+        if (dq_promoted) {
+            /* the 1024-promoted SCALAR key must ride QUOTED in the
+             * explicit form: plain, its interior ': ' sequences
+             * re-parse through the inline simple-key promotion and
+             * die on the very law that forced the promotion (the
+             * nightly's run 38145696566, the "? licit k:[...]"
+             * emission) */
+            emit_dq(w, (const char*)wv(w, kn->value).p, (uint32_t)wv(w, kn->value).len);
+        } else {
+            emit_node_p(em, kn, content_col, 1);
+        }
+        wr_byte(w, '\n');
+        wr_indent(w, content_col);
+        wr_put(w, ": ", 2);
+        w->force_flow = 0;
+        {
+            /* the value's props ride the ':' line and a nested
+             * block collection takes the fresh-line form, exactly
+             * like the simple arm's path: the explicit twin
+             * skipped both, so an anchored map value lost its
+             * anchor (or glued it to the first key) and a later
+             * alias emitted a dangling reference (the nightly's
+             * run 38371134997, "? &d!se: &base\n   name: Esame"
+             * with a complex key forcing the explicit form) */
+            if (!(vn->kind == 0 || vn->kind == 3 || vn->flow || vn->count == 0)) {
+                int seq_val = (vn->kind == 1 && !vn->flow);
+                int val_col = seq_val ? content_col : content_col + w->indent;
+                emit_props_tail(w, vn);
+                wr_byte(w, '\n');
+                wr_indent(w, val_col);
+                emit_node_p(em, vn, val_col - w->indent, 0);
+            } else {
+                emit_node_p(em, vn, content_col, 0);
+            }
+        }
+    } else {
+        emit_tag(w, kn);
+        emit_anchor_ex(em, kn);
+        emit_scalar(w, kn, content_col, 1);
+        wr_byte(w, ':');
+        /* empty collections ride the key line flow (k: [] / k: {})
+         * like libyaml — a block-empty has no valid next-line form at
+         * the seq indent (an empty [] at the key's column is not a
+         * legal value; pyyaml rejects it, issue #52's differential).
+         * An implicit-empty plain value rides bare (k:) with no
+         * trailing space — libyaml's null rendering (#290) */
+        if (vn->kind == 0 || vn->kind == 3 || vn->flow || vn->count == 0) {
+            int empty_plain = vn->kind == 0 && vn->style == 1 && vn->anchor.len == 0 &&
+                              vn->tag.len == 0 && wv(w, vn->value).len == 0 && !w->canonical &&
+                              !w->json;
+            if (!empty_plain) {
+                wr_byte(w, ' ');
+            }
+            emit_node_p(em, vn, content_col, 0);
+        } else {
+            /* nested block collection: next line. libyaml parity:
+             * a SEQUENCE value sits at the key's column (zero
+             * extra indent); mappings indent one level (issue #95;
+             * the level width is the #903 indent option) */
+            int seq_val = (vn->kind == 1 && !vn->flow);
+            int val_col = seq_val ? content_col : content_col + w->indent;
+            emit_props_tail(w, vn);
+            wr_byte(w, '\n');
+            wr_indent(w, val_col);
+            /* emit_block_seq dashes at parent_col+indent: pass
+             * val_col-indent so the dashes land at val_col exactly */
+            emit_node_p(em, vn, val_col - w->indent, 0);
+        }
+    }
+    *next = vn->next_sibling;
+}
+
 /* Block map: first key at the cursor (the caller placed it at
  * content_col = parent_col+2); following keys on new lines there. */
 static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_col) {
@@ -2471,6 +2920,316 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
     /* #1490: the run's purity fact, cached for the loop (fixed for the
      * whole run by yep_emit_run; the fused arm only rides clean docs) */
     const int doc_clean = w->doc_ascii == 1;
+    /* THE FUSED-MEMBER LOOP (#1875's open head: the fold-possible member
+     * and the last two lanes). The plain fused member is the whole walk of
+     * every table-shaped document (wide-mapping: ~100 cycles a member), and
+     * the general loop below paid, per member, for every route the writer
+     * serves: the dry/stream/bounded/canonical/json/force_flow tests, the
+     * multi-byte column twin's gate, the fixed window's decline, the
+     * key-limit call, the per-member flush call and the reservation
+     * arithmetic — all re-loaded through the writer pointer because the
+     loop also calls the general body, which may change anything. So the
+     * routes the two serialize lanes take (wet, buffered, growing, not
+     * bounded, a clean-ASCII document, no canonical/json/forced flow) run
+     the member through a loop of their own: the configuration is a loop
+     * invariant, the cursor/length/room/column/last byte live in locals,
+     * and a member the loop does not write (a propertied or quoted key, a
+     * literal value, a flow collection, a complex key) hands the writer back and takes
+     * emit_block_member, exactly the general body the old loop fell into.
+     * The gate below IS the plain arm's `fused` condition with its
+     * route-only terms removed (dry, the window, bounded: not this loop)
+     * and key_written_over_limit's proven answer spelled out (an
+     * unpropertied key of at most 255 bytes is under the law) — so the
+     * bytes are the plain arm's, and the plain arm's are the general
+     * body's. The fields the member writer cannot change (the sink, the
+     * route flags, the width and fold options, the document's purity) are
+     * read once; oom and force_flow are re-read after every member. */
+    int fast = doc_clean && !w->dry && w->sink == NULL && w->grow && !w->bounded && !w->oom &&
+               !w->canonical && !w->json && !w->force_flow;
+    while (fast) {
+        const char* sv_input = w->sv_input;
+        const char* sv_arena = w->sv_arena;
+        const int best_width = w->best_width;
+        const int block_fold = w->block_fold;
+        size_t len = w->len;
+        char* cur = w->p + len;
+        size_t room = w->cap > len + 1 ? w->cap - len - 1 : 0; /* the terminator's slot stays */
+        int col = w->col;
+        char last = w->last;
+        int oomed = 0;
+        while (child != UINT32_MAX) {
+            const yep_dnode* kn0 = yep_dom_node(d, child);
+            const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
+            if (vn0 == NULL || kn0->kind != 0 || kn0->style != 1 || kn0->anchor.len != 0 ||
+                kn0->tag.len != 0 || kn0->count != 0 || !kn0->plain_ok) {
+                break;
+            }
+            yep_view kv = {NULL, 0}, vv = {NULL, 0}, av = {NULL, 0}; /* key, value, the name */
+            if (kn0->value.len != 0) {
+                kv.p = (kn0->value.off & YEP_SV_INPUT ? sv_arena : sv_input) +
+                       (kn0->value.off & YEP_SV_OFF);
+                kv.len = kn0->value.len;
+            }
+            if (vn0->value.len != 0) {
+                vv.p = (vn0->value.off & YEP_SV_INPUT ? sv_arena : sv_input) +
+                       (vn0->value.off & YEP_SV_OFF);
+                vv.len = vn0->value.len;
+            }
+            if (kv.len == 0 || kv.len > 255) {
+                break;
+            }
+            /* The member's shapes — each one the general member's own arm,
+             * under that arm's own predicates (its proof is at the arm):
+             *   0  a plain value that is plain-safe (or empty)
+             *   1  a value recorded double-quoted (or any) whose bytes are
+             *      all clean: sc_route's first arm answers DQ for that
+             *      style, emit_dq's clean arm copies every byte between two
+             *      quotes
+             *   2  an ANCHORED plain value: "k: &a v" — the name is printable
+             *      ASCII, the value plain-safe and no-exotic
+             *   3  an ALIAS value: "k: *a" — a plain-class name
+             *   4  a nested block collection on its own lines: "k:\n<pad>"
+             *   5  an inline empty collection: "k: []" / "k: {}"
+             * A map whose every member is one of these never leaves the loop
+             * (anchor-heavy's members are 2, 3 and 4: behind the member
+             * call each paid the round trip — a measured 0.87x on its lane
+             * before they moved in). Anything else — properties on a key, a
+             * quoted key, a literal value, a flow collection, a complex key
+             * — is the general member's. */
+            int cls;
+            if (vn0->kind == 0 && vn0->tag.len == 0 && vn0->count == 0 && vn0->anchor.len == 0) {
+                if (vn0->style == 1 && (vv.len == 0 || vn0->plain_ok)) {
+                    cls = 0;
+                } else if ((vn0->style == 3 || vn0->style == 0) &&
+                           wr_dq_clean_run(vv.p, vv.len) == vv.len) {
+                    cls = 1;
+                } else {
+                    break;
+                }
+            } else if (vn0->kind == 0 && vn0->style == 1 && vn0->tag.len == 0 && vn0->count == 0 &&
+                       vn0->anchor.len > 0 && vv.len > 0 && vn0->plain_ok && vn0->no_exotic) {
+                cls = 2;
+                av.p = (vn0->anchor.off & YEP_SV_INPUT ? sv_arena : sv_input) +
+                       (vn0->anchor.off & YEP_SV_OFF);
+                av.len = vn0->anchor.len;
+                for (uint32_t i = 0; i < av.len; i++) {
+                    if ((unsigned char)av.p[i] < 0x20 || (unsigned char)av.p[i] >= 0x80) {
+                        cls = -1; /* the general member decides (and fails the unspellable) */
+                    }
+                }
+                if (cls < 0) {
+                    break;
+                }
+            } else if (vn0->kind == 3 && flow_tok(w, vn0, &av) == YEP_TOK_ALIAS) {
+                cls = 3;
+            } else if ((vn0->kind == 1 || vn0->kind == 2) && vn0->tag.len == 0 &&
+                       vn0->anchor.len == 0 &&
+                       ((!vn0->flow && vn0->count > 0) || vn0->count == 0)) {
+                cls = vn0->count > 0 ? 4 : 5; /* 4: its own lines; 5: inline and empty */
+            } else {
+                break;
+            }
+            const int m_start = (pair == 0 || last == '\n') ? content_col : col;
+            if (cls == 2 && block_fold && best_width != INT_MAX) {
+                /* the value's line must end inside the width, or carry no
+                 * fold candidate (the plain arm's law) */
+                int64_t line =
+                    (int64_t)m_start + (int64_t)kv.len + (int64_t)av.len + (int64_t)vv.len + 4;
+                if (line > (int64_t)best_width && yep_span_has(vv.p, vv.len, ' ')) {
+                    break;
+                }
+            }
+            if (cls == 0) {
+                const int fits = m_start + (int)kv.len + (int)vv.len + 2 <= best_width;
+                if (block_fold && best_width != INT_MAX && !fits && vv.p != NULL &&
+                    yep_span_has(vv.p, vv.len, ' ')) {
+                    /* FOLD-POSSIBLE plain value: the member's line head (the
+                     * break, the indent, the key, ": ") in one write, then the
+                     * value through the fold walk itself. The general body's
+                     * route for this member is exactly that — the key rides
+                     * PLAIN unwritten-by-folds (a key never folds), the value
+                     * rides PLAIN and folds at best_width from parent_col +
+                     * indent — so the node ladder, the two guard calls and the
+                     * two route derivations were its whole overhead (the long
+                     * plain members of a scalar-heavy document). */
+                    const uint32_t p_ind = pair > 0 ? (uint32_t)content_col : 0u;
+                    const uint32_t p_nl = (pair > 0 && last != '\n') ? 1u : 0u;
+                    const uint32_t p_total = p_nl + p_ind + kv.len + 2u;
+                    if ((size_t)p_total > room) {
+                        w->len = len;
+                        w->col = col;
+                        w->last = last;
+                        w->reserve = 0;
+                        wr_grow(w, p_total);
+                        if (w->oom) {
+                            oomed = 1;
+                            break;
+                        }
+                        len = w->len;
+                        cur = w->p + len;
+                        room = w->cap - len - 1;
+                    }
+                    char* q = cur;
+                    if (p_nl) {
+                        *q++ = '\n';
+                    }
+                    for (uint32_t i = 0; i < p_ind; i++) {
+                        *q++ = ' ';
+                    }
+                    wr_copy(q, kv.p, kv.len);
+                    q += kv.len;
+                    *q++ = ':';
+                    *q++ = ' ';
+                    cur = q;
+                    len += p_total;
+                    room -= p_total;
+                    last = ' ';
+                    col = p_nl ? (int)(p_total - 1u) : col + (int)p_total;
+                    /* the fold walk writes through the primitives: it takes
+                     * the writer in sync and may grow the buffer — reload */
+                    w->len = len;
+                    w->col = col;
+                    w->last = last;
+                    w->reserve = 0;
+                    emit_plain_folded(w, vv.p, vv.len, content_col + w->indent, best_width);
+                    len = w->len;
+                    col = w->col;
+                    last = w->last;
+                    cur = w->p + len;
+                    room = w->cap > len + 1 ? w->cap - len - 1 : 0;
+                    pair++;
+                    child = vn0->next_sibling;
+                    continue;
+                }
+            }
+            const uint32_t f_ind = pair > 0 ? (uint32_t)content_col : 0u;
+            const uint32_t f_nl = (pair > 0 && last != '\n') ? 1u : 0u;
+            int val_col = 0; /* shape 4: the nested collection's column */
+            uint32_t f_total = f_nl + f_ind + kv.len + 1u;
+            if (cls == 0) {
+                f_total += vv.len > 0 ? vv.len + 1u : 0u;
+            } else if (cls == 1) {
+                f_total += vv.len + 3u;
+            } else if (cls == 2) {
+                f_total += av.len + vv.len + 3u;
+            } else if (cls == 3) {
+                f_total += av.len + 2u;
+            } else if (cls == 4) {
+                /* libyaml parity (#95): a SEQUENCE value sits at the key's
+                 * column, a mapping indents one level (#903) */
+                val_col = vn0->kind == 1 ? content_col : content_col + w->indent;
+                f_total += (uint32_t)val_col + 1u;
+            } else {
+                f_total += 3u;
+            }
+            if ((size_t)f_total > room) {
+                w->len = len;
+                w->col = col;
+                w->last = last;
+                w->reserve = 0;
+                wr_grow(w, f_total);
+                if (w->oom) {
+                    /* unwritten, uncounted, unadvanced: the member is the
+                     * general loop's, whose primitives count through oom */
+                    oomed = 1;
+                    break;
+                }
+                len = w->len;
+                cur = w->p + len;
+                room = w->cap - len - 1;
+            }
+            if (cls == 4) {
+                /* the line ends in the pad: the break reset the column and
+                 * the pad is its whole width */
+                last = ' ';
+                col = val_col;
+            } else {
+                last = cls == 1   ? '"'
+                       : cls == 3 ? av.p[av.len - 1]
+                       : cls == 5 ? (char)(vn0->kind == 1 ? ']' : '}')
+                                  : (vv.len > 0 ? vv.p[vv.len - 1] : ':');
+                col = f_nl ? (int)(f_total - 1u)
+                           : col + (int)f_total; /* the break resets, then the line */
+            }
+            /* one span covers the member's line: every shape's bytes carry
+             * no break but shape 4's own, so the column stays arithmetic */
+            char* q = cur;
+            if (f_nl) {
+                *q++ = '\n';
+            }
+            for (uint32_t i = 0; i < f_ind; i++) {
+                *q++ = ' ';
+            }
+            wr_copy(q, kv.p, kv.len);
+            q += kv.len;
+            *q++ = ':';
+            if (cls == 0) {
+                if (vv.len > 0) {
+                    *q++ = ' ';
+                    wr_copy(q, vv.p, vv.len);
+                    q += vv.len;
+                }
+            } else if (cls == 1) {
+                *q++ = ' ';
+                *q++ = '"';
+                wr_copy(q, vv.p, vv.len);
+                q += vv.len;
+                *q++ = '"';
+            } else if (cls == 2) {
+                *q++ = ' ';
+                *q++ = '&';
+                wr_copy(q, av.p, av.len);
+                q += av.len;
+                *q++ = ' ';
+                wr_copy(q, vv.p, vv.len);
+                q += vv.len;
+            } else if (cls == 3) {
+                *q++ = ' ';
+                *q++ = '*';
+                wr_copy(q, av.p, av.len);
+                q += av.len;
+            } else if (cls == 4) {
+                *q++ = '\n';
+                memset(q, ' ', (size_t)val_col);
+                q += val_col;
+            } else {
+                *q++ = ' ';
+                *q++ = vn0->kind == 1 ? '[' : '{';
+                *q++ = vn0->kind == 1 ? ']' : '}';
+            }
+            cur = q;
+            len += f_total;
+            room -= f_total;
+            pair++;
+            if (cls == 4) {
+                /* the nested collection's own lines follow: the writer in
+                 * sync, reloaded after (the walk may grow the buffer) */
+                w->len = len;
+                w->col = col;
+                w->last = last;
+                w->reserve = 0;
+                emit_node_p(em, vn0, val_col - w->indent, 0);
+                len = w->len;
+                col = w->col;
+                last = w->last;
+                cur = w->p + len;
+                room = w->cap > len + 1 ? w->cap - len - 1 : 0;
+            }
+            child = vn0->next_sibling;
+        }
+        w->len = len;
+        w->col = col;
+        w->last = last;
+        w->reserve = 0; /* a primitive refills; nothing stale survives the loop */
+        if (oomed || child == UINT32_MAX) {
+            break;
+        }
+        emit_block_member(em, child, content_col, pair, &child);
+        pair++;
+        /* the member writer cannot touch the route facts read above; the
+         * two it can set are re-read here */
+        fast = !w->oom && !w->force_flow;
+    }
     while (child != UINT32_MAX) {
         /* #352: the flat plain member specialist — tiny scalar pairs
          * pay dispatch and props checks, not byte work. Strictly
@@ -2592,300 +3351,9 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
                 child = vn0->next_sibling;
                 continue;
             }
-        } else if (!w->canonical && !w->json && !w->force_flow && vn0 != NULL && kn0->kind == 0 &&
-                   kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
-                   kn0->count == 0 && kn0->plain_ok) {
-            /* The member's OTHER arms — the general body's remaining simple
-             * shapes, each proven by the exact predicates its own path
-             * consults. They sit in their own branch ON PURPOSE: the plain
-             * member above is the table shapes' whole walk (~100 cycles a
-             * member on wide-mapping), and one extra arm test on that path
-             * measured -15% there.
-             *   2  an ANCHORED plain scalar value: "k: &a v" — the name is
-             *      printable ASCII, so anchor_name_unspellable's rejects (a
-             *      break, NEL, LS/PS; the colon tail only fails
-             *      block-style/non-scalar nodes) cannot fire and block
-             *      context's wr_anchor_check is a no-op; the value is
-             *      plain-safe AND no-exotic (sc_route's dq-forced arm stays
-             *      silent), so it rides raw — fold-inert, as above
-             *   3  an ALIAS value: "k: *a" — a block alias rides raw
-             *      (emit_alias_ex's flow checks never run here); the name
-             *      is plain-class (flow_tok's proof)
-             *   4  a nested block collection on its own lines: "k:\n<pad>"
-             *      with no properties (emit_props_tail writes nothing)
-             *   5  an inline empty collection: "k: []" / "k: {}" with no
-             *      properties
-             * The anchor-heavy, deep-nesting and block-heavy profiles paid
-             * the general body's dispatch (two guard calls, the key's
-             * emit_scalar + sc_route, a wr_byte pair, a props call, a
-             * memset call) once per member for shapes this arm writes in
-             * one go. */
-            yep_view kv = wv(w, kn0->value);
-            yep_view vv = wv(w, vn0->value);
-            yep_view av = {NULL, 0}; /* the anchor's (2) or the alias's (3) name */
-            int arm = 0;
-            if (vn0->kind == 0) {
-                if (vn0->style == 1 && vn0->tag.len == 0 && vn0->count == 0 &&
-                    vn0->anchor.len > 0 && vv.len > 0 && vn0->plain_ok && vn0->no_exotic) {
-                    arm = 2;
-                    av = wv(w, vn0->anchor);
-                    for (uint32_t i = 0; i < av.len; i++) {
-                        unsigned char c = (unsigned char)av.p[i];
-                        if (c < 0x20 || c >= 0x80) {
-                            arm = 0; /* the general body decides (and fails
-                                        the unspellable names) */
-                        }
-                    }
-                    if (arm == 2 && w->block_fold && w->best_width != INT_MAX) {
-                        /* the value's line must end inside the width, or
-                         * carry no fold candidate (the plain arm's law) */
-                        int m_start = (pair == 0 || w->last == '\n') ? content_col : w->col;
-                        int64_t line = (int64_t)m_start + (int64_t)kv.len + (int64_t)av.len +
-                                       (int64_t)vv.len + 4;
-                        if (line > (int64_t)w->best_width &&
-                            !(doc_clean ? !yep_span_has(vv.p, vv.len, ' ')
-                                        : wr_span_facts(vv.p, vv.len).space == 0)) {
-                            arm = 0;
-                        }
-                    }
-                }
-            } else if (vn0->kind == 3) {
-                if (flow_tok(w, vn0, &av) == YEP_TOK_ALIAS) {
-                    arm = 3;
-                }
-            } else if (vn0->tag.len == 0 && vn0->anchor.len == 0) {
-                if (!vn0->flow && vn0->count > 0) {
-                    arm = 4;
-                } else if (vn0->count == 0) {
-                    arm = 5; /* flow is irrelevant to an empty collection's
-                                inline form */
-                }
-            }
-            int val_col = 0;
-            if (arm != 0 && kv.len > 0 && !key_written_over_limit(w, kn0)) {
-                uint32_t f_ind = pair > 0 ? (uint32_t)content_col : 0u;
-                uint32_t f_nl = (pair > 0 && w->last != '\n') ? 1u : 0u;
-                uint32_t f_total = f_nl + f_ind + kv.len + 1u;
-                if (arm == 2) {
-                    f_total += av.len + vv.len + 3u;
-                } else if (arm == 3) {
-                    f_total += av.len + 2u;
-                } else if (arm == 4) {
-                    /* libyaml parity (#95): a SEQUENCE value sits at the
-                     * key's column, a mapping indents one level (#903) */
-                    val_col = vn0->kind == 1 ? content_col : content_col + w->indent;
-                    f_total += (uint32_t)val_col + 1u;
-                } else {
-                    f_total += 3u; /* arm 5 */
-                }
-                /* ONE reservation covers the whole member line (the plain
-                 * arm's law); a NULL room is the dry pass, a failed growth
-                 * (both count), or the fixed streaming window that cannot
-                 * hold the line — the general body writes the same bytes */
-                char* q = fused_room(w, f_total);
-                if (q != NULL || w->dry || w->oom) {
-                    if (arm == 4) {
-                        /* the line ends in the pad: the break reset the
-                         * column and the pad is its whole width (spaces are
-                         * columns on every document) */
-                        w->last = ' ';
-                        w->col = val_col;
-                    } else {
-                        w->last = arm == 3   ? (char)av.p[av.len - 1]
-                                  : arm == 5 ? (vn0->kind == 1 ? ']' : '}')
-                                             : (char)vv.p[vv.len - 1];
-                        /* the column in characters (#1490): a clean
-                         * document prices the line in bytes; a dirty one
-                         * re-prices its high-byte spans (the name and the
-                         * brackets are ASCII), out of line */
-                        if (doc_clean) {
-                            if (f_nl) {
-                                w->col = (int)(f_total - 1u); /* the break resets, then the line */
-                            } else {
-                                w->col += (int)f_total;
-                            }
-                        } else {
-                            wr_fused_cols_mb(w, kv, vv, f_total, f_nl);
-                        }
-                    }
-                    if (q != NULL) {
-                        if (f_nl) {
-                            *q++ = '\n';
-                        }
-                        for (uint32_t i = 0; i < f_ind; i++) {
-                            *q++ = ' ';
-                        }
-                        wr_copy(q, kv.p, kv.len);
-                        q += kv.len;
-                        *q++ = ':';
-                        if (arm == 2) {
-                            *q++ = ' ';
-                            *q++ = '&';
-                            wr_copy(q, av.p, av.len);
-                            q += av.len;
-                            *q++ = ' ';
-                            wr_copy(q, vv.p, vv.len);
-                        } else if (arm == 3) {
-                            *q++ = ' ';
-                            *q++ = '*';
-                            wr_copy(q, av.p, av.len);
-                        } else if (arm == 4) {
-                            *q++ = '\n';
-                            memset(q, ' ', (size_t)val_col);
-                        } else {
-                            *q++ = ' ';
-                            *q++ = vn0->kind == 1 ? '[' : '{';
-                            *q++ = vn0->kind == 1 ? ']' : '}';
-                        }
-                        w->len += f_total;
-                        wr_maybe_flush(w);
-                    } else {
-                        w->len += f_total; /* keep counting: the caller fails on oom */
-                    }
-                    pair++;
-                    if (arm == 4) {
-                        /* emit_block_seq dashes at parent_col+indent: pass
-                         * val_col-indent so the dashes land at val_col exactly
-                         * (the general body's call) */
-                        emit_node_p(em, vn0, val_col - w->indent, 0);
-                    }
-                    child = vn0->next_sibling;
-                    continue;
-                }
-            }
         }
-        const yep_dnode* kn = yep_dom_node(d, child);
-        const yep_dnode* vn = yep_dom_node(d, kn->next_sibling);
-        if (pair > 0) {
-            if (w->last != '\n') {
-                wr_byte(w, '\n'); /* keep-chomped bodies own their break */
-            }
-            wr_indent(w, content_col);
-        }
-        int complex_key = (kn->kind != 0);
-        /* a literal/folded key cannot ride the simple form: the value
-         * separator would glue onto the block's CONTENT line (colons
-         * are data there) and the re-parse reads a different tree —
-         * the explicit "? key" form carries it. An EMPTY block-styled
-         * key rides simple: it has no content line for the separator
-         * to glue onto, and sc_route demotes it to the quoted form
-         * anyway (the nightly's run 38177622733, ":\n! |-\n r\n:") */
-        if (!complex_key && kn->style >= 4 && kn->style <= 5 && kn->value.len > 0 &&
-            kn->tag.len > 0 && memchr(wv(w, kn->value).p, '\n', wv(w, kn->value).len) == NULL &&
-            (kn->no_exotic || !yep_scan_dq_forced(wv(w, kn->value).p, wv(w, kn->value).len))) {
-            /* a TAGGED SINGLE-LINE literal/folded key keeps the block
-             * form in sc_route (the #290 law), so the value separator
-             * would glue onto the block's CONTENT line (colons are
-             * data there) and the re-parse reads a different tree —
-             * the explicit "? key" form carries it, and it keeps the
-             * block form there too, so both renders agree. A MULTILINE
-             * tagged key demotes to quoted even in the explicit path
-             * (as_key), so promoting it would UNSTABILIZE it: round
-             * two parses a quoted style and rides simple. Untagged and
-             * empty block styles demote likewise (the nightly's runs
-             * 38177622733 ":\n! |-\n r\n:" and 38181819580
-             * ":\n! |\n r\n:") — and so does content carrying
-             * NEL/BOM/LS/PS/noncharacters (sc_dq_forced): a BOM in a
-             * key's content demoted the explicit form's key to DQ and
-             * round two rode simple, one render behind (the nightly's
-             * round 118) */
-            complex_key = 1;
-        }
-        if (!complex_key && key_written_over_limit(w, kn)) {
-            /* the simple-key law, block side: a >1024 key cannot ride
-             * as a block simple key either — the explicit "? key" form
-             * carries it (the flow member writer gained the same law;
-             * the nightly's run 38143486175) */
-            complex_key = 1;
-        }
-        if (complex_key) {
-            w->force_flow = 1; /* collections as flow keys: compact and
-                                  free of the block '?' layout edges */
-            wr_put(w, "? ", 2);
-            /* the props emit ONCE: the DQ-promoted path writes its own
-             * (emit_dq is bare), everything else lets emit_node/
-             * emit_flow carry tag+anchor inline — the pre-emit made
-             * every non-DQ explicit key re-emit its props ("? !\n  ! |-
-             " — the catch-56 law, explicit-key side) */
-            int dq_promoted = (kn->kind == 0 && key_written_over_limit(w, kn));
-            if (dq_promoted) {
-                emit_props_tail(w, kn);
-                if (kn->anchor.len > 0 || kn->tag.len > 0) {
-                    wr_byte(w, '\n');
-                    wr_indent(w, content_col + 2);
-                }
-            }
-            if (dq_promoted) {
-                /* the 1024-promoted SCALAR key must ride QUOTED in the
-                 * explicit form: plain, its interior ': ' sequences
-                 * re-parse through the inline simple-key promotion and
-                 * die on the very law that forced the promotion (the
-                 * nightly's run 38145696566, the "? licit k:[...]"
-                 * emission) */
-                emit_dq(w, (const char*)wv(w, kn->value).p, (uint32_t)wv(w, kn->value).len);
-            } else {
-                emit_node_p(em, kn, content_col, 1);
-            }
-            wr_byte(w, '\n');
-            wr_indent(w, content_col);
-            wr_put(w, ": ", 2);
-            w->force_flow = 0;
-            {
-                /* the value's props ride the ':' line and a nested
-                 * block collection takes the fresh-line form, exactly
-                 * like the simple arm's path: the explicit twin
-                 * skipped both, so an anchored map value lost its
-                 * anchor (or glued it to the first key) and a later
-                 * alias emitted a dangling reference (the nightly's
-                 * run 38371134997, "? &d!se: &base\n   name: Esame"
-                 * with a complex key forcing the explicit form) */
-                if (!(vn->kind == 0 || vn->kind == 3 || vn->flow || vn->count == 0)) {
-                    int seq_val = (vn->kind == 1 && !vn->flow);
-                    int val_col = seq_val ? content_col : content_col + w->indent;
-                    emit_props_tail(w, vn);
-                    wr_byte(w, '\n');
-                    wr_indent(w, val_col);
-                    emit_node_p(em, vn, val_col - w->indent, 0);
-                } else {
-                    emit_node_p(em, vn, content_col, 0);
-                }
-            }
-        } else {
-            emit_tag(w, kn);
-            emit_anchor_ex(em, kn);
-            emit_scalar(w, kn, content_col, 1);
-            wr_byte(w, ':');
-            /* empty collections ride the key line flow (k: [] / k: {})
-             * like libyaml — a block-empty has no valid next-line form at
-             * the seq indent (an empty [] at the key's column is not a
-             * legal value; pyyaml rejects it, issue #52's differential).
-             * An implicit-empty plain value rides bare (k:) with no
-             * trailing space — libyaml's null rendering (#290) */
-            if (vn->kind == 0 || vn->kind == 3 || vn->flow || vn->count == 0) {
-                int empty_plain = vn->kind == 0 && vn->style == 1 && vn->anchor.len == 0 &&
-                                  vn->tag.len == 0 && wv(w, vn->value).len == 0 && !w->canonical &&
-                                  !w->json;
-                if (!empty_plain) {
-                    wr_byte(w, ' ');
-                }
-                emit_node_p(em, vn, content_col, 0);
-            } else {
-                /* nested block collection: next line. libyaml parity:
-                 * a SEQUENCE value sits at the key's column (zero
-                 * extra indent); mappings indent one level (issue #95;
-                 * the level width is the #903 indent option) */
-                int seq_val = (vn->kind == 1 && !vn->flow);
-                int val_col = seq_val ? content_col : content_col + w->indent;
-                emit_props_tail(w, vn);
-                wr_byte(w, '\n');
-                wr_indent(w, val_col);
-                /* emit_block_seq dashes at parent_col+indent: pass
-                 * val_col-indent so the dashes land at val_col exactly */
-                emit_node_p(em, vn, val_col - w->indent, 0);
-            }
-        }
+        emit_block_member(em, child, content_col, pair, &child);
         pair++;
-        child = vn->next_sibling;
     }
 }
 
