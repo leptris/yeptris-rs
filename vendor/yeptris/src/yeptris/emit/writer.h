@@ -85,7 +85,11 @@ typedef struct yep_writer {
     int in_flow;                         /* scalars inside flow collections: plain must drop
                                             ',', '[', ']', '{', '}' — flow terminators */
     int flow_item;                       /* the NEXT scalar is a flow-SEQ item: a null must
-                                            emit '~' (a bare nothing reads as "[, x]") */
+                                            emit '~' (a bare nothing reads as "[, x]").
+                                            Dropped at every collection descent
+                                            (emit_flow_n, issue #1904): it is a fact about
+                                            ONE position, never inherited by the empty
+                                            scalars inside a collection item */
     int unserializable;                  /* an anchor name that cannot ride raw in flow
                                             context: the document has no safe spelling —
                                             serialize fails rather than corrupt */
