@@ -372,8 +372,12 @@ static int looks_strict_json(const char* p, size_t len) {
 }
 
 /* JSON route: validate + direct build + linearize. Returns 0 taken,
- * 1 not applicable (grammar surprise — engine decides), -1 fatal. */
-static int drain_json_route(const char* yaml, size_t len, yep_value_ctx** out) {
+ * 1 not applicable (grammar surprise — engine decides), -1 fatal.
+ * schema_compat selects the 1.1 resolver the recorder already runs
+ * (issue #1907): the builder asks the DOM's resolver, and a NULL
+ * resolver is core 1.2 — which types an unsigned exponent as float
+ * where compat11 (and the record drain) answer str. */
+static int drain_json_route(const char* yaml, size_t len, int schema_compat, yep_value_ctx** out) {
     size_t verr = 0;
     if (!yep_json_document(yaml, len, &verr)) {
         return 1; /* not strict JSON: YAML flow, tags, or junk — engine */
@@ -385,6 +389,11 @@ static int drain_json_route(const char* yaml, size_t len, yep_value_ctx** out) {
     }
     dom->input_base = yaml; /* strict JSON is UTF-8 by definition */
     dom->input_len = len;
+    if (schema_compat) {
+        /* the typing SSOT is the schema resolver, whichever path builds
+         * (parse.c installs it the same way before a direct builder) */
+        dom->resolver = yep_resolver_compat11();
+    }
     yep_dom_prepare_len(dom, len);
     int rc = yep_dom_build_json(dom, yaml, len);
     if (rc != 0) {
@@ -445,7 +454,7 @@ int yep_values_from_input(const char* yaml, size_t len, int schema_compat, yep_v
     int prc_final = -2;
     do {
         if (looks_strict_json(data, data_len)) {
-            int jrc = drain_json_route(data, data_len, out);
+            int jrc = drain_json_route(data, data_len, schema_compat, out);
             if (jrc <= 0) {
                 prc_final = (jrc == 0) ? 0 : -1;
                 break;

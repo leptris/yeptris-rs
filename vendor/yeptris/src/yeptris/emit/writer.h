@@ -123,6 +123,11 @@ typedef struct yep_writer {
      * it and the fail-injection harness reaches it. NULL everywhere else:
      * the raw-realloc law (returned buffers, the caller's own bytes). */
     const yep_allocator* scr_sys;
+    /* #203: the emit-option single-quoted preference (yeptris_emit_options.
+     * prefer_single_quotes). Appended after the hot fields: a scalar the
+     * default routing double-quotes rides single-quoted where libyaml's
+     * single_quoted_allowed law permits (sc_route's style-1 arm law). */
+    int prefer_single_quotes;
 } yep_writer;
 
 typedef struct yep_emitter {

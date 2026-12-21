@@ -1336,6 +1336,25 @@ ldone:
                 return YEPTRIS_ERROR_PARSE;
             }
         }
+        /* the same law behind a lone CR: the round-120 scan rode
+         * memchr('\n') alone, and a tab-led line whose break was a bare
+         * CR ("...\":\r\t\"\"}" inside a >256-byte span) rode the walk's
+         * ws loops as separation — parse accepted, the marshal drain's
+         * engine rejected (issue #1913's nightly). CRLF pairs need no
+         * arm of their own: the tab after the LF the pair ends with is
+         * the first scan's catch. */
+        k = open + 1;
+        while (k < len) {
+            const char* cr = (const char*)memchr(p + k, '\r', len - k);
+            if (cr == NULL) {
+                break;
+            }
+            k = (size_t)(cr - p) + 1;
+            if (k < len && p[k] == '\t') {
+                yeptris_tape_free(t);
+                return YEPTRIS_ERROR_PARSE;
+            }
+        }
     }
     /* the >1024 simple-key verdict settles HERE when no key crossed the
      * raw cap in lmapcolon: chars <= bytes closes the char budget too,
