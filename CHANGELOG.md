@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- EmitOptions::prefer_single_quotes ([#203](https://github.com/leptris/yeptris-rs/pull/203)) by @[object]
+
+### Other
+
+- The engine at v0.6.115 by @[object]
+
 ### Other
 
 - The engine at v0.6.114 by @[object]
