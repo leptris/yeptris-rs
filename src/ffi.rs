@@ -31,7 +31,7 @@ pub struct YeptrisPlanStr {
  * each field only when `size` covers it, so `size` is always the
  * full sizeof of THIS mirror (every field declared present). Field
  * order and widths mirror the header exactly; tests/abi.rs pins the
- * 24-byte layout. */
+ * 28-byte layout. */
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct YeptrisEmitOptions {
@@ -41,9 +41,10 @@ pub struct YeptrisEmitOptions {
     pub explicit_doc_start: c_int,
     pub best_indent: c_int,
     pub block_fold: c_int,
+    pub prefer_single_quotes: c_int,
 }
 
-const _: () = assert!(std::mem::size_of::<YeptrisEmitOptions>() == 24);
+const _: () = assert!(std::mem::size_of::<YeptrisEmitOptions>() == 28);
 
 /* YeptrisStatus (error.h) */
 pub type YeptrisStatus = c_int;

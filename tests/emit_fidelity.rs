@@ -329,3 +329,49 @@ fn to_string_with_matches_to_string_by_default() {
     let back: Value = from_str(&single).unwrap();
     assert_eq!(back, v);
 }
+
+#[test]
+fn prefer_single_quotes_emits_psychs_single_quoted_form() {
+    // #203: a simple scalar the default routing double-quotes takes
+    // Psych's single-quoted spelling when the option is on.
+    let v: Value = from_str("k: \"a: b\"\n").unwrap();
+    assert_eq!(to_string(&v).unwrap(), "k: \"a: b\"");
+    let opts = EmitOptions::new().prefer_single_quotes(true);
+    assert!(opts.is_prefer_single_quotes());
+    let sq = to_string_with(&v, &opts).unwrap();
+    assert_eq!(sq, "k: 'a: b'");
+    assert_eq!(from_str::<Value>(&sq).unwrap(), v);
+    // the same option on a parsed document re-spells a recorded
+    // double-quoted scalar; a recorded plain scalar stays plain
+    let doc = Document::parse(b"k: \"a: b\"\nplain: hello\n").unwrap();
+    assert_eq!(
+        doc.serialize_string_with(&opts).unwrap(),
+        "k: 'a: b'\nplain: hello\n"
+    );
+    assert_eq!(
+        doc.serialize_string().unwrap(),
+        "k: \"a: b\"\nplain: hello\n"
+    );
+    // a control byte is not single-quoted-allowed: stays double-quoted
+    let tab: Value = from_str("k: \"a\\tb\"\n").unwrap();
+    assert_eq!(to_string_with(&tab, &opts).unwrap(), "k: \"a\\tb\"");
+    // an apostrophe doubles inside the single-quoted form and re-parses
+    let apos: Value = from_str("k: \"it's: x\"\n").unwrap();
+    let out = to_string_with(&apos, &opts).unwrap();
+    assert_eq!(out, "k: 'it''s: x'");
+    assert_eq!(from_str::<Value>(&out).unwrap(), apos);
+    // a plain-safe scalar (apostrophe included) keeps its plain spelling
+    let plain: Value = from_str("k: \"it's\"\n").unwrap();
+    assert_eq!(to_string_with(&plain, &opts).unwrap(), "k: it's");
+    // the empty string rides '' (Psych) and re-parses as the empty string
+    let mut m = Mapping::new();
+    m.insert(Value::String("k".into()), Value::String(String::new()));
+    let empty = Value::Mapping(m);
+    assert_eq!(to_string_with(&empty, &opts).unwrap(), "k: ''");
+    assert_eq!(from_str::<Value>("k: ''").unwrap(), empty);
+    // option off: the default bytes again
+    assert_eq!(
+        to_string_with(&v, &EmitOptions::new()).unwrap(),
+        to_string(&v).unwrap()
+    );
+}

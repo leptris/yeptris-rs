@@ -44,6 +44,7 @@ pub struct EmitOptions {
     indent: u8,
     explicit_document_start: bool,
     block_fold: bool,
+    prefer_single_quotes: bool,
 }
 
 impl Default for EmitOptions {
@@ -62,6 +63,7 @@ impl EmitOptions {
             indent: 2,
             explicit_document_start: false,
             block_fold: true,
+            prefer_single_quotes: false,
         }
     }
 
@@ -100,6 +102,19 @@ impl EmitOptions {
         self
     }
 
+    /// Prefer Psych's single-quoted spelling for a simple scalar the
+    /// default routing double-quotes (libyaml's single_quoted_allowed
+    /// law): a string such as `"a: b"` emits `'a: b'` instead of
+    /// `"a: b"`. Off by default; a control byte or a multiline value
+    /// libyaml would not single-quote stays double-quoted, and a
+    /// scalar already recorded plain/single/block keeps its style.
+    /// This replaces the hand-written quoting post-processor
+    /// (lutaml/lutaml-rs#166).
+    pub const fn prefer_single_quotes(mut self, on: bool) -> Self {
+        self.prefer_single_quotes = on;
+        self
+    }
+
     pub const fn is_canonical(&self) -> bool {
         self.canonical
     }
@@ -118,6 +133,10 @@ impl EmitOptions {
 
     pub const fn is_block_fold(&self) -> bool {
         self.block_fold
+    }
+
+    pub const fn is_prefer_single_quotes(&self) -> bool {
+        self.prefer_single_quotes
     }
 
     /// The C struct, every field declared present. Settings the
@@ -144,6 +163,7 @@ impl EmitOptions {
             explicit_doc_start: self.explicit_document_start.into(),
             best_indent: self.indent.into(),
             block_fold: self.block_fold.into(),
+            prefer_single_quotes: self.prefer_single_quotes.into(),
         })
     }
 }
