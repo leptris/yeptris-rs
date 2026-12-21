@@ -84,6 +84,18 @@ static int opts_block_fold(const yeptris_emit_options* opts) {
     return opts->block_fold != 0;
 }
 
+static int opts_prefer_single_quotes(const yeptris_emit_options* opts) {
+    /* size-versioned (#203): OFF by default — the default routing keeps
+     * its double-quoted spelling for a simple scalar; a caller passing
+     * the appended field set asks for Psych's single-quoted form. */
+    if (opts == NULL ||
+        opts->size <
+            (uint32_t)(offsetof(yeptris_emit_options, prefer_single_quotes) + sizeof(int))) {
+        return 0;
+    }
+    return opts->prefer_single_quotes != 0;
+}
+
 /* The emitter's SCRATCH rides the document's allocator (#904 item 3):
  * sc_dec and the streaming window are emitter-internal (never leak
  * into caller hands), so the fail-injection harness — a counting
@@ -145,6 +157,7 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     em.w.best_width = opts_width(opts);
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
+    em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -249,6 +262,7 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
     em.w.best_width = opts_width(opts);
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
+    em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.col = 0;
     em.w.sv_input = ((const yeptris_document*)handle)->dom->input_base;
     em.w.sv_arena = ((const yeptris_document*)handle)->dom->str;
@@ -320,6 +334,7 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     em.w.best_width = opts_width(opts);
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
+    em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -482,6 +497,7 @@ static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, 
     em->w.best_width = 0; /* JSON: no folding (single-line output) */
     em->w.indent = 2;
     em->w.block_fold = 0;
+    em->w.prefer_single_quotes = 0;
     em->w.col = 0;
     em->w.sv_input = NULL;
     em->w.sv_arena = NULL;
@@ -616,6 +632,7 @@ char* yep_serialize_json_pretty_ex(const yeptris_document* doc, size_t* len, con
     em.w.best_width = 0;
     em.w.indent = 2;
     em.w.block_fold = 0;
+    em.w.prefer_single_quotes = 0;
     em.w.col = 0;
     em.w.sv_input = doc->dom->input_base;
     em.w.sv_arena = doc->dom->str;
@@ -695,6 +712,7 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
     em.w.best_width = opts_width(opts);
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
+    em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;

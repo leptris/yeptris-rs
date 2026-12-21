@@ -1342,7 +1342,12 @@ static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, 
      * multiline memchr + blockable walk) are dead work on the
      * DQ-heavy cells. Recorded style answers; no re-scan. */
     if (sty_in == 3 || sty_in == 0) {
-        return YEP_SC_DQ;
+        if (!w->prefer_single_quotes) {
+            return YEP_SC_DQ;
+        }
+        /* #203: prefer_single_quotes falls through — the shared
+         * dq-forced / flow-indicator arms run, then the prefer arm
+         * below answers the single-quoted route. */
     }
     /* the parse-time fact bits (#352 lanes 2-3): a dnode verified clean
      * of the dq-forced set skips that rescan, and a verified plain-safe
@@ -1386,6 +1391,27 @@ static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, 
                 break;
             }
         }
+    }
+    if (w->prefer_single_quotes && (sty_in == 3 || sty_in == 0)) {
+        /* #203: prefer_single_quotes — a scalar the default routing
+         * double-quotes takes the style-1 arm's single-quoted
+         * eligibility law: a simple scalar (no control byte) rides
+         * single-quoted, a multiline value only where libyaml's
+         * single_quoted_allowed permits (not a key, not flow). It is
+         * never promoted to plain. */
+        int prefer_multiline = (len > 0 && yep_span_has(p, len, '\n'));
+        if (!prefer_multiline) {
+            for (uint32_t i = 0; i < len; i++) {
+                if ((unsigned char)p[i] < 0x20 || (unsigned char)p[i] == 0x7f) {
+                    return YEP_SC_DQ;
+                }
+            }
+            return YEP_SC_SQ;
+        }
+        if (!as_key && !w->in_flow && writer_sq_allowed(p, len)) {
+            return YEP_SC_SQ;
+        }
+        return YEP_SC_DQ;
     }
     /* the plain verdict is computed AT MOST ONCE: the case-1 arm below
      * re-tests the same bytes when the head check already ran — the
@@ -2150,7 +2176,7 @@ static int flow_tok(const yep_writer* w, const yep_dnode* n, yep_view* v) {
         return YEP_TOK_NONE;
     }
     *v = wv(w, n->value);
-    if (n->style == 3 || n->style == 0) {
+    if ((n->style == 3 || n->style == 0) && !w->prefer_single_quotes) {
         if (v->len >= 16) {
             return wr_dq_clean_run(v->p, v->len) == v->len ? YEP_TOK_DQ : YEP_TOK_NONE;
         }
@@ -3000,7 +3026,7 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
             if (vn0->kind == 0 && vn0->tag.len == 0 && vn0->count == 0 && vn0->anchor.len == 0) {
                 if (vn0->style == 1 && (vv.len == 0 || vn0->plain_ok)) {
                     cls = 0;
-                } else if ((vn0->style == 3 || vn0->style == 0) &&
+                } else if ((vn0->style == 3 || vn0->style == 0) && !w->prefer_single_quotes &&
                            wr_dq_clean_run(vv.p, vv.len) == vv.len) {
                     cls = 1;
                 } else {
