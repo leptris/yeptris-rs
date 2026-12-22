@@ -361,11 +361,16 @@ static size_t find_rows_open(const yeptris_json_tape* t, const yeptris_plan* pla
 /* Carves the result: cols array, then the typed lanes (8*rows bytes
  * each — ints/floats directly, tape-str = offs+lens, DOM-str =
  * views), then the null bitmaps last so every typed base stays
- * 8-aligned. str_row_bytes is the per-row footprint of a str
- * column's lane (8 for the tape leg, sizeof(yeptris_plan_str) for the DOM
- * leg). Returns NULL with *st on overflow/allocation failure. */
-static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t rows,
-                                              size_t str_row_bytes, YeptrisStatus* st) {
+ * 8-aligned. dom_views selects the str lane's shape EXPLICITLY: the
+ * tape leg's offs+lens pair is 8 bytes a row and, on ILP32,
+ * sizeof(yeptris_plan_str) is 8 too (ptr 4 + size_t 4) — inferring the
+ * leg from the two sizes collided on i686/armv7l and left the tape
+ * leg's offs/lens pointers NULL (#2414 review side-find: the armv7l
+ * wheel matrix's full suite surfaced it). Returns NULL with *st on
+ * overflow/allocation failure. */
+static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t rows, int dom_views,
+                                              YeptrisStatus* st) {
+    size_t str_row_bytes = dom_views ? sizeof(yeptris_plan_str) : 8;
     size_t ncols = plan->ncols;
     size_t col_bytes = ncols * sizeof(yep_result_col);
     if (ncols != 0 && rows != 0 && rows > (SIZE_MAX - col_bytes) / (str_row_bytes + 9)) {
@@ -407,9 +412,9 @@ static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t r
             col->floats = (double*)p;
             p += rows * sizeof(double);
         } else if (col->kind == YEP_PLAN_STR) {
-            if (str_row_bytes == sizeof(yeptris_plan_str)) {
+            if (dom_views) {
                 col->views = (yeptris_plan_str*)p;
-                p += rows * sizeof(yep_view);
+                p += rows * sizeof(yeptris_plan_str);
             } else {
                 col->offs = (uint32_t*)p;
                 p += rows * sizeof(uint32_t);
@@ -509,7 +514,7 @@ yeptris_tape_plan_walk(const yeptris_json_tape* tape, const yeptris_plan* plan, 
         }
     }
 
-    yeptris_plan_result* r = plan_result_carve(plan, rows, 8, st);
+    yeptris_plan_result* r = plan_result_carve(plan, rows, 0, st);
     if (r == NULL) {
         return NULL;
     }
@@ -835,7 +840,7 @@ yeptris_document_plan_walk(YeptrisDocument doc, const yeptris_plan* plan, Yeptri
         }
     }
 
-    yeptris_plan_result* r = plan_result_carve(plan, rows, sizeof(yeptris_plan_str), st);
+    yeptris_plan_result* r = plan_result_carve(plan, rows, 1, st);
     if (r == NULL) {
         return NULL;
     }
