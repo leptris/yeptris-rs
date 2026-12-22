@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Accept modern Emscripten SDK versions for browser builds by @[object]
+
+### Other
+
+- Sync wasm-smoke lockfile before locked wasm builds by @[object]
+
 ### Other
 
 - The engine at v0.6.117 by @[object]
