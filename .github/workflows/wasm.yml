@@ -36,6 +36,8 @@ jobs:
           version: 7.0.5
       - name: Prepare scalar single-thread C runtime
         run: embuilder build libc
+      - name: Sync the wasm-smoke lockfile with the crate version
+        run: cargo metadata --manifest-path tests/wasm-smoke/Cargo.toml --format-version 1 > /dev/null
       - name: Record pinned build inputs
         run: |
           {
