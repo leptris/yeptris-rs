@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.6.115 by @[object]
+- The engine at v0.6.116 by @[object]
+
+### Other
+
 - The engine at v0.6.116 by @[object]
 
 ### Added
