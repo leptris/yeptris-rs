@@ -278,19 +278,31 @@ fn browser_compiler() -> std::ffi::OsString {
 }
 
 #[cfg(feature = "vendored")]
+fn emscripten_version(text: &str) -> Option<(u32, u32, u32)> {
+    let token = text
+        .lines()
+        .next()?
+        .split_whitespace()
+        .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let core = token.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+#[cfg(feature = "vendored")]
 fn validate_browser_toolchain() {
     let output = std::process::Command::new(browser_compiler())
         .arg("--version")
         .output()
-        .expect("browser vendored builds require Emscripten SDK 3.1.50: activate it so emcc is on PATH, or set YEPTRIS_EMCC");
+        .expect("browser vendored builds require Emscripten SDK >= 3.1.50: activate it so emcc is on PATH, or set YEPTRIS_EMCC");
     let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.lines().next().and_then(|line| {
-        line.split_whitespace()
-            .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))
-    });
+    let version = emscripten_version(&text);
     assert!(
-        output.status.success() && version == Some("3.1.50"),
-        "browser C runtime integration requires Emscripten SDK 3.1.50; compiler reported: {}",
+        output.status.success() && version.is_some_and(|v| v >= (3, 1, 50)),
+        "browser C runtime integration requires Emscripten SDK >= 3.1.50; compiler reported: {}",
         text.lines().next().unwrap_or("<no version>")
     );
     println!("cargo:rerun-if-env-changed=EM_CACHE");
@@ -303,7 +315,7 @@ fn link_browser_runtime() {
     let output = Command::new(browser_compiler())
         .arg("--print-file-name=libc.a")
         .output()
-        .expect("browser vendored builds require emcc from Emscripten SDK 3.1.50 on PATH (or YEPTRIS_EMCC)");
+        .expect("browser vendored builds require emcc from Emscripten SDK >= 3.1.50 on PATH (or YEPTRIS_EMCC)");
     assert!(
         output.status.success(),
         "emcc failed to locate its libc archive"
@@ -315,7 +327,7 @@ fn link_browser_runtime() {
     );
     assert!(
         archive.is_absolute() && archive.is_file(),
-        "Emscripten libc archive missing; run `embuilder build libc` with SDK 3.1.50 first"
+        "Emscripten libc archive missing; run `embuilder build libc` with a supported Emscripten SDK first"
     );
     println!("cargo:rerun-if-changed={}", archive.display());
     println!(
