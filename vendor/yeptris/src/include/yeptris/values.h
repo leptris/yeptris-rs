@@ -43,10 +43,13 @@ typedef enum {
     YEP_V_ANCHOR, /* off/len: the name */
 } YeptrisValueKind;
 
-/* 24 bytes, ABI-pinned. Every scalar carries its raw bytes (off/len)
- * next to a typed payload; `p` holds the INT bits or the FLOAT bits
- * (reinterpreted by kind — hosts unpack it as ONE 64-bit field, so
- * the record costs 7 values, not 8). */
+/* 24 bytes on LP64 and on AAPCS ILP32 (armv7l: uint64_t is 8-aligned),
+ * 20 on the i386 SysV ABI (uint64_t is 4-aligned, so `p` sits at 12
+ * with no pad before it) — ABI-pinned per ABI: no padding after `p`
+ * and fixed-width fields before it. Every scalar carries its raw bytes
+ * (off/len) next to a typed payload; `p` holds the INT bits or the
+ * FLOAT bits (reinterpreted by kind — hosts unpack it as ONE 64-bit
+ * field, so the record costs 7 values, not 8). */
 typedef struct {
     uint8_t kind;   /* YeptrisValueKind */
     uint8_t tag_id; /* the resolver's verdict for this scalar */
@@ -60,7 +63,7 @@ typedef struct {
     uint32_t len;
     uint64_t p; /* INT or FLOAT payload, by kind */
 } YeptrisValue;
-YEPTRIS_CT_ASSERT(sizeof(YeptrisValue) == 24);
+YEPTRIS_CT_ASSERT(sizeof(YeptrisValue) == offsetof(YeptrisValue, p) + sizeof(uint64_t));
 
 /* Parses `yaml` and drains the typed value stream. On success sets
  * *vals / *count / *arena / *arena_len (both malloc'd; free with
