@@ -240,7 +240,7 @@ binds, and the patch tracks the binding itself.
 == Rust / wasm-bindgen browser builds
 
 The `vendored` feature also supports the Rust target
-`wasm32-unknown-unknown`. This path needs Emscripten SDK 3.1.50 on the
+`wasm32-unknown-unknown`. This path needs Emscripten SDK >= 3.1.50 (tested with 7.0.5) on the
 build host: activate that SDK, then run `embuilder build libc` once to
 prepare its single-thread static C runtime. `emcc` must be on `PATH`, or
 set `YEPTRIS_EMCC` to its executable path. Cargo never downloads the SDK
