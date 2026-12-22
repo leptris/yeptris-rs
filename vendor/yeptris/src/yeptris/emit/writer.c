@@ -460,13 +460,44 @@ static uint32_t WR_NOINLINE wr_dq_clean_run(const char* p, uint32_t n) {
     return i;
 }
 
-static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
+static void wr_fold_break(yep_writer* w, int fold_col);
+
+/* emit_dq_ex: the double-quoted scalar writer (the escape law). With a
+ * finite fold_width it also runs libyaml's double-quoted fold walk
+ * (#1923): at an interior raw space (not the value's first or last byte,
+ * no adjacent space — !spaces — and the next byte not a space's escape
+ * partner) when the column is past fold_width, the space is replaced by
+ * the break + the continuation indent and the character after it starts
+ * the new line; a space immediately following the fold point is escaped
+ * ('\') so the re-parse keeps it (libyaml's IS_SPACE_AT(string, 1) arm).
+ * fold_width == INT_MAX is the flat emit (the fold is a width decision
+ * only; the escape arms are shared). */
+static void emit_dq_ex(yep_writer* w, const char* p, uint32_t n, int fold_col, int fold_width) {
     wr_byte(w, '"');
     uint32_t run = 0;
+    int spaces = 0;
+    const int fold_on = fold_width != INT_MAX;
     for (uint32_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)p[i];
+        if (fold_on && c == ' ') {
+            if (run) {
+                wr_put_nonl(w, p + i - run, run);
+                run = 0;
+            }
+            if (!spaces && w->col > fold_width && i > 0 && i + 1 < n) {
+                wr_fold_break(w, fold_col);
+                if (p[i + 1] == ' ') {
+                    wr_byte(w, '\\');
+                }
+            } else {
+                wr_byte(w, ' ');
+            }
+            spaces = 1;
+            continue;
+        }
         if (c >= 0x20 && c != '"' && c != '\\' && c != 0x7f && c != 0xc2 && c != 0xe2 &&
             c != 0xef) {
+            spaces = 0;
             if (n - i < 16) {
                 run++; /* under two words the scan's setup costs more than its loop */
                 continue;
@@ -474,10 +505,18 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
             /* the clean run: a plain sentence paid seven compares per
              * byte (11% of the scalar-heavy hot write's samples) */
             uint32_t k = wr_dq_clean_run(p + i, n - i);
+            if (fold_on) {
+                /* the fold candidates are the raw spaces: stop the run there */
+                const char* sp = memchr(p + i, ' ', k);
+                if (sp != NULL) {
+                    k = (uint32_t)(sp - (p + i));
+                }
+            }
             run += k;
             i += k - 1; /* the loop's increment takes the last byte */
             continue;
         }
+        spaces = 0;
         /* U+0085 (NEL) is a BREAK in YAML: raw it would fold on
          * re-parse. Escape it ('\N' replaces the exact UTF-8 pair, so
          * lengths stay equal). The nightly's fuzz_roundtrip
@@ -590,6 +629,10 @@ static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
         wr_put_nonl(w, p + n - run, run);
     }
     wr_byte(w, '"');
+}
+
+static void emit_dq(yep_writer* w, const char* p, uint32_t n) {
+    emit_dq_ex(w, p, n, 0, INT_MAX);
 }
 
 static void emit_sq(yep_writer* w, const char* p, uint32_t n) {
@@ -1664,9 +1707,18 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
     case YEP_SC_LITERAL:
         emit_literal(w, n, parent_col);
         break;
-    default:
-        emit_dq(w, p, len);
+    default: {
+        /* #1923: libyaml's double-quoted fold walk — the same block-width
+         * law the plain/single-quoted walks run (keys and flow members
+         * keep the flat form: wr_fold_decide returns 0 for both). */
+        wr_fold_form ff = wr_fold_decide(w, p, len, as_key);
+        if (ff.fold && ff.fold_width != INT_MAX) {
+            emit_dq_ex(w, p, len, parent_col + w->indent, ff.fold_width);
+        } else {
+            emit_dq(w, p, len);
+        }
         break;
+    }
     }
 }
 
@@ -3028,6 +3080,16 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
                     cls = 0;
                 } else if ((vn0->style == 3 || vn0->style == 0) && !w->prefer_single_quotes &&
                            wr_dq_clean_run(vv.p, vv.len) == vv.len) {
+                    /* #1923: the clean DQ raw line does not fold — a member
+                     * whose double-quoted fold walk could wrap (a space past
+                     * best_width) hands the writer back to the general body,
+                     * the same rule the plain arm above spells. */
+                    const int dq_start = (pair == 0 || last == '\n') ? content_col : col;
+                    if (block_fold && best_width != INT_MAX &&
+                        dq_start + (int)kv.len + (int)vv.len + 4 > best_width &&
+                        yep_span_has(vv.p, vv.len, ' ')) {
+                        break;
+                    }
                     cls = 1;
                 } else {
                     break;
