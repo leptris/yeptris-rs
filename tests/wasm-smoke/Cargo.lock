@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "yeptris"
-version = "0.6.115"
+version = "0.6.116"
 dependencies = [
  "cc",
  "serde",
