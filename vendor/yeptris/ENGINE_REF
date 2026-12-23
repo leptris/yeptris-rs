@@ -7,5 +7,5 @@
 # project(VERSION): the whole snapshot refreshes as ONE unit.
 #
 # Refresh procedure: README.adoc, "Vendored engine snapshot".
-ref refs/tags/v0.6.118
-commit 3b2d3dc694a87c1a38bb4d2b0568a09438a0d375
+ref refs/tags/v0.6.119
+commit 14e1da79dbe95e3fb90f4b32610f4ea40cde6b60

@@ -17,6 +17,8 @@
 
 #include <string.h>
 
+#include "common/port.h"
+
 #define NT_MIN_CAP 64u
 #define NT_LOAD_PCT 70u
 
@@ -29,25 +31,41 @@ static uint64_t hash_round(uint64_t h, uint64_t k) {
 
 /* Word-at-a-time, constant-size loads only (a variable-length memcpy
  * lowers to a memmove call — one per probe cost ~3% of anchor-heavy
- * parse). Hash values are build-internal: nothing persists them. */
+ * parse). The value is the key's first n bytes in canonical
+ * little-endian order (byte 0 in bits 0..7) on every host: the rehash
+ * rebuilds the key bytes from the stored prefix (unload_small) and
+ * must land the entry on the same hash the insert used. */
 static uint64_t load_small(const char* p, uint32_t n) {
+    if (n == 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return yep_le64(v);
+    }
     uint64_t k = 0;
     if (n & 4) {
         uint32_t v;
         memcpy(&v, p, 4);
-        k = v;
+        k = (uint64_t)yep_le32(v);
         p += 4;
     }
     if (n & 2) {
         uint16_t v;
         memcpy(&v, p, 2);
-        k = (k << 16) | v;
+        k |= (uint64_t)yep_le16(v) << ((n & 4) ? 32 : 0);
         p += 2;
     }
     if (n & 1) {
-        k = (k << 8) | (unsigned char)*p;
+        k |= (uint64_t)(unsigned char)*p << ((n & 4) ? ((n & 2) ? 48 : 32) : ((n & 2) ? 16 : 0));
     }
     return k;
+}
+
+/* load_small's inverse: the canonical prefix's low bytes are the
+ * key's own bytes, in order. */
+static void unload_small(uint64_t k, char* buf) {
+    for (uint32_t i = 0; i < 8; i++) {
+        buf[i] = (char)(k >> (8u * i));
+    }
 }
 
 uint32_t yep_view_hash(yep_view s) {
@@ -152,9 +170,8 @@ static int nt_rehash(yep_nametab* t, uint32_t newcap) {
             h = yep_view_hash(t->keys[src.val - 1]);
         } else {
             char buf[8];
-            uint64_t p = src.prefix;
             uint32_t len = src.klen1 - 1;
-            memcpy(buf, &p, 8); /* same little-endian round-trip as load_small */
+            unload_small(src.prefix, buf);
             yep_view kb = {buf, len};
             h = yep_view_hash(kb);
         }

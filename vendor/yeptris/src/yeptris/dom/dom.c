@@ -566,11 +566,11 @@ static inline yep_fact_ent* dom_span_memo(yep_dom* d, const yep_view* v, int* hi
         0xffffffffu,  0xffffffffffu, 0xffffffffffffu, 0xffffffffffffffu,
         ~(uint64_t)0u};
     uint64_t lo, hi = 0;
-    memcpy(&lo, v->p, 8);
+    lo = yep_load_le64(v->p);
     if (len <= 8) {
         lo &= k_pad[len]; /* the bytes past the span read as zero */
     } else {
-        memcpy(&hi, v->p + 8, 8); /* the low word is all span */
+        hi = yep_load_le64(v->p + 8); /* the low word is all span */
         hi &= k_pad[len - 8];
     }
     yep_fact_ent* e =

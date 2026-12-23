@@ -329,8 +329,7 @@ static YeptrisStatus tape_walk(const char* p, size_t len, size_t open, yeptris_j
             if (at + wl > len) {
                 goto reject;
             }
-            uint32_t got4;
-            memcpy(&got4, p + at, 4);
+            uint32_t got4 = yep_load_le32(p + at);
             if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                          : c == 'n' ? 0x6C6C756Eu /* "null" */
                                     : 0x736C6166u /* "fals" */) ||
@@ -546,8 +545,7 @@ static YEP_UNUSED_FN YeptrisStatus tape_walk_idx(const char* p, size_t len, size
             if (at + wl > len) {
                 goto reject;
             }
-            uint32_t got4;
-            memcpy(&got4, p + at, 4);
+            uint32_t got4 = yep_load_le32(p + at);
             if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                          : c == 'n' ? 0x6C6C756Eu /* "null" */
                                     : 0x736C6166u /* "fals" */) ||
@@ -624,8 +622,7 @@ reject:
     do {                                                                                           \
         size_t ks_ = k;                                                                            \
         while (k + 8 <= len) {                                                                     \
-            uint64_t w_;                                                                           \
-            memcpy(&w_, p + k, 8);                                                                 \
+            uint64_t w_ = yep_load_le64(p + k);                                                    \
             uint64_t nd_ =                                                                         \
                 ((w_ + 0x4646464646464646ull) & 0x8080808080808080ull) |                           \
                 (((w_ | 0x8080808080808080ull) - 0xB0B0B0B0B0B0B0B0ull) & 0x8080808080808080ull) | \
@@ -894,8 +891,7 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
     do {                                                                                           \
         size_t j_ = i + 1;                                                                         \
         if (j_ + 8 <= len) {                                                                       \
-            uint64_t w_;                                                                           \
-            memcpy(&w_, p + j_, 8);                                                                \
+            uint64_t w_ = yep_load_le64(p + j_);                                                   \
             uint64_t qm_ = (w_ ^ 0x2222222222222222ull);                                           \
             uint64_t bm_ = (w_ ^ 0x5C5C5C5C5C5C5C5Cull);                                           \
             qm_ = (qm_ - 0x0101010101010101ull) & ~qm_ & 0x8080808080808080ull;                    \
@@ -921,7 +917,7 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
                 }                                                                                  \
                 for (size_t r_ = 1; r_ < nr_; r_++) {                                              \
                     size_t b2_ = j_ + (r_ << 3);                                                   \
-                    memcpy(&w_, p + b2_, 8);                                                       \
+                    w_ = yep_load_le64(p + b2_);                                                   \
                     qm_ = (w_ ^ 0x2222222222222222ull);                                            \
                     bm_ = (w_ ^ 0x5C5C5C5C5C5C5C5Cull);                                            \
                     qm_ = (qm_ - 0x0101010101010101ull) & ~qm_ & 0x8080808080808080ull;            \
@@ -952,8 +948,7 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
                 for (size_t b_ = j_; b_ < cl_;) {                                                  \
                     size_t room_ = cl_ - b_;                                                       \
                     if (room_ >= 8) {                                                              \
-                        uint64_t v_;                                                               \
-                        memcpy(&v_, p + b_, 8);                                                    \
+                        uint64_t v_ = yep_load_le64(p + b_);                                       \
                         uint64_t bad_ =                                                            \
                             (v_ - 0x2020202020202020ull) & ~v_ & 0x8080808080808080ull;            \
                         if (cl) {                                                                  \
@@ -1126,8 +1121,7 @@ lmapval: {
         if (i + wl > len) {
             goto lreject;
         }
-        uint32_t got4;
-        memcpy(&got4, p + i, 4);
+        uint32_t got4 = yep_load_le32(p + i);
         if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                      : c == 'n' ? 0x6C6C756Eu /* "null" */
                                 : 0x736C6166u /* "fals" */) ||
@@ -1240,8 +1234,7 @@ lseqval: {
         if (i + wl > len) {
             goto lreject;
         }
-        uint32_t got4;
-        memcpy(&got4, p + i, 4);
+        uint32_t got4 = yep_load_le32(p + i);
         if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                      : c == 'n' ? 0x6C6C756Eu /* "null" */
                                 : 0x736C6166u /* "fals" */) ||
@@ -1387,8 +1380,7 @@ loverflow:
     do {                                                                                           \
         size_t ks_ = k;                                                                            \
         while (k + 8 <= len) {                                                                     \
-            uint64_t w_;                                                                           \
-            memcpy(&w_, p + k, 8);                                                                 \
+            uint64_t w_ = yep_load_le64(p + k);                                                    \
             uint64_t nd_ =                                                                         \
                 ((w_ + 0x4646464646464646ull) & 0x8080808080808080ull) |                           \
                 (((w_ | 0x8080808080808080ull) - 0xB0B0B0B0B0B0B0B0ull) & 0x8080808080808080ull) | \
@@ -1548,8 +1540,7 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
     do {                                                                                           \
         size_t j_ = i + 1;                                                                         \
         if (j_ + 8 <= len) {                                                                       \
-            uint64_t w_;                                                                           \
-            memcpy(&w_, p + j_, 8);                                                                \
+            uint64_t w_ = yep_load_le64(p + j_);                                                   \
             uint64_t qm_ = (w_ ^ 0x2222222222222222ull);                                           \
             uint64_t bm_ = (w_ ^ 0x5C5C5C5C5C5C5C5Cull);                                           \
             qm_ = (qm_ - 0x0101010101010101ull) & ~qm_ & 0x8080808080808080ull;                    \
@@ -1576,7 +1567,7 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
                 }                                                                                  \
                 for (size_t r_ = 1; r_ < nr_; r_++) {                                              \
                     size_t b2_ = j_ + (r_ << 3);                                                   \
-                    memcpy(&w_, p + b2_, 8);                                                       \
+                    w_ = yep_load_le64(p + b2_);                                                   \
                     qm_ = (w_ ^ 0x2222222222222222ull);                                            \
                     bm_ = (w_ ^ 0x5C5C5C5C5C5C5C5Cull);                                            \
                     qm_ = (qm_ - 0x0101010101010101ull) & ~qm_ & 0x8080808080808080ull;            \
@@ -1609,7 +1600,7 @@ static YeptrisStatus yep_tape_walk_columns_fused(const char* p, size_t len, size
                     size_t room_ = cl_ - b_;                                                       \
                     if (room_ >= 8) {                                                              \
                         uint64_t v_;                                                               \
-                        memcpy(&v_, p + b_, 8);                                                    \
+                        v_ = yep_load_le64(p + b_);                                                \
                         uint64_t bad_ =                                                            \
                             (v_ - 0x2020202020202020ull) & ~v_ & 0x8080808080808080ull;            \
                         if (bad_) {                                                                \
@@ -1774,8 +1765,7 @@ lmapval: {
         if (i + wl > len) {
             goto lreject;
         }
-        uint32_t got4;
-        memcpy(&got4, p + i, 4);
+        uint32_t got4 = yep_load_le32(p + i);
         if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                      : c == 'n' ? 0x6C6C756Eu /* "null" */
                                 : 0x736C6166u /* "fals" */) ||
@@ -1888,8 +1878,7 @@ lseqval: {
         if (i + wl > len) {
             goto lreject;
         }
-        uint32_t got4;
-        memcpy(&got4, p + i, 4);
+        uint32_t got4 = yep_load_le32(p + i);
         if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                      : c == 'n' ? 0x6C6C756Eu /* "null" */
                                 : 0x736C6166u /* "fals" */) ||
@@ -2046,8 +2035,7 @@ static YEP_UNUSED_FN YeptrisStatus tape_walk_lnt(const char* p, size_t len, size
              * byte strings without the call; anything else (escape,
              * C0, longer) falls back to the kernel authority */
             if (j + 8 <= len) {
-                uint64_t w;
-                memcpy(&w, p + j, 8);
+                uint64_t w = yep_load_le64(p + j);
                 uint64_t qm = (w ^ 0x2222222222222222ull);
                 uint64_t bm = (w ^ 0x5C5C5C5C5C5C5C5Cull);
                 qm = (qm - 0x0101010101010101ull) & ~qm & 0x8080808080808080ull;
@@ -2155,8 +2143,7 @@ static YEP_UNUSED_FN YeptrisStatus tape_walk_lnt(const char* p, size_t len, size
             if (at + wl > len) {
                 goto reject;
             }
-            uint32_t got4;
-            memcpy(&got4, p + at, 4);
+            uint32_t got4 = yep_load_le32(p + at);
             if (got4 != (c == 't'   ? 0x65757274u /* "true" */
                          : c == 'n' ? 0x6C6C756Eu /* "null" */
                                     : 0x736C6166u /* "fals" */) ||

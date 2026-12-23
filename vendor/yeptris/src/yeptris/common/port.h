@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define YEP_UNUSED(x) ((void)(x))
 
@@ -65,6 +66,50 @@ static inline unsigned yep_ctz64(uint64_t v) {
 #else
     return (unsigned)__builtin_ctzll(v);
 #endif
+}
+
+/* Canonical little-endian word order for the SWAR walks: the kernels'
+ * constants, lane shifts and ctz64 lane extraction are written for LE
+ * lane order (byte 0 in bits 0..7). On a big-endian host (s390x) the
+ * word is byte-swapped right after the load so the same arithmetic
+ * applies. On LE hosts yep_le* is the identity — zero cost. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                                    \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+static inline uint64_t yep_le64(uint64_t v) {
+    return __builtin_bswap64(v);
+}
+static inline uint32_t yep_le32(uint32_t v) {
+    return __builtin_bswap32(v);
+}
+static inline uint16_t yep_le16(uint16_t v) {
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+#else
+static inline uint64_t yep_le64(uint64_t v) {
+    return v;
+}
+static inline uint32_t yep_le32(uint32_t v) {
+    return v;
+}
+static inline uint16_t yep_le16(uint16_t v) {
+    return v;
+}
+#endif
+
+/* A 64-bit word loaded from p with its first byte in the low lane
+ * (the LE-canonical form every SWAR bit trick and ctz lane index
+ * assumes). */
+static inline uint64_t yep_load_le64(const char* p) {
+    uint64_t w;
+    memcpy(&w, p, sizeof(w));
+    return yep_le64(w);
+}
+
+/* The 32-bit twin (the packed four-byte literal compares). */
+static inline uint32_t yep_load_le32(const char* p) {
+    uint32_t w;
+    memcpy(&w, p, sizeof(w));
+    return yep_le32(w);
 }
 
 #if defined(_WIN32)

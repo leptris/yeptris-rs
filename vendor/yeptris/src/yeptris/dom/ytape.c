@@ -1290,11 +1290,11 @@ static size_t yt_flat_run(yep_ytape* t, const char* p, size_t pos, size_t len, u
             size_t avail = whole - i < 8 ? whole - i : 8;
             uint64_t x;
             if (avail == 8) {
-                memcpy(&x, p + pos + i, 8);
+                x = yep_load_le64(p + pos + i);
             } else {
                 char buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                 memcpy(buf, p + pos + i, avail);
-                memcpy(&x, buf, 8);
+                x = yep_load_le64(buf);
             }
             uint64_t valid = avail == 8 ? ~(uint64_t)0 : (((uint64_t)1 << (avail * 8)) - 1);
             uint64_t br = (yep_swar_eq8(x, k_nl) | yep_swar_eq8(x, k_cr)) & valid;
@@ -1495,11 +1495,11 @@ static int yt_f_run(yt_fused* F) {
             size_t avail = whole - i < 8 ? whole - i : 8;
             uint64_t x;
             if (avail == 8) {
-                memcpy(&x, p + pos + i, 8);
+                x = yep_load_le64(p + pos + i);
             } else {
                 char buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                 memcpy(buf, p + pos + i, avail);
-                memcpy(&x, buf, 8);
+                x = yep_load_le64(buf);
             }
             uint64_t valid = avail == 8 ? ~(uint64_t)0 : (((uint64_t)1 << (avail * 8)) - 1);
             uint64_t br = (yep_swar_eq8(x, k_nl) | yep_swar_eq8(x, k_cr)) & valid;
