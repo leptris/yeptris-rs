@@ -44,12 +44,24 @@ static inline unsigned yep_ctz32(uint32_t v) {
 }
 #endif
 /* Count-trailing-zeros of a nonzero u64. clang/gcc have the builtin;
- * MSVC spells it _BitScanForward64 (the windows leg pinned this). */
+ * MSVC spells it _BitScanForward64 (the windows leg pinned this) —
+ * 64-bit targets only: 32-bit x86 MSVC has no 64-bit scan intrinsic
+ * (the win32 wheel leg hit the unresolved external), so scan the low
+ * word first and the high word offset by 32 otherwise. */
 static inline unsigned yep_ctz64(uint64_t v) {
 #if defined(_MSC_VER) && !defined(__clang__)
     unsigned long i;
+#if defined(_M_X64) || defined(_M_ARM64)
     _BitScanForward64(&i, v);
     return (unsigned)i;
+#else
+    if ((uint32_t)v != 0) {
+        _BitScanForward(&i, (unsigned long)(uint32_t)v);
+        return (unsigned)i;
+    }
+    _BitScanForward(&i, (unsigned long)(uint32_t)(v >> 32));
+    return (unsigned)i + 32;
+#endif
 #else
     return (unsigned)__builtin_ctzll(v);
 #endif
