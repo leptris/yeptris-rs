@@ -471,8 +471,7 @@ static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii, int* not
             uint32_t bi = 0;
             int boring = 1;
             while (bi + 8 <= len) {
-                uint64_t bw;
-                memcpy(&bw, p + bi, 8);
+                uint64_t bw = yep_load_le64(p + bi);
                 if (bw & HIGH) {
                     boring = 0;
                     break;
@@ -508,8 +507,7 @@ static int plain_safe_walk(const char* p, uint32_t len, int* all_ascii, int* not
         uint32_t i = 0;
         int prev_blank7 = 0;
         while (i + 8 <= len) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
+            uint64_t w = yep_load_le64(p + i);
             if (w & HIGH) {
                 /* multibyte content: the byte loop owns the rest — a raw
                  * LS/PS/NEL rides in a scalar value since the quote-aware

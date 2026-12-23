@@ -436,8 +436,7 @@ static uint32_t WR_NOINLINE wr_dq_clean_run(const char* p, uint32_t n) {
     const uint64_t ONES = 0x0101010101010101ull;
     uint32_t i = 0;
     while (i + 8 <= n) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
+        uint64_t w = yep_load_le64(p + i);
         uint64_t hit = (w - ONES * 0x20u) & ~w; /* a byte < 0x20 */
         hit |= yep_swar_eq8(w, ONES * '"');     /* the splat: eq8 compares a byte */
         hit |= yep_swar_eq8(w, ONES * '\\');
@@ -1331,8 +1330,7 @@ static wr_block_facts WR_NOINLINE wr_block_scan(const char* p, uint32_t n) {
     uint64_t nonws = 0, cr = 0, sbrk = 0, prev_blank = 0;
     uint32_t i = 0;
     while (i + 8 <= n) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
+        uint64_t w = yep_load_le64(p + i);
         uint64_t blank = yep_swar_eq8(w, ONES * ' ') | yep_swar_eq8(w, ONES * '\t');
         uint64_t r = yep_swar_eq8(w, ONES * '\r');
         uint64_t brk = yep_swar_eq8(w, ONES * '\n') | r;

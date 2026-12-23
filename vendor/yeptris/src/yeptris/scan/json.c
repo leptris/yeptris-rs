@@ -333,8 +333,7 @@ int yep_json_number_scan(const char* p, size_t len, size_t* i, int* is_float, in
          * promotion contract. Short numbers (the corpus's 1-6 digit
          * ids) stay on the original loop. */
         while (k + 8 <= len) {
-            uint64_t w;
-            memcpy(&w, p + k, 8);
+            uint64_t w = yep_load_le64(p + k);
             uint64_t t = w ^ 0x3030303030303030ull;
             uint64_t hi = t & 0xF0F0F0F0F0F0F0F0ull;
             uint64_t lo =

@@ -209,11 +209,11 @@ int yep_text_line_facts_capped(const char* s, size_t len, size_t pos, size_t cap
         size_t avail = n - i < 8 ? n - i : 8;
         uint64_t x;
         if (avail == 8) {
-            memcpy(&x, s + pos + i, 8);
+            x = yep_load_le64(s + pos + i);
         } else {
             char buf[8] = {0, 0, 0, 0, 0, 0, 0, 0}; /* NUL padding: matches no fact byte */
             memcpy(buf, s + pos + i, avail);
-            memcpy(&x, buf, 8);
+            x = yep_load_le64(buf);
         }
         uint64_t valid = avail == 8 ? ~(uint64_t)0 : (((uint64_t)1 << (avail * 8)) - 1);
         uint64_t br = (yep_swar_eq8(x, k_nl) | yep_swar_eq8(x, k_cr)) & valid;
