@@ -93,6 +93,7 @@ static int tq_rec_ok(uint8_t kind, uint32_t len) {
 typedef struct yep_tq {
     yep_writer* w;
     const char* src;
+    const char* src_end; /* the tape's source window end: the bounded word loads */
     const yep_allocator* sys;
     char* heap[TQ_SLOTS]; /* the heap scratch per slot (len > sbuf) */
     uint32_t heap_cap[TQ_SLOTS];
@@ -120,7 +121,7 @@ typedef struct yep_tq_tok {
 /* Room for `total` more bytes. The growable route only (grow=1, no
  * sink, no fixed window): one check per token, the doubling is
  * wr_grow's; oom stops the writes and the caller fails the serialize. */
-static int tq_room(yep_writer* w, size_t total) {
+static inline int tq_room(yep_writer* w, size_t total) {
     if (w->len + total + 1 > w->cap) {
         wr_grow(w, total);
         if (w->oom) {
@@ -188,29 +189,51 @@ static void tq_scratch_release(yep_tq* c) {
  * contract). Returns 0 only on a scratch allocation failure (oom set). */
 static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t len,
                       yep_tq_tok* t) {
-    yep_tag_id tag = YEPTRIS_TAG_STR;
+    /* The record's kind IS the spelling for the four token classes the
+     * walk validated at record time (#1935): tape.c's literal arm matched
+     * `true`/`false`/`null` byte for byte and checked the boundary, and its
+     * digits-only arm (strict_nums=1 — this route's only producer,
+     * parse_json's clean walk) proved an INT record to be exactly JSON's
+     * -?(0|[1-9][0-9]*). json_typed_token re-derived both — the bool's
+     * 8-word case-insensitive scan and json_int_token's digit loop were
+     * 11% of the medium generation lane — to answer what the kind already
+     * says; the DOM walk it must match writes the same bytes (the
+     * materializer's node carries the literal's own text, and its INT arm
+     * keeps JSON-shaped source text raw). FLOAT still rides the resolver:
+     * its shortest-round-trip spelling is the printer's, not the source's. */
     switch (kind) {
     case YEP_T_NULL:
-        tag = YEPTRIS_TAG_NULL;
-        break;
+        t->tp = "null";
+        t->tl = 4;
+        t->quoted = 0;
+        t->esc = 0;
+        return 1;
     case YEP_T_TRUE:
+        t->tp = "true";
+        t->tl = 4;
+        t->quoted = 0;
+        t->esc = 0;
+        return 1;
     case YEP_T_FALSE:
-        tag = YEPTRIS_TAG_BOOL;
-        break;
+        t->tp = "false";
+        t->tl = 5;
+        t->quoted = 0;
+        t->esc = 0;
+        return 1;
     case YEP_T_INT:
-        tag = YEPTRIS_TAG_INT;
-        break;
-    case YEP_T_FLOAT:
-        tag = YEPTRIS_TAG_FLOAT;
-        break;
+        t->tp = p;
+        t->tl = len;
+        t->quoted = 0;
+        t->esc = 0;
+        return 1;
     default:
         break;
     }
-    if (tag != YEPTRIS_TAG_STR) {
+    if (kind == YEP_T_FLOAT) {
         const char* tp = NULL;
         uint32_t tl = 0;
         int quoted = 0;
-        if (json_typed_token(c->w, tag, p, len, t->numbuf, &tp, &tl, &quoted)) {
+        if (json_typed_token(c->w, YEPTRIS_TAG_FLOAT, p, len, t->numbuf, &tp, &tl, &quoted)) {
             t->tp = tp;
             t->tl = tl;
             t->quoted = quoted;
@@ -225,7 +248,7 @@ static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t
         t->esc = 1;
         return 1;
     }
-    if (yep_scan_json_clean(p, len)) {
+    if (yep_scan_json_clean_bounded(p, len, c->src_end)) {
         t->tp = p;
         t->tl = len;
         t->quoted = 1;
@@ -267,7 +290,7 @@ static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t
  * prefix length; the prefix bytes are the caller's (written before the
  * token through the same cursor). esc tokens commit the prefix and ride
  * the loop. */
-static int tq_write_tok(yep_tq* c, char* q, uint32_t pre_len, const yep_tq_tok* t) {
+static inline int tq_write_tok(yep_tq* c, char* q, uint32_t pre_len, const yep_tq_tok* t) {
     yep_writer* w = c->w;
     if (t->esc) {
         tq_commit(w, pre_len, pre_len > 0 ? q[-1] : w->last);
@@ -318,6 +341,7 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
     yep_tq c;
     c.w = w;
     c.src = (const char*)t->_src;
+    c.src_end = c.src + t->_srclen; /* the bounded word loads' window */
     c.sys = em->doc->sys != NULL ? em->doc->sys : yep_system_allocator();
     memset(c.heap, 0, sizeof(c.heap));
     memset(c.heap_cap, 0, sizeof(c.heap_cap));

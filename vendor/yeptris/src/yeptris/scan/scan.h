@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h> /* memcpy: the bounded word loads below */
 
 #include "common/chartype.h"  /* yep_ct_any, YEP_CT_* (the flags below) */
 #include "common/simd_text.h" /* yep_stopset (the stop-class form) */
@@ -160,6 +161,65 @@ int yep_scan_scalar_facts(const char* p, uint32_t len, int* plain_ok);
  * One home for the JSON builder's parse-time fact bit AND any
  * emit-side re-check, so the verdicts cannot drift. */
 int yep_scan_json_clean(const char* p, uint32_t len);
+
+/* The same fact for a caller that knows its window (#1935): the flat-tape
+ * JSON write probes every string it writes, and object documents are
+ * short spans — a call per token was a third of that lane's samples. One
+ * masked word answers a span up to 8 bytes, two words up to 16, with the
+ * SAME three tests as the extern above (the truth lives in scan.c's
+ * yep_scan_json_clean; this is its inlined shape, byte-identical by the
+ * TapeJsonRoute parity suite). `end` bounds the loads: a word may be read
+ * only while it sits inside [p, end) — a read past the span is legal
+ * inside the document's own input window, never past it. A span longer
+ * than 16 bytes, or a window shorter than a word, rides the extern (the
+ * byte loop's own tail law). */
+static inline int yep_scan_json_clean_bounded(const char* p, uint32_t len, const char* end) {
+    if (len == 0) {
+        return 1;
+    }
+    if ((size_t)(end - p) < 8u) {
+        return yep_scan_json_clean(p, len); /* no word of room: the SSOT's loop */
+    }
+    uint64_t w;
+    memcpy(&w, p, 8);
+    uint64_t lanes = 0x8080808080808080ull;
+    if (len < 8u) {
+        lanes = (uint64_t)1 << (len * 8u); /* the high bit of each VALID lane */
+        lanes = (lanes - 1u) & 0x8080808080808080ull;
+    }
+    uint64_t q = w ^ 0x2222222222222222ull;           /* '"' */
+    uint64_t b = w ^ 0x5c5c5c5c5c5c5c5cull;           /* '\\' */
+    uint64_t ctrl = (w - 0x2020202020202020ull) & ~w; /* a byte < 0x20 */
+    uint64_t hit = ((q - 0x0101010101010101ull) & ~q) | ((b - 0x0101010101010101ull) & ~b) |
+                   (ctrl & 0x8080808080808080ull);
+    if (hit & lanes) {
+        return 0;
+    }
+    if (len <= 8u) {
+        return 1;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        memcpy(&w, p + 8, 8);
+        uint64_t lanes2 = 0x8080808080808080ull;
+        if (len < 16u) {
+            lanes2 = (uint64_t)1 << ((len - 8u) * 8u);
+            lanes2 = (lanes2 - 1u) & 0x8080808080808080ull;
+        }
+        q = w ^ 0x2222222222222222ull;
+        b = w ^ 0x5c5c5c5c5c5c5c5cull;
+        ctrl = (w - 0x2020202020202020ull) & ~w;
+        hit = ((q - 0x0101010101010101ull) & ~q) | ((b - 0x0101010101010101ull) & ~b) |
+              (ctrl & 0x8080808080808080ull);
+        if (hit & lanes2) {
+            return 0;
+        }
+        if (len <= 16u) {
+            return 1;
+        }
+        return yep_scan_json_clean(p + 16, len - 16u);
+    }
+    return yep_scan_json_clean(p + 8, len - 8u);
+}
 
 /* The single-quoted FLAT fact (#1815 cut 4): 1 when the span carries no
  * content break ('\n', '\r'), no apostrophe and no space — a single-quoted

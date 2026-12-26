@@ -1063,7 +1063,23 @@ yep_dom* yep_dom_create(const yep_allocator* sys) {
         yep_pool_destroy(pool);
         return NULL;
     }
-    memset(d, 0, sizeof(*d));
+    /* Field-scoped zero (#1935): the header (everything through the lazy
+     * side tables) and the span memo are zeroed; the builder's three
+     * per-frame stacks — stack, map_pending_key, pending_key_id, 12 KiB at
+     * YEP_DOM_MAX_DEPTH — are write-before-read by construction (every
+     * push initializes its slot's flags before depth++, every read sits at
+     * depth-1: dom.c's on_block_open/on_map_start/ytape's replay and the
+     * CBOR sink all follow the law), so they need no zero at all. The
+     * whole-struct memset was 15,368 bytes per document: ~18% of a small
+     * YAML materialization and ~19% of a small CBOR decode (the #1935
+     * profiles). The memo keeps its zero: a zero entry matches nothing. */
+    memset(d, 0, offsetof(yep_dom, stack));
+    d->depth = 0;
+    d->doc_open = 0;
+    d->pending_key = 0;
+    d->input_ascii = 0;
+    d->memo_state = 0;
+    memset(d->fact_memo, 0, sizeof(d->fact_memo));
     d->sys = sys;
     d->pool = pool;
     /* #157: the handle pool is lazy — two allocations and a mutex per
