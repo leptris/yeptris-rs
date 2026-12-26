@@ -1482,6 +1482,32 @@ static int yt_f_run(yt_fused* F) {
     (void)yt_put(t, ((uint64_t)YTP_EV_COMPACT << 56) | 1u);
     (void)yt_put(t, ((uint64_t)YTP_EV_COMPACT << 56) | 3u);
     size_t pos = 0;
+    /* A leading document-start marker line ("---" as the very first line,
+     * nothing after it but spaces and the break): the common single-
+     * document header. The engine's DOCUMENT_START for it is the 3u
+     * record just written (an implicit document gets the same), and the
+     * spans of the content below are absolute offsets into the same
+     * buffer, so the records after the marker replay identically. Any
+     * richer shape — directives, a same-line node, a comment on the
+     * marker, "---" anywhere later, "..." — stays with the engine (the
+     * marker bail below). */
+    if (len >= 3 && memcmp(p, "---", 3) == 0) {
+        size_t k = 3;
+        while (k < len && (p[k] == ' ' || p[k] == '\t')) {
+            k++;
+        }
+        if (k < len && p[k] == '\r') {
+            k++;
+            if (k < len && p[k] == '\n') {
+                k++;
+            }
+        } else if (k < len && p[k] == '\n') {
+            k++;
+        } else {
+            return 1; /* same-line content, a comment or EOF: the engine owns it */
+        }
+        pos = k;
+    }
     while (pos < len) {
         /* the sweep: one NUL-padded SWAR walk per line */
         const uint64_t k_nl = 0x0A0A0A0A0A0A0A0Aull, k_cr = 0x0D0D0D0D0D0D0D0Dull,
@@ -1545,6 +1571,39 @@ static int yt_f_run(yt_fused* F) {
         uint32_t line_stop = (uint32_t)(pos + stop);
         uint8_t blank = (uint8_t)(indent >= end);
         unsigned char c = blank ? 0 : (unsigned char)p[line_indent];
+        /* The engine's plain law: a ':' NOT followed by blank/EOL is scalar
+         * content, so a plain key may LEAD with one (":config: v" — the
+         * symbol-key shape; every key of the small.yaml fixture). The sweep
+         * stops at the first ':' or '#' regardless, so such a line's stop
+         * sat ON the key's own first byte and the line fell to the
+         * unclassified bail (the whole document rode the engine route for
+         * it — the #1935 small-document row). Re-scan from that colon for
+         * the first STRUCTURAL ':' (blank or EOL after it): the separator
+         * the key arm expects, at the same place the engine's plain scan
+         * ends the key. A '#' first, or no structural colon, leaves the
+         * line to the arms exactly as the sweep's own answer did (both
+         * bail to the engine). */
+        if (stop_set && stop == indent && !blank && c == ':' && line_indent + 1 < line_end &&
+            p[line_indent + 1] != ' ' && p[line_indent + 1] != '\t') {
+            size_t k = (size_t)line_indent + 1;
+            stop_set = 0;
+            while (k < line_end) {
+                unsigned char kc = (unsigned char)p[k];
+                if (kc == '#') {
+                    break; /* the sweep's own stop class: the arms bail on it */
+                }
+                if (kc == ':' && (k + 1 >= line_end || p[k + 1] == ' ' || p[k + 1] == '\t')) {
+                    stop = k - pos;
+                    stop_set = 1;
+                    break;
+                }
+                k++;
+            }
+            if (!stop_set) {
+                stop = end; /* no separator on the line: a plain value line */
+            }
+            line_stop = (uint32_t)(pos + stop);
+        }
         uint8_t comment =
             (uint8_t)(c == '#' && (line_indent == 0 || p[line_indent - 1] == ' ' ||
                                    p[line_indent - 1] == '\t' || p[line_indent - 1] == '\n'));

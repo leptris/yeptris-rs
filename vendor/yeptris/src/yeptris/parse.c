@@ -507,27 +507,10 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
 
     /* Engine → DOM. */
     const YeptrisSchema schema = opts != NULL ? opts->schema : YEPTRIS_SCHEMA_12_CORE;
-    yep_engine* eng = NULL;
-    eng = yep_engine_create(sys);
-    if (opts != NULL) {
-        /* the typing SSOT: the family's resolver (resolver_for_schema
-         * is the one switch) */
-        yep_engine_set_resolver(eng, resolver_for_schema(schema));
-        if (opts->schema == YEPTRIS_SCHEMA_11_COMPAT) {
-            /* the compat schema is the psych/libyaml surface: its grammar
-             * must accept what libyaml accepts (the flow floor is suite-
-             * strict, not libyaml — see yep_engine_set_compat_grammar) */
-            yep_engine_set_compat_grammar(eng, 1);
-        }
-        if (opts->max_depth > 0) {
-            yep_engine_set_max_depth(eng, opts->max_depth);
-        }
-    }
-    if (eng == NULL) {
-        yep_free(sys, transcoded);
-        st = YEPTRIS_ERROR_MEMORY;
-        goto fail;
-    }
+    yep_engine* eng = NULL; /* created only when the engine route runs (#1935):
+                             * the tape runners own most documents, and the
+                             * engine's create memset (205 KiB of tables) was
+                             * half of a small document's parse */
     /* the lazy route builds NO tree at parse: the dom (and its whole
      * setup) exists only for the eager sink (the ASAN leak lesson —
      * an unused dom leaked per lazy parse) */
@@ -535,7 +518,6 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
     if (!lazy) {
         dom = yep_dom_create(sys);
         if (dom == NULL) {
-            yep_engine_destroy(eng);
             yep_free(sys, transcoded);
             st = YEPTRIS_ERROR_MEMORY;
             goto fail;
@@ -551,25 +533,6 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
         dom->input_ascii = data_ascii; /* #1490: the emitter's column fact */
         yep_dom_prepare_len(dom, data_len);
     }
-    if (!json_mode) {
-        /* the nametab reserve survives: a memchr chain for '&' is
-         * far cheaper than the class sweep it replaced. JSON skips it
-         * entirely — no anchors exist (the profile's 4.4% memchr
-         * lane on the json corpora). */
-        yep_text_stats amp_only = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        /* (NULL, 0) passes the arg guard: NULL + 0 is UB, not an
-         * empty range (UBSan, the first nightly under the combined
-         * fuzz build) */
-        const char* q = data == NULL ? "" : data;
-        const char* end = q + data_len;
-        if (q != NULL) {
-            while ((q = memchr(q, '&', (size_t)(end - q))) != NULL) {
-                amp_only.amp++;
-                q++;
-            }
-        }
-        yep_engine_prepare(eng, &amp_only);
-    }
 
     yep_ytape yt = {0}; /* zeroed: MSVC cannot couple have_tape to ytap_init's fill */
     int have_tape = 0;
@@ -578,7 +541,6 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
         /* #378: the recorder rides the SAME engine run — the fused
          * arms stay hot, the builders' node lane defers to replay */
         if (ytap_init(&yt, data, data_len, 0) != 0) {
-            yep_engine_destroy(eng);
             yep_free(sys, transcoded);
             st = YEPTRIS_ERROR_MEMORY;
             goto fail;
@@ -601,18 +563,61 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
     if (have_tape && !norm_kept_raw && ytap_flow_rooted(&yt) == 0) {
         /* a pure flow-rooted document: the classification ran once and
          * the scaffolding landed — neither runner nor engine runs */
-        yep_engine_destroy(eng);
-        eng = NULL;
     } else if (have_tape && !norm_kept_raw &&
                ytap_fused_run(&yt, resolver_for_schema(schema)) == 0) {
         /* the fused block runner owned the whole document — the engine
-         * never runs (TODO.restructure/79). Its only cost was the parse
-         * front-end above; on a bail it unwound and the engine runs. */
-        yep_engine_destroy(eng);
-        eng = NULL;
+         * never runs, and is never created (TODO.restructure/79; #1935:
+         * the route's whole cost is the parse front-end above). On a bail
+         * it unwound and the engine route below runs. */
     } else {
         if (have_tape) {
             ytap_reset(&yt);
+        }
+        /* the engine exists for the engine route alone: its create memset
+         * (205 KiB of tables) and its anchor reserve are paid by the
+         * documents that run it, never by the tape runners' (#1935) */
+        eng = yep_engine_create(sys);
+        if (eng == NULL) {
+            if (have_tape) {
+                ytap_free(&yt);
+            }
+            yep_dom_destroy(dom);
+            yep_free(sys, transcoded);
+            st = YEPTRIS_ERROR_MEMORY;
+            goto fail;
+        }
+        if (opts != NULL) {
+            /* the typing SSOT: the family's resolver (resolver_for_schema
+             * is the one switch) */
+            yep_engine_set_resolver(eng, resolver_for_schema(schema));
+            if (opts->schema == YEPTRIS_SCHEMA_11_COMPAT) {
+                /* the compat schema is the psych/libyaml surface: its grammar
+                 * must accept what libyaml accepts (the flow floor is suite-
+                 * strict, not libyaml — see yep_engine_set_compat_grammar) */
+                yep_engine_set_compat_grammar(eng, 1);
+            }
+            if (opts->max_depth > 0) {
+                yep_engine_set_max_depth(eng, opts->max_depth);
+            }
+        }
+        if (!json_mode) {
+            /* the nametab reserve survives: a memchr chain for '&' is
+             * far cheaper than the class sweep it replaced. JSON skips it
+             * entirely — no anchors exist (the profile's 4.4% memchr
+             * lane on the json corpora). */
+            yep_text_stats amp_only = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            /* (NULL, 0) passes the arg guard: NULL + 0 is UB, not an
+             * empty range (UBSan, the first nightly under the combined
+             * fuzz build) */
+            const char* q = data == NULL ? "" : data;
+            const char* end = q + data_len;
+            if (q != NULL) {
+                while ((q = memchr(q, '&', (size_t)(end - q))) != NULL) {
+                    amp_only.amp++;
+                    q++;
+                }
+            }
+            yep_engine_prepare(eng, &amp_only);
         }
         yep_engine_front_done(eng);
         rc = yep_engine_run(eng, data, data_len, &sink);
