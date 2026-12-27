@@ -1,5 +1,6 @@
 //! The serde deserialization face: `from_str` / `from_slice` /
-//! `from_value`.
+//! `from_value`, plus the BORROWING entry ([`Document::deserialize`],
+//! yeptris-rs#229).
 //!
 //! `from_str`/`from_slice` ride the DIRECT route: a `Deserializer`
 //! over the engine's DOM [`crate::Node`] (`de_node`, yeptris-rs#41) —
@@ -8,12 +9,19 @@
 //! for owned-input paths (`from_value`) and as the semantics
 //! reference; `tests/differential.rs` pins both routes to identical
 //! values and identical error strings.
+//!
+//! `from_str`/`from_slice` require `T: DeserializeOwned` because the
+//! `Document` lives only for the call. [`Document::deserialize`] ties
+//! `'de` to the document's borrow instead, so `T: Deserialize<'de>`
+//! may hold `&'de str` / `&'de [u8]` scalars that view the engine's
+//! storage directly — the zero-copy path (no per-scalar `String` or
+//! `Vec` copies).
 
 use crate::value::{Mapping, Number, Tagged, Value};
 use crate::{Document, Error};
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
-    VariantAccess, Visitor,
+    self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess,
+    SeqAccess, VariantAccess, Visitor,
 };
 use serde::Deserializer as _;
 
@@ -61,6 +69,44 @@ pub fn from_slice<T: DeserializeOwned>(s: &[u8]) -> std::result::Result<T, Deser
 /// Deserialize `T` from an owned [`Value`].
 pub fn from_value<T: DeserializeOwned>(value: &Value) -> std::result::Result<T, DeserError> {
     T::deserialize(ValueDeserializer(value))
+}
+
+impl Document<'_> {
+    /// Deserialize `T` from this document's first root with a
+    /// BORROWING deserializer (yeptris-rs#229): `'de` is the document
+    /// borrow, so `T: Deserialize<'de>` may hold `&'de str` / `&'de
+    /// [u8]` scalars that view the parsed buffer and the engine's
+    /// arena — no per-scalar `String`/`Vec` copies. scalars ride the
+    /// same walk, same typing, and the same error strings as
+    /// [`from_str`] (`tests/borrowed.rs` sweeps the corpus for
+    /// equivalence).
+    ///
+    /// ```
+    /// use serde::Deserialize;
+    /// use yeptris::Document;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Name<'a> {
+    ///     name: &'a str,
+    /// }
+    ///
+    /// let doc = Document::parse(b"name: engine\n").unwrap();
+    /// let n: Name<'_> = doc.deserialize().unwrap();
+    /// assert_eq!(n.name, "engine");
+    /// ```
+    ///
+    /// serde_yaml's single-document rule holds exactly as in
+    /// [`from_str`]: a multi-document stream is an error.
+    pub fn deserialize<'de, T: Deserialize<'de>>(&'de self) -> std::result::Result<T, DeserError> {
+        let count = self.document_count();
+        if count != 1 {
+            return Err(DeserError(format!(
+                "deserializing from YAML containing more than one document is not supported: {} documents",
+                count
+            )));
+        }
+        super::de_node::from_document(self)
+    }
 }
 
 struct ValueDeserializer<'a>(&'a Value);
@@ -153,9 +199,29 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for ValueDeserializer<'a> {
         visitor.visit_newtype_struct(self)
     }
 
+    /// A string scalar as BORROWED bytes (`&'de [u8]` targets; the
+    /// node route's twin lives in `de_node::bytes_dispatch` — the two
+    /// routes stay byte-identical, `tests/differential.rs`).
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, DeserError> {
+        match self.0 {
+            Value::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, DeserError> {
+        self.deserialize_bytes(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
         i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf bool unit unit_struct seq tuple tuple_struct map
+        bool unit unit_struct seq tuple tuple_struct map
         struct identifier ignored_any
     }
 }

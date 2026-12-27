@@ -44,7 +44,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
+    self, Deserialize, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
     VariantAccess, Visitor,
 };
 use serde::Deserializer as _;
@@ -54,8 +54,15 @@ use crate::value::{resolve_scalar, ScalarVal, Value};
 use crate::{Document, ErrorKind, Node, NodeKind};
 
 /// Deserialize `T` straight from a parsed document's first root — the
-/// fast path [`crate::from_str`] rides.
-pub(crate) fn from_document<T: DeserializeOwned>(doc: &Document<'_>) -> Result<T, DeserError> {
+/// fast path [`crate::from_str`] rides. `'de` is the document borrow:
+/// `from_str`/`from_slice` own a local document (so `T` is
+/// `DeserializeOwned`), while [`crate::Document::deserialize`] exposes
+/// the same walk with `'de` tied to the CALLER's document borrow, so
+/// `T` may hold `&'de str` / `&'de [u8]` scalars viewing the engine's
+/// storage (the borrowed mode, yeptris-rs#229).
+pub(crate) fn from_document<'de, T: Deserialize<'de>>(
+    doc: &'de Document<'_>,
+) -> Result<T, DeserError> {
     let visiting = RefCell::new(HashSet::new());
     let dedup = RefCell::new(HashMap::with_hasher(FxBuild));
     let root = doc.first_root().ok_or_else(parse_error)?;
@@ -300,7 +307,6 @@ fn node_value(node: Node<'_>) -> std::result::Result<Value, DeserError> {
 impl<'de, 'doc, 'g> de::Deserializer<'de> for NodeDeserializer<'doc, 'g>
 where
     'doc: 'de,
-    'g: 'de,
 {
     type Error = DeserError;
 
@@ -353,9 +359,29 @@ where
         visitor.visit_newtype_struct(self)
     }
 
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, DeserError> {
+        if self.node.kind() == NodeKind::Alias {
+            let (target, pushed) = resolve_chain(self.node, self.visiting)?;
+            let out = self.child(target).bytes_dispatch(visitor);
+            self.remove_ids(&pushed);
+            return out;
+        }
+        self.bytes_dispatch(visitor)
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, DeserError> {
+        self.deserialize_bytes(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
         i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf bool unit unit_struct seq tuple tuple_struct map
+        bool unit unit_struct seq tuple tuple_struct map
         struct identifier ignored_any
     }
 }
@@ -369,7 +395,6 @@ impl<'doc, 'g> NodeDeserializer<'doc, 'g> {
     ) -> std::result::Result<V::Value, DeserError>
     where
         'doc: 'de,
-        'g: 'de,
     {
         if !self.tag_suppressed {
             if let Some(tag) = utf8_tag(self.node) {
@@ -407,6 +432,34 @@ impl<'doc, 'g> NodeDeserializer<'doc, 'g> {
         }
     }
 
+    /// `deserialize_bytes` on a non-alias node: an untagged string
+    /// scalar is handed to the visitor as BORROWED bytes (`&'de [u8]`
+    /// / `Vec<u8>` targets, yeptris-rs#229); everything else — a
+    /// tagged node (the enum rejection path), a non-string scalar, a
+    /// container — rides `deserialize_any` exactly like the owned
+    /// `Value` route's `deserialize_bytes` (parity pinned by
+    /// `tests/differential.rs`).
+    fn bytes_dispatch<'de, V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, DeserError>
+    where
+        'doc: 'de,
+    {
+        if self.node.kind() == NodeKind::Scalar
+            && (self.tag_suppressed || utf8_tag(self.node).is_none())
+        {
+            match resolve_scalar(self.node) {
+                ScalarVal::Str(Cow::Borrowed(s)) => {
+                    return visitor.visit_borrowed_bytes(s.as_bytes())
+                }
+                ScalarVal::Str(Cow::Owned(s)) => return visitor.visit_bytes(s.as_bytes()),
+                _ => {}
+            }
+        }
+        self.any_dispatch(visitor)
+    }
+
     /// `deserialize_option` on a non-alias node: null (a plain-or-Any
     /// empty/`~`/`null` scalar, per the resolver) → none, everything
     /// else — tagged nodes included — some.
@@ -416,7 +469,6 @@ impl<'doc, 'g> NodeDeserializer<'doc, 'g> {
     ) -> std::result::Result<V::Value, DeserError>
     where
         'doc: 'de,
-        'g: 'de,
     {
         if !self.tag_suppressed && utf8_tag(self.node).is_some() {
             return visitor.visit_some(self);
@@ -439,7 +491,6 @@ impl<'doc, 'g> NodeDeserializer<'doc, 'g> {
     ) -> std::result::Result<V::Value, DeserError>
     where
         'doc: 'de,
-        'g: 'de,
     {
         if !self.tag_suppressed && utf8_tag(self.node).is_some() {
             return Err(DeserError(format!(
@@ -639,7 +690,6 @@ impl<'doc, 'g> MapDeserializer<'doc, 'g> {
 impl<'de, 'doc, 'g> MapAccess<'de> for MapDeserializer<'doc, 'g>
 where
     'doc: 'de,
-    'g: 'de,
 {
     type Error = DeserError;
 
@@ -700,7 +750,6 @@ impl<'doc, 'g> SeqDeserializer<'doc, 'g> {
 impl<'de, 'doc, 'g> SeqAccess<'de> for SeqDeserializer<'doc, 'g>
 where
     'doc: 'de,
-    'g: 'de,
 {
     type Error = DeserError;
 
@@ -730,7 +779,6 @@ struct EnumDeserializer<'doc, 'g> {
 impl<'de, 'doc, 'g> EnumAccess<'de> for EnumDeserializer<'doc, 'g>
 where
     'doc: 'de,
-    'g: 'de,
 {
     type Error = DeserError;
     type Variant = EnumVariantDeserializer<'doc, 'g>;
@@ -764,7 +812,6 @@ struct EnumVariantDeserializer<'doc, 'g> {
 impl<'de, 'doc, 'g> VariantAccess<'de> for EnumVariantDeserializer<'doc, 'g>
 where
     'doc: 'de,
-    'g: 'de,
 {
     type Error = DeserError;
 

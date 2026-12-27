@@ -34,7 +34,6 @@
 //! [`crate::json::parse`] when decoded text is wanted.
 
 use std::fmt;
-use std::slice;
 
 use crate::ffi;
 use crate::json::tape::Tape;
@@ -77,15 +76,13 @@ impl Plan {
     pub fn walk<'a>(&self, data: &'a str) -> Result<WalkResult<'a>, Error> {
         let tape = Tape::parse(data)?;
         let mut st = ffi::YEPTRIS_OK;
-        let raw = unsafe { ffi::yeptris_tape_plan_walk(tape.ptr(), self.inner.raw(), &mut st) };
+        let raw = ffi::tape_plan_walk(tape.handle(), self.inner.raw(), &mut st);
         // The tape's own block is released here; the result's string
         // cells are (off,len) spans into `data`, which the lifetime
         // pins — the C contract's "free the result before the tape/
         // source" holds with room to spare.
         drop(tape);
-        if raw.is_null() {
-            return Err(Error::from_status(st));
-        }
+        let raw = raw.ok_or_else(|| Error::from_status(st))?;
         Ok(WalkResult { raw, src: data })
     }
 }
@@ -100,7 +97,7 @@ pub struct WalkResult<'a> {
 
 impl Drop for WalkResult<'_> {
     fn drop(&mut self) {
-        unsafe { ffi::yeptris_plan_result_free(self.raw) };
+        ffi::plan_result_free(self.raw);
     }
 }
 
@@ -113,12 +110,12 @@ impl fmt::Debug for WalkResult<'_> {
 impl<'a> WalkResult<'a> {
     /// The number of rows the walk filled.
     pub fn rows(&self) -> usize {
-        unsafe { ffi::yeptris_plan_result_rows(self.raw) }
+        ffi::plan_result_rows(self.raw)
     }
 
     /// A column's leaf kind ([`ErrorKind::Arg`] past the last one).
     pub fn column_kind(&self, col: usize) -> Result<PlanColumnKind, Error> {
-        let k = unsafe { ffi::yeptris_plan_result_kind(self.raw, col) };
+        let k = ffi::plan_result_kind(self.raw, col);
         PlanColumnKind::from_raw(k)
             .ok_or(ErrorKind::Arg)
             .map_err(Error::from)
@@ -128,21 +125,13 @@ impl<'a> WalkResult<'a> {
     /// columnar contract).
     pub fn ints(&self, col: usize) -> Result<&[i64], Error> {
         self.column_kind(col)?;
-        let p = unsafe { ffi::yeptris_plan_result_ints(self.raw, col) };
-        if p.is_null() {
-            return Err(ErrorKind::Arg.into());
-        }
-        Ok(unsafe { slice::from_raw_parts(p, self.rows()) })
+        ffi::plan_result_ints(self.raw, col, self.rows()).ok_or(ErrorKind::Arg.into())
     }
 
     /// FLOAT columns (INT leaves cast at the C leg; plan.h).
     pub fn floats(&self, col: usize) -> Result<&[f64], Error> {
         self.column_kind(col)?;
-        let p = unsafe { ffi::yeptris_plan_result_floats(self.raw, col) };
-        if p.is_null() {
-            return Err(ErrorKind::Arg.into());
-        }
-        Ok(unsafe { slice::from_raw_parts(p, self.rows()) })
+        ffi::plan_result_floats(self.raw, col, self.rows()).ok_or(ErrorKind::Arg.into())
     }
 
     /// STR columns: RAW spans (escape sequences untouched) into the
@@ -152,17 +141,8 @@ impl<'a> WalkResult<'a> {
         if self.column_kind(col)? != PlanColumnKind::Str {
             return Err(ErrorKind::Arg.into());
         }
-        let offs = unsafe { ffi::yeptris_plan_result_str_offs(self.raw, col) };
-        let lens = unsafe { ffi::yeptris_plan_result_str_lens(self.raw, col) };
-        if offs.is_null() || lens.is_null() {
-            return Err(ErrorKind::Arg.into());
-        }
-        let (offs, lens) = unsafe {
-            (
-                slice::from_raw_parts(offs, self.rows()),
-                slice::from_raw_parts(lens, self.rows()),
-            )
-        };
+        let (offs, lens) =
+            ffi::plan_result_str_spans(self.raw, col, self.rows()).ok_or(ErrorKind::Arg)?;
         Ok(offs
             .iter()
             .zip(lens)
@@ -173,10 +153,6 @@ impl<'a> WalkResult<'a> {
     /// Per-column null markers: 1 = the row's leaf was null or
     /// missing. Length equals [`WalkResult::rows`].
     pub fn nulls(&self, col: usize) -> &[u8] {
-        let p = unsafe { ffi::yeptris_plan_result_nulls(self.raw, col) };
-        if p.is_null() || self.rows() == 0 {
-            return &[];
-        }
-        unsafe { slice::from_raw_parts(p, self.rows()) }
+        ffi::plan_result_nulls_or_empty(self.raw, col, self.rows())
     }
 }

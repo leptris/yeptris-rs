@@ -15,10 +15,10 @@ Part of the yeptris program: *the best (multiple dimensions)
 YAML/JSON parser/builder ever* — conformance, performance,
 safety/hardening, API surfaces, transport correctness, and trust,
 held simultaneously, in C, Ruby, Rust, and JS. This binding is the
-thin safe Rust surface. The event face (the engine's pull model as a
-Rust `Iterator`) and the serde bridge are in; the recorder's bulk
-drain and the lazy per-document stream are the follow-ups (the
-engine's PLAN.md, "The best-ever program").
+thin safe Rust surface. The event faces (pull, push, and the recorder's
+bulk drain) and the serde bridge are in, together with the zero-copy
+borrowed deserialization mode and the lazy per-document stream; `unsafe`
+is fenced to the one engine boundary module.
 
 == Usage
 
@@ -102,6 +102,38 @@ preserved for `Value` but rejected by non-enum typed visitors (the
 serde_yaml contract). Build with `default-features = false` for the
 zero-dependency DOM-only crate.
 
+=== borrowed serde
+
+`from_str` owns the parsed `Document` for the call, so `T` is
+`DeserializeOwned` and scalar strings come back as owned `String`s. The
+BORROWING entry ties `'de` to the document instead: `Document::deserialize`
+hands out `&'de str` / `&'de [u8]` scalars that view the engine's storage
+directly — no per-scalar `String`/`Vec` copies — and
+`Document::borrowed_value` is the zero-copy `Value` tree
+(`BorrowedValue<'de>`, which also deserializes via
+`Document::deserialize`):
+
+[source,rust]
+----
+use serde::Deserialize;
+use yeptris::Document;
+
+#[derive(Deserialize)]
+struct Name<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+}
+
+let doc = Document::parse(b"name: engine\n").unwrap();
+let n: Name<'_> = doc.deserialize().unwrap();
+assert_eq!(n.name, "engine");
+----
+
+`'de` is the DOCUMENT's borrow, not the input buffer's: quoted, escaped,
+and block scalars are unescaped into the engine's arena, and the document
+owns that arena. The strict-JSON route borrows the same way through
+`Document::parse_json` + `Document::deserialize`.
+
 === streams
 
 `parse_stream` is the multi-document face at ruby/py parity
@@ -124,8 +156,9 @@ assert_eq!(
 === events
 
 `yeptris::event::Puller` wraps the engine's pull model (events.h, the
-StAX-style cursor): one `next()` is one `yeptris_pull_next` call — no
-buffering, no allocation beyond the event view.
+StAX-style cursor): `next_event()` is one `yeptris_pull_next` call and the
+`events()` iterator rides `yeptris_pull_next_batch` (one crossing per
+batch) — no allocation beyond the event view and the batch scratch.
 
 [source,rust]
 ----
@@ -138,6 +171,53 @@ for ev in puller.events() {
     // kind(), value(), anchor(), tag(), line()/col() .. end marks
 }
 ----
+
+`Puller::next_event` is the single-step `yeptris_pull_next` cursor,
+`Puller::next_batch` the bulk one (one FFI crossing per batch, which the
+iterator itself rides), and `Puller::status` the run's verdict with its
+position.
+
+The same event stream has two more host-facing models in `yeptris::event`:
+`push` drives a callback per event inside one `yeptris_push_parse` call
+(return `false` to abort — the error carries the abort position), and
+`Recorder` is the chunked bulk drain — feed chunks (it advances as
+complete documents arrive; `last = true` flushes the trailing document),
+then read that feed's fixed-size records and one string arena. Records
+carry the resolved implicit `TagId`, the engine's typing SSOT:
+
+[source,rust]
+----
+use yeptris::event::{push, EventKind, Recorder};
+
+let mut scalars = 0;
+push(b"a: 1\n", |ev| {
+    if ev.kind() == EventKind::Scalar {
+        scalars += 1;
+    }
+    true
+})
+.unwrap();
+assert_eq!(scalars, 2);
+
+let mut rec = Recorder::new().unwrap();
+rec.feed(b"a: 1\n", true).unwrap();
+let values: Vec<_> = rec
+    .records()
+    .filter_map(|ev| ev.value_str().map(str::to_owned))
+    .collect();
+assert_eq!(values, ["a", "1"]);
+----
+
+=== safety fence
+
+`unsafe` is fenced to one module, `src/ffi/`: the hand-rolled engine
+boundary and its safe wrappers (and, for the `vendored` wasm build, the
+C allocator ABI the engine links against, `src/ffi/wasm_alloc.rs`). The
+crate root carries `#![deny(unsafe_code)]`, and `tests/forbid_unsafe.rs`
+pins that no `unsafe` token appears anywhere else — Rust's `forbid`
+level cannot be lifted in a child module (E0453), so the root's `deny`
+plus the source scan is the enforceable single-crate form of
+`#![forbid(unsafe_code)]` outside the boundary module.
 
 === json plan + tape
 

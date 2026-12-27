@@ -59,6 +59,17 @@ pub enum Number {
     F64(f64),
 }
 
+impl Document<'_> {
+    /// Read this document's first root as a BORROWED tree
+    /// ([`BorrowedValue`], yeptris-rs#229): every scalar string views
+    /// the engine's storage for `'de`, this document's borrow — the
+    /// zero-copy `Value` shape (`BorrowedValue::to_value` bridges to
+    /// the owned tree).
+    pub fn borrowed_value<'de>(&'de self) -> Result<BorrowedValue<'de>> {
+        BorrowedValue::from_document(self)
+    }
+}
+
 impl Value {
     /// Materialize a whole document (its first root). Errors on an
     /// empty stream.
@@ -150,6 +161,257 @@ impl Value {
     }
 }
 
+/// A BORROWED [`Value`] (yeptris-rs#229): the same serde_yaml-shaped
+/// data model with every scalar string a `Cow<'de, str>` view into
+/// the parsed document — zero per-scalar `String` copies. The `'de`
+/// is a borrow of the [`Document`] the value was read from (see
+/// `Document::deserialize` / `Document::borrowed_value`), never the
+/// input buffer's lifetime: the engine copies escaped/block scalar
+/// text into its arena, so the document owns the backing bytes.
+/// Containers still own their `Vec` of children (scalars are the
+/// zero-allocation path).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BorrowedValue<'de> {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(Cow<'de, str>),
+    Sequence(Vec<BorrowedValue<'de>>),
+    /// (key, value) pairs in document order; duplicate keys fold
+    /// first-position + last-value exactly like [`Mapping::insert`].
+    Mapping(Vec<(BorrowedValue<'de>, BorrowedValue<'de>)>),
+    Tagged(Box<BorrowedTagged<'de>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorrowedTagged<'de> {
+    pub tag: Cow<'de, str>,
+    pub value: BorrowedValue<'de>,
+}
+
+impl<'de> BorrowedValue<'de> {
+    /// Read a whole document (its first root) as a borrowed tree.
+    /// Errors on an empty stream, like [`Value::from_document`].
+    pub fn from_document(doc: &'de Document<'_>) -> Result<BorrowedValue<'de>> {
+        let root = doc
+            .first_root()
+            .ok_or(ErrorKind::Parse)
+            .map_err(crate::Error::from)?;
+        BorrowedValue::from_root(root)
+    }
+
+    /// Read one document root as a borrowed tree: the per-scalar
+    /// strings and tags view the document's arena.
+    pub fn from_root(root: Node<'de>) -> Result<BorrowedValue<'de>> {
+        let mut visiting = HashSet::new();
+        BorrowedValue::from_node_inner(root, &mut visiting)
+    }
+
+    fn from_node_inner(node: Node<'de>, visiting: &mut HashSet<u32>) -> Result<BorrowedValue<'de>> {
+        let tag = node.tag();
+        let tagged = |v: BorrowedValue<'de>| match tag {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(t) => BorrowedValue::Tagged(Box::new(BorrowedTagged {
+                    tag: Cow::Borrowed(t),
+                    value: v,
+                })),
+                // DOM tags are engine-validated UTF-8; unreachable in
+                // practice, degrade to the untagged value.
+                Err(_) => v,
+            },
+            None => v,
+        };
+        match node.kind() {
+            NodeKind::Scalar => Ok(tagged(scalar_to_borrowed(resolve_scalar_with(node, tag)))),
+            NodeKind::Sequence => {
+                // ONE bulk drain per container (see from_node_inner)
+                let children = node.children();
+                let mut items = Vec::with_capacity(children.len());
+                for child in children {
+                    items.push(BorrowedValue::from_node_inner(child, visiting)?);
+                }
+                Ok(tagged(BorrowedValue::Sequence(items)))
+            }
+            NodeKind::Mapping => {
+                let children = node.children();
+                let mut pairs: Vec<(BorrowedValue<'de>, BorrowedValue<'de>)> =
+                    Vec::with_capacity(children.len() / 2);
+                for pair in children.chunks(2) {
+                    if pair.len() != 2 {
+                        break; // unreachable per the engine ABI
+                    }
+                    let key = BorrowedValue::from_node_inner(pair[0], visiting)?;
+                    let value = BorrowedValue::from_node_inner(pair[1], visiting)?;
+                    if let Some(slot) = pairs.iter_mut().rev().find(|(k, _)| *k == key) {
+                        slot.1 = value;
+                    } else {
+                        pairs.push((key, value));
+                    }
+                }
+                Ok(tagged(BorrowedValue::Mapping(pairs)))
+            }
+            NodeKind::Alias => {
+                let target = node
+                    .alias_target()
+                    .ok_or(ErrorKind::Parse)
+                    .map_err(crate::Error::from)?;
+                let id = target.id();
+                if !visiting.insert(id) {
+                    return Err(ErrorKind::Parse.into());
+                }
+                let v = BorrowedValue::from_node_inner(target, visiting);
+                visiting.remove(&id);
+                Ok(v?)
+            }
+        }
+    }
+
+    /// Copy into an owned [`Value`] (the equivalence bridge the tests
+    /// sweep the corpus through).
+    pub fn to_value(&self) -> Value {
+        match self {
+            BorrowedValue::Null => Value::Null,
+            BorrowedValue::Bool(b) => Value::Bool(*b),
+            BorrowedValue::Number(n) => Value::Number(*n),
+            BorrowedValue::String(s) => Value::String(s.as_ref().to_owned()),
+            BorrowedValue::Sequence(items) => {
+                Value::Sequence(items.iter().map(BorrowedValue::to_value).collect())
+            }
+            BorrowedValue::Mapping(pairs) => Value::Mapping(Mapping(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_value(), v.to_value()))
+                    .collect(),
+            )),
+            BorrowedValue::Tagged(t) => Value::Tagged(Box::new(Tagged {
+                tag: t.tag.as_ref().to_owned(),
+                value: t.value.to_value(),
+            })),
+        }
+    }
+
+    /// The string scalar's borrowed text.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            BorrowedValue::String(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// The string scalar's borrowed bytes.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.as_str().map(str::as_bytes)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BorrowedValue<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct BorrowedVisitor;
+        impl<'de> serde::de::Visitor<'de> for BorrowedVisitor {
+            type Value = BorrowedValue<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any YAML value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                v: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Bool(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Number(Number::I64(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Number(Number::U64(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Number(Number::F64(v)))
+            }
+            // the borrowed path: the scalar views the document
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::String(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::String(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::String(Cow::Owned(v)))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedValue::Null)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(v) = seq.next_element()? {
+                    items.push(v);
+                }
+                Ok(BorrowedValue::Sequence(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut pairs: Vec<(BorrowedValue<'de>, BorrowedValue<'de>)> = Vec::new();
+                while let Some((k, v)) = map.next_entry()? {
+                    if let Some(slot) = pairs.iter_mut().rev().find(|(ek, _)| *ek == k) {
+                        slot.1 = v;
+                    } else {
+                        pairs.push((k, v));
+                    }
+                }
+                Ok(BorrowedValue::Mapping(pairs))
+            }
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                use serde::de::VariantAccess as _;
+                let (tag, variant): (Cow<'de, str>, _) = data.variant()?;
+                let value: BorrowedValue<'de> = variant.newtype_variant()?;
+                Ok(BorrowedValue::Tagged(Box::new(BorrowedTagged {
+                    tag,
+                    value,
+                })))
+            }
+        }
+        deserializer.deserialize_any(BorrowedVisitor)
+    }
+}
+
+fn scalar_to_borrowed(s: ScalarVal<'_>) -> BorrowedValue<'_> {
+    match s {
+        ScalarVal::Null => BorrowedValue::Null,
+        ScalarVal::Bool(b) => BorrowedValue::Bool(b),
+        ScalarVal::Int(v) => BorrowedValue::Number(Number::I64(v)),
+        ScalarVal::Uint(v) => BorrowedValue::Number(Number::U64(v)),
+        ScalarVal::Float(v) => BorrowedValue::Number(Number::F64(v)),
+        ScalarVal::Str(s) => BorrowedValue::String(s),
+    }
+}
+
 /// The resolved shape of one scalar, borrowing the document where the
 /// content is valid UTF-8. The SSOT for scalar typing: the owned
 /// [`Value`] walk (SSOT consumer: `from_node_inner`) and the Node
@@ -185,7 +447,15 @@ pub(crate) fn resolve_scalar_with<'a>(node: Node<'a>, tag: Option<&'a [u8]>) -> 
     if !str_tagged && (style == Style::Plain || style == Style::Any) {
         resolve_plain_ref(bytes)
     } else {
-        ScalarVal::Str(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()))
+        // every scalar holds its bytes in the document (arena or
+        // input buffer) for the node's lifetime: valid UTF-8 stays a
+        // BORROW (zero-copy, yeptris-rs#229) — only an ill-formed
+        // span (never engine-parsed input; a lossy host-built edge)
+        // takes the owned replacement string
+        match std::str::from_utf8(bytes) {
+            Ok(s) => ScalarVal::Str(Cow::Borrowed(s)),
+            Err(_) => ScalarVal::Str(Cow::Owned(String::from_utf8_lossy(bytes).into_owned())),
+        }
     }
 }
 
@@ -337,13 +607,7 @@ impl fmt::Display for Number {
 /// ([`crate::event::Puller`] drives the same engine event-at-a-time).
 pub fn parse_stream(input: &[u8]) -> Result<Vec<Value>> {
     let mut status = ffi::YEPTRIS_OK;
-    let raw = unsafe {
-        ffi::yeptris_parse(
-            input.as_ptr() as *const std::os::raw::c_char,
-            input.len(),
-            &mut status,
-        )
-    };
+    let raw = ffi::parse(input, &mut status);
     if raw.is_null() {
         if status == ffi::YEPTRIS_OK {
             return Ok(Vec::new()); // the engine's empty-stream verdict
@@ -403,13 +667,7 @@ impl fmt::Display for StreamDocError {
 /// [`ErrorKind::Unsupported`] — a link-time failure otherwise (the
 /// symbols are unresolved), which is why this is a runtime check.
 pub fn each_document(input: &[u8]) -> EachDocument<'_> {
-    let raw = unsafe {
-        ffi::yeptris_stream_iter_new(
-            input.as_ptr() as *const std::os::raw::c_char,
-            input.len(),
-            std::ptr::null(),
-        )
-    };
+    let raw = ffi::stream_iter_new(input);
     EachDocument {
         raw,
         input,
@@ -419,7 +677,7 @@ pub fn each_document(input: &[u8]) -> EachDocument<'_> {
 
 /// The lazy iterator [`each_document`] returns (see its contract).
 pub struct EachDocument<'a> {
-    raw: *mut std::os::raw::c_void,
+    raw: ffi::YeptrisStreamIter,
     input: &'a [u8],
     done: bool,
 }
@@ -427,7 +685,7 @@ pub struct EachDocument<'a> {
 impl Drop for EachDocument<'_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { ffi::yeptris_stream_iter_free(self.raw) };
+            ffi::stream_iter_free(self.raw);
         }
     }
 }
@@ -445,7 +703,7 @@ impl Iterator for EachDocument<'_> {
         // on the next marker), so this body never spins
         let mut doc: ffi::YeptrisDocument = std::ptr::null_mut();
         let mut index: usize = 0;
-        let st = unsafe { ffi::yeptris_stream_iter_next(self.raw, &mut doc, &mut index) };
+        let st = ffi::stream_iter_next(self.raw, &mut doc, &mut index);
         {
             if st == ffi::YEPTRIS_OK {
                 if doc.is_null() {
@@ -496,12 +754,8 @@ impl Iterator for EachDocument<'_> {
 
 impl EachDocument<'_> {
     fn status(&self) -> (u32, u32) {
-        let mut line: u32 = 0;
-        let mut col: u32 = 0;
-        unsafe {
-            ffi::yeptris_stream_iter_status(self.raw, &mut line, &mut col);
-        }
-        (line, col)
+        let at = ffi::stream_iter_status(self.raw);
+        (at.line, at.col)
     }
 }
 
