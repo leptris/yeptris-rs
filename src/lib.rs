@@ -48,6 +48,11 @@ mod value;
 /// drain — events.h's three host-facing models over one engine.
 pub mod event;
 
+/// The schema-validation face: a compiled JSON Schema
+/// (draft 2020-12 subset) validated against instance documents —
+/// validate.h's compile-once/validate-many handle.
+pub mod schema;
+
 use std::fmt;
 use std::marker::PhantomData;
 

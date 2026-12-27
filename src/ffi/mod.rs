@@ -303,6 +303,90 @@ pub const YEPTRIS_SCHEMA_11_COMPAT: YeptrisSchema = 1;
 pub const YEPTRIS_SCHEMA_12_JSON: YeptrisSchema = 2;
 pub const YEPTRIS_SCHEMA_12_FULL: YeptrisSchema = 3;
 
+/* validate.h — the compiled JSON-schema face (yeptris-rs#231). The
+ * compiled handle is C's `yeptris_schema` (opaque; named apart from
+ * the resolve.h family enum `YeptrisSchema` above). */
+
+/// The compiled JSON-schema handle (validate.h `yeptris_schema`).
+pub type YeptrisCompiledSchema = *mut c_void;
+/// The diagnostics report (validate.h `yeptris_validate_report`).
+pub type YeptrisValidateReport = *mut c_void;
+
+/* YeptrisDiagCode (validate.h), appending only — bindings hard-code
+ * the values (the report's code rail). */
+pub const YEPTRIS_DIAG_NONE: u32 = 0;
+pub const YEPTRIS_DIAG_TAG_MISMATCH: u32 = 1;
+pub const YEPTRIS_DIAG_KEY_NOT_STRING: u32 = 2;
+pub const YEPTRIS_DIAG_NON_JSON_TYPE: u32 = 3;
+pub const YEPTRIS_DIAG_DUPLICATE_KEY: u32 = 4;
+pub const YEPTRIS_DIAG_TYPE: u32 = 5;
+pub const YEPTRIS_DIAG_REQUIRED: u32 = 6;
+pub const YEPTRIS_DIAG_ENUM: u32 = 7;
+pub const YEPTRIS_DIAG_CONST: u32 = 8;
+pub const YEPTRIS_DIAG_PATTERN: u32 = 9;
+pub const YEPTRIS_DIAG_MINIMUM: u32 = 10;
+pub const YEPTRIS_DIAG_MAXIMUM: u32 = 11;
+pub const YEPTRIS_DIAG_EXCLUSIVE_MINIMUM: u32 = 12;
+pub const YEPTRIS_DIAG_EXCLUSIVE_MAXIMUM: u32 = 13;
+pub const YEPTRIS_DIAG_MIN_LENGTH: u32 = 14;
+pub const YEPTRIS_DIAG_MAX_LENGTH: u32 = 15;
+pub const YEPTRIS_DIAG_MIN_ITEMS: u32 = 16;
+pub const YEPTRIS_DIAG_MAX_ITEMS: u32 = 17;
+pub const YEPTRIS_DIAG_UNIQUE_ITEMS: u32 = 18;
+pub const YEPTRIS_DIAG_ADDITIONAL_PROPERTY: u32 = 19;
+pub const YEPTRIS_DIAG_ANY_OF: u32 = 20;
+pub const YEPTRIS_DIAG_ONE_OF: u32 = 21;
+pub const YEPTRIS_DIAG_NOT: u32 = 22;
+pub const YEPTRIS_DIAG_REF: u32 = 23;
+pub const YEPTRIS_DIAG_FALSE_SCHEMA: u32 = 24;
+pub const YEPTRIS_DIAG_DEPTH: u32 = 25;
+pub const YEPTRIS_DIAG_LIMIT: u32 = 26;
+pub const YEPTRIS_DIAG_MULTIPLE_OF: u32 = 27;
+pub const YEPTRIS_DIAG_MIN_PROPERTIES: u32 = 28;
+pub const YEPTRIS_DIAG_MAX_PROPERTIES: u32 = 29;
+pub const YEPTRIS_DIAG_CONTAINS: u32 = 30;
+pub const YEPTRIS_DIAG_MIN_CONTAINS: u32 = 31;
+pub const YEPTRIS_DIAG_MAX_CONTAINS: u32 = 32;
+pub const YEPTRIS_DIAG_DEPENDENT_REQUIRED: u32 = 33;
+pub const YEPTRIS_DIAG_UNEVALUATED_PROPERTY: u32 = 34;
+pub const YEPTRIS_DIAG_UNEVALUATED_ITEM: u32 = 35;
+
+/* The diagnostic text slots (validate.h): bounded, always
+ * NUL-terminated (over-long text truncates). */
+pub const YEPTRIS_DIAG_PATH_MAX: usize = 256;
+pub const YEPTRIS_DIAG_DETAIL_MAX: usize = 128;
+
+/* yeptris_diagnostic (validate.h): ABI-pinned (the header's CT_ASSERT
+ * is 16 + 256 + 128 = 400 bytes). */
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YeptrisDiagnostic {
+    pub code: u32,
+    pub line: u32,
+    pub col: u32,
+    pub offset: u32,
+    pub path: [c_char; YEPTRIS_DIAG_PATH_MAX],
+    pub detail: [c_char; YEPTRIS_DIAG_DETAIL_MAX],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<YeptrisDiagnostic>()
+        == 16 + YEPTRIS_DIAG_PATH_MAX + YEPTRIS_DIAG_DETAIL_MAX
+);
+
+/// The compiled-schema handle with the engine's thread law asserted:
+/// the handle is immutable after compile (the pattern programs are
+/// built at compile time; `yeptris_schema_validate` is a pure reader
+/// with a per-call caller-owned report), so read-only sharing across
+/// threads is safe (validate.h). The newtype keeps the `unsafe impl`
+/// inside this audited boundary module — the crate root's
+/// `deny(unsafe_code)` leaves no other place for it.
+#[derive(Clone, Copy)]
+pub(crate) struct SchemaHandle(pub YeptrisCompiledSchema);
+// SAFETY: validate.h's thread law (see the type docs).
+unsafe impl Send for SchemaHandle {}
+unsafe impl Sync for SchemaHandle {}
+
 /// A status with the 1-based position the failure carried (0/0 when
 /// the failure has none) — the events faces' status accessor shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,6 +622,21 @@ extern "C" {
     ) -> YeptrisPlanResult;
     fn yeptris_plan_result_str_offs(r: YeptrisPlanResult, col: usize) -> *const u32;
     fn yeptris_plan_result_str_lens(r: YeptrisPlanResult, col: usize) -> *const u32;
+
+    /* validate.h — the compiled JSON-schema face (yeptris-rs#231) */
+    fn yeptris_schema_compile(bytes: *const c_char, n: usize) -> YeptrisCompiledSchema;
+    fn yeptris_schema_validate(
+        s: YeptrisCompiledSchema,
+        buf: *const c_char,
+        len: usize,
+        out: *mut YeptrisValidateReport,
+    ) -> YeptrisStatus;
+    fn yeptris_schema_free(s: YeptrisCompiledSchema);
+    /* `const yeptris_validate_report*` — the struct pointer itself
+     * (the alias above is already the pointer), not a pointer to it. */
+    fn yeptris_validate_report_count(report: *const c_void) -> usize;
+    fn yeptris_validate_report_at(report: *const c_void, index: usize) -> *const YeptrisDiagnostic;
+    fn yeptris_validate_report_free(report: YeptrisValidateReport);
 
     /* memory */
     fn yeptris_free(p: *mut c_void);
@@ -1293,6 +1392,122 @@ pub(crate) fn recorder_status(rec: YeptrisRecorder) -> StatusAt {
 pub(crate) fn recorder_free(rec: YeptrisRecorder) {
     // SAFETY: the owner's Drop frees its own handle once.
     unsafe { yeptris_recorder_free(rec) }
+}
+
+/* ---- validate.h ---- */
+
+/// Snapshot the engine's thread-global error message with its 1-based
+/// position folded in (the `Error::from_status` rendering). The schema
+/// compile's ONLY failure channel: `yeptris_schema_compile` returns
+/// NULL with no status (validate.h).
+pub(crate) fn last_error_message() -> String {
+    let mut line: u32 = 0;
+    let mut col: u32 = 0;
+    match last_error(&mut line, &mut col) {
+        Some(text) if line != 0 => format!("{} (line {}, column {})", text, line, col),
+        Some(text) => text,
+        None => "schema compile failed".to_string(),
+    }
+}
+
+/// `yeptris_schema_compile`: parse the schema once and retain it
+/// (bytes copied, DOM and compiled patterns owned); NULL on failure
+/// (the reason is on the error channel — snapshot it immediately).
+pub(crate) fn schema_compile(bytes: &[u8]) -> Option<SchemaHandle> {
+    // SAFETY: `bytes` is live for the call; the engine copies what it
+    // retains (the compile contract in validate.h).
+    let raw = unsafe { yeptris_schema_compile(bytes.as_ptr() as *const c_char, bytes.len()) };
+    if raw.is_null() {
+        None
+    } else {
+        Some(SchemaHandle(raw))
+    }
+}
+
+/// `yeptris_schema_free`: release the compiled handle and everything
+/// it owns in one call (NULL is a no-op).
+pub(crate) fn schema_free(s: SchemaHandle) {
+    // SAFETY: the owner's Drop frees its own handle once.
+    unsafe { yeptris_schema_free(s.0) }
+}
+
+/// A diagnostic decoded from the report: the fixed C slots copied out
+/// as owned `String`s while the report is still alive.
+pub(crate) struct DiagnosticView {
+    pub code: u32,
+    pub line: u32,
+    pub col: u32,
+    pub offset: u32,
+    pub path: String,
+    pub detail: String,
+}
+
+/// `yeptris_schema_validate`: validate one instance stream against the
+/// compiled schema; the whole report is drained into owned values and
+/// freed here, exactly once, on every path. Returns the engine status
+/// (OK valid, ERROR_SCHEMA invalid-report, anything else a failure
+/// with an empty report).
+pub(crate) fn schema_validate(
+    schema: SchemaHandle,
+    input: &[u8],
+) -> (YeptrisStatus, Vec<DiagnosticView>) {
+    let mut report: YeptrisValidateReport = std::ptr::null_mut();
+    // SAFETY: `schema` is a live handle owned by the caller; `input` is
+    // live for the call; the engine writes `report` on success (it
+    // stays NULL on a parse-class failure).
+    let status = unsafe {
+        yeptris_schema_validate(
+            schema.0,
+            input.as_ptr() as *const c_char,
+            input.len(),
+            &mut report,
+        )
+    };
+    let diags = drain_report(report);
+    if !report.is_null() {
+        // SAFETY: the report is the caller-owned one the engine just
+        // returned; every diagnostic was copied out before the free.
+        unsafe { yeptris_validate_report_free(report) };
+    }
+    (status, diags)
+}
+
+/// `yeptris_validate_report_count` + `_at`: the diagnostics as owned
+/// values, copied out while the report is alive.
+fn drain_report(report: YeptrisValidateReport) -> Vec<DiagnosticView> {
+    if report.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `report` is the live report the engine just returned.
+    let count = unsafe { yeptris_validate_report_count(report) };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: index < count; the diagnostic is borrowed from the
+        // report and valid until the free in the caller.
+        let d = unsafe { yeptris_validate_report_at(report, i) };
+        if d.is_null() {
+            continue;
+        }
+        // SAFETY: non-NULL diagnostic borrowed from the live report.
+        let d = unsafe { &*d };
+        out.push(DiagnosticView {
+            code: d.code,
+            line: d.line,
+            col: d.col,
+            offset: d.offset,
+            path: slot_string(&d.path),
+            detail: slot_string(&d.detail),
+        });
+    }
+    out
+}
+
+/// A bounded C text slot (always NUL-terminated within its capacity)
+/// as an owned `String`.
+fn slot_string(slot: &[c_char]) -> String {
+    let len = slot.iter().position(|&c| c == 0).unwrap_or(slot.len());
+    let bytes: Vec<u8> = slot[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The Rust half of the FFI boundary under wasm32-unknown-unknown: the

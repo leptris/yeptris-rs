@@ -278,6 +278,47 @@ assert_eq!(json::serialize_with(&v, &padded).unwrap(), "{\"k\": [1, 2]}\n");
 `Document::serialize_json_with`; `json::to_string_with` is the serde
 form.
 
+=== schema validation
+
+The engine's compiled JSON Schema face (draft 2020-12 practical subset,
+validate.h) at C/Ruby/Python/JS parity: `schema::Schema` compiles a
+schema ONCE — its DOM and compiled pattern programs retained behind one
+handle, freed on drop — and validates many instance streams, YAML or
+JSON. Diagnostics enumerate every miss as a typed `Violation`: the
+instance JSON-pointer `path`, the keyword location `schema_path`
+(`/type`, `/required`, ... — the engine's own code-derived keyword
+location), the engine's bounded `message`, plus `code`, `keyword`,
+`line`, `col`, and `offset`. An empty vec is valid; an instance that
+does not parse is an `Error`, never a violation. Unknown keywords are
+ignored, per 2020-12.
+
+[source,rust]
+----
+use yeptris::schema::Schema;
+
+let schema = Schema::compile(
+    r#"{"type":"object","required":["name"],
+        "properties":{"name":{"type":"string","minLength":1}}}"#,
+)
+.unwrap();
+assert!(schema.is_valid("name: ok\n"));
+
+let bad = schema.validate(b"name: ''\n").unwrap();
+assert_eq!(bad[0].path, "/name");
+assert_eq!(bad[0].schema_path, "/minLength");
+assert_eq!(bad[0].keyword, "minLength");
+
+let doc = yeptris::Document::parse(b"name: ''\n").unwrap();
+assert_eq!(schema.validate_doc(&doc).unwrap().len(), 1);
+----
+
+`validate_doc` validates an already-parsed `Document`; the engine's
+compiled face at v0.6.120 is bytes-only, so it serializes the document
+to the engine's canonical YAML and validates those bytes — the same
+verdicts as `validate` on the original input, with positions naming the
+canonical spelling. A `Schema` is immutable after compile and shares
+across threads.
+
 == Mapping to the C engine
 
 The crate is a binding, not a reimplementation. Rust types map onto the
