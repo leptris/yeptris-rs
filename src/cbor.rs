@@ -2,8 +2,6 @@
 //! `yeptris_cbor_decode` / `yeptris_cbor_encode`, over the same
 //! document model as the YAML and JSON faces.
 
-use std::ffi::c_void;
-
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -22,9 +20,7 @@ impl<'a> Document<'a> {
     /// pointed into it: use-after-free on every later string read.
     pub fn parse_cbor(input: &'a [u8]) -> Result<Document<'a>> {
         let mut status: ffi::YeptrisStatus = ffi::YEPTRIS_OK;
-        let raw = unsafe {
-            ffi::yeptris_cbor_decode(input.as_ptr() as *const c_void, input.len(), 0, &mut status)
-        };
+        let raw = ffi::parse_cbor(input, &mut status);
         if raw.is_null() {
             return Err(Error::from_status(status));
         }
@@ -42,14 +38,7 @@ impl<'a> Document<'a> {
     /// and surfaces NULL) — not an allocation failure, so it maps to
     /// [`ErrorKind::NotRepresentable`], never [`ErrorKind::Memory`].
     pub fn serialize_cbor(&self) -> Result<Vec<u8>> {
-        let mut len: usize = 0;
-        let raw = unsafe { ffi::yeptris_cbor_encode(self.raw, 0, &mut len) };
-        if raw.is_null() {
-            return Err(Error::not_representable("CBOR"));
-        }
-        let out = unsafe { std::slice::from_raw_parts(raw as *const u8, len) }.to_vec();
-        unsafe { ffi::yeptris_free(raw) };
-        Ok(out)
+        ffi::cbor_encode(self.raw).ok_or_else(|| Error::not_representable("CBOR"))
     }
 }
 

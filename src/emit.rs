@@ -15,15 +15,7 @@ pub(crate) fn build_document(value: &Value) -> Result<Document<'static>> {
     let mut b = Builder::default();
     b.push(value)?;
     let doc = Document::new()?;
-    let status = unsafe {
-        ffi::yeptris_document_build(
-            doc.raw(),
-            b.entries.as_ptr(),
-            b.entries.len(),
-            b.blob.as_ptr() as *const std::os::raw::c_char,
-            b.blob.len(),
-        )
-    };
+    let status = ffi::document_build(doc.raw(), &b.entries, &b.blob);
     if status != ffi::YEPTRIS_OK {
         return Err(Error::from_status(status));
     }

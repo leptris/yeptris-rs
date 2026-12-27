@@ -13,17 +13,24 @@
 //!
 //! The C library is resolved at link time: set `YEPTRIS_LIB_PATH`
 //! (see `build.rs`) or install libyeptris on the library path.
+//!
+//! # Safety fence (yeptris-rs#229)
+//!
+//! `unsafe` lives in exactly one place — the `src/ffi/` module (the
+//! audited engine boundary; its private `wasm_alloc` child is the Rust
+//! side of the same boundary). The crate root denies it everywhere
+//! else. Rust's `forbid` level cannot be lifted inside the crate
+//! (E0453), so the root carries `deny` and `tests/forbid_unsafe.rs`
+//! pins the fence by scanning the sources: the two together are the
+//! single-crate form of `#![forbid(unsafe_code)]` outside the boundary
+//! module.
+
+#![deny(unsafe_code)]
 
 mod ffi;
 
 mod emit_options;
 pub use emit_options::{EmitOptions, LineWidth};
-
-#[cfg(all(
-    feature = "vendored",
-    any(test, all(target_arch = "wasm32", target_os = "unknown"))
-))]
-mod wasm_runtime;
 
 #[cfg(feature = "serde")]
 mod de;
@@ -37,11 +44,10 @@ mod ser;
 mod value;
 
 /// The event face: an `Iterator` over the engine's pull model
-/// (StAX-style — one `next()` is one FFI call, event strings are
-/// views valid until the next call).
+/// (StAX-style), the push (callback) model, and the recorder's bulk
+/// drain — events.h's three host-facing models over one engine.
 pub mod event;
 
-use std::ffi::{c_char, CStr};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -53,7 +59,8 @@ pub use emit::{to_string, to_string_with};
 pub use ser::{to_value, ToValueError};
 #[cfg(feature = "serde")]
 pub use value::{
-    each_document, parse_stream, EachDocument, Mapping, Number, StreamDocError, Tagged, Value,
+    each_document, parse_stream, BorrowedTagged, BorrowedValue, EachDocument, Mapping, Number,
+    StreamDocError, Tagged, Value,
 };
 
 /// The failure KIND surfaced by every fallible binding call.
@@ -123,21 +130,13 @@ impl Error {
     fn from_status(status: i32) -> Error {
         let mut line: u32 = 0;
         let mut col: u32 = 0;
-        let msg = unsafe { ffi::yeptris_last_error(&mut line, &mut col) };
-        let text = if msg.is_null() {
-            None
-        } else {
-            let text = unsafe { CStr::from_ptr(msg) }
-                .to_string_lossy()
-                .into_owned();
-            if text.is_empty() {
-                None
-            } else if line != 0 {
-                Some(format!("{} (line {}, column {})", text, line, col))
+        let text = ffi::last_error(&mut line, &mut col).map(|text| {
+            if line != 0 {
+                format!("{} (line {}, column {})", text, line, col)
             } else {
-                Some(text)
+                text
             }
-        };
+        });
         let kind = match status {
             ffi::YEPTRIS_ERROR_PARSE => ErrorKind::Parse,
             ffi::YEPTRIS_ERROR_MEMORY => ErrorKind::Memory,
@@ -181,14 +180,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The engine version string (`yeptris_version()`).
 pub fn version() -> &'static str {
-    unsafe {
-        let v = ffi::yeptris_version();
-        if v.is_null() {
-            ""
-        } else {
-            CStr::from_ptr(v).to_str().unwrap_or("")
-        }
-    }
+    ffi::version()
 }
 
 /// The engine revision the vendored snapshot was cut from, as recorded
@@ -220,7 +212,7 @@ impl Document<'static> {
     /// An empty document for the dump lane ([`to_string`] builds into
     /// one and serializes it through the engine emitter).
     pub fn new() -> Result<Document<'static>> {
-        let raw = unsafe { ffi::yeptris_document_new() };
+        let raw = ffi::document_new();
         if raw.is_null() {
             return Err(ErrorKind::Memory.into());
         }
@@ -252,9 +244,7 @@ impl Document<'_> {
     /// lives.
     pub fn parse<'a>(input: &'a [u8]) -> Result<Document<'a>> {
         let mut status: ffi::YeptrisStatus = ffi::YEPTRIS_OK;
-        let raw = unsafe {
-            ffi::yeptris_parse(input.as_ptr() as *const c_char, input.len(), &mut status)
-        };
+        let raw = ffi::parse(input, &mut status);
         if raw.is_null() {
             return Err(Error::from_status(status));
         }
@@ -266,20 +256,16 @@ impl Document<'_> {
 
     /// Number of documents in the parsed stream.
     pub fn document_count(&self) -> usize {
-        unsafe { ffi::yeptris_document_count(self.raw) }
+        ffi::document_count(self.raw)
     }
 
     /// Root node of document `index` (0-based).
     pub fn root(&self, index: usize) -> Option<Node<'_>> {
-        let raw = unsafe { ffi::yeptris_document_root(self.raw, index) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Node {
-                raw,
-                _doc: PhantomData,
-            })
-        }
+        let raw = ffi::document_root(self.raw, index)?;
+        Some(Node {
+            raw,
+            _doc: PhantomData,
+        })
     }
 
     /// Root node of the first document.
@@ -298,14 +284,7 @@ impl Document<'_> {
     /// maps to [`ErrorKind::NotRepresentable`], never
     /// [`ErrorKind::Memory`].
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let mut len: usize = 0;
-        let raw = unsafe { ffi::yeptris_serialize(self.raw, &mut len) };
-        if raw.is_null() {
-            return Err(Error::not_representable("YAML"));
-        }
-        let out = unsafe { std::slice::from_raw_parts(raw as *const u8, len) }.to_vec();
-        unsafe { ffi::yeptris_free(raw as *mut core::ffi::c_void) };
-        Ok(out)
+        ffi::serialize(self.raw).ok_or_else(|| Error::not_representable("YAML"))
     }
 
     /// Serialize to an owned UTF-8 string.
@@ -324,14 +303,7 @@ impl Document<'_> {
     /// in [`Document::serialize`].
     pub fn serialize_with(&self, options: &EmitOptions) -> Result<Vec<u8>> {
         let opts = options.ffi()?;
-        let mut len: usize = 0;
-        let raw = unsafe { ffi::yeptris_serialize_ex(self.raw, &opts, &mut len) };
-        if raw.is_null() {
-            return Err(Error::not_representable("YAML"));
-        }
-        let out = unsafe { std::slice::from_raw_parts(raw as *const u8, len) }.to_vec();
-        unsafe { ffi::yeptris_free(raw as *mut core::ffi::c_void) };
-        Ok(out)
+        ffi::serialize_ex(self.raw, &opts).ok_or_else(|| Error::not_representable("YAML"))
     }
 
     /// [`Document::serialize_with`] to an owned UTF-8 string.
@@ -343,7 +315,7 @@ impl Document<'_> {
 
 impl Drop for Document<'_> {
     fn drop(&mut self) {
-        unsafe { ffi::yeptris_document_free(self.raw) };
+        ffi::document_free(self.raw);
     }
 }
 
@@ -398,17 +370,9 @@ pub struct Node<'doc> {
 }
 
 impl<'doc> Node<'doc> {
-    fn view(&self, ptr: *const c_char, len: usize) -> Option<&'doc [u8]> {
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
-        }
-    }
-
     /// The node's kind.
     pub fn kind(&self) -> NodeKind {
-        match unsafe { ffi::yeptris_node_kind(self.raw) } {
+        match ffi::node_kind(self.raw) {
             ffi::YEPTRIS_NODE_SEQUENCE => NodeKind::Sequence,
             ffi::YEPTRIS_NODE_MAPPING => NodeKind::Mapping,
             ffi::YEPTRIS_NODE_ALIAS => NodeKind::Alias,
@@ -419,7 +383,7 @@ impl<'doc> Node<'doc> {
     /// Stable identity within the document (equality only — not an
     /// index into any structure).
     pub fn id(&self) -> u32 {
-        unsafe { ffi::yeptris_node_id(self.raw) }
+        ffi::node_id(self.raw)
     }
 
     /// Scalar content or alias name, as raw bytes. `None` for
@@ -430,12 +394,8 @@ impl<'doc> Node<'doc> {
             NodeKind::Sequence | NodeKind::Mapping => return None,
             _ => {}
         }
-        let mut len: usize = 0;
-        let ptr = unsafe { ffi::yeptris_node_value(self.raw, &mut len) };
-        if ptr.is_null() {
-            return Some(&[]);
-        }
-        self.view(ptr, len)
+        // the engine's NULL empty-scalar slot reads as the empty slice
+        Some(ffi::node_value(self.raw).unwrap_or(&[]))
     }
 
     /// Scalar content or alias name as UTF-8. `None` for collections.
@@ -445,52 +405,40 @@ impl<'doc> Node<'doc> {
 
     /// The scalar's recorded presentation style.
     pub fn style(&self) -> Style {
-        Style::from_raw(unsafe { ffi::yeptris_node_style(self.raw) })
+        Style::from_raw(ffi::node_style(self.raw))
     }
 
     /// The node's tag, when one was present.
     pub fn tag(&self) -> Option<&'doc [u8]> {
-        let mut len: usize = 0;
-        let ptr = unsafe { ffi::yeptris_node_tag(self.raw, &mut len) };
-        self.view(ptr, len)
+        ffi::node_tag(self.raw)
     }
 
     /// The node's anchor, when one was present.
     pub fn anchor(&self) -> Option<&'doc [u8]> {
-        let mut len: usize = 0;
-        let ptr = unsafe { ffi::yeptris_node_anchor(self.raw, &mut len) };
-        self.view(ptr, len)
+        ffi::node_anchor(self.raw)
     }
 
     /// The node this alias resolves to, if it resolved.
     pub fn alias_target(&self) -> Option<Node<'doc>> {
-        let raw = unsafe { ffi::yeptris_node_alias_target(self.raw) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Node {
-                raw,
-                _doc: PhantomData,
-            })
-        }
+        let raw = ffi::node_alias_target(self.raw)?;
+        Some(Node {
+            raw,
+            _doc: PhantomData,
+        })
     }
 
     /// Number of items in a sequence.
     pub fn seq_count(&self) -> usize {
-        unsafe { ffi::yeptris_node_seq_count(self.raw) }
+        ffi::node_seq_count(self.raw)
     }
 
     /// Item `index` of a sequence.
     pub fn seq_at(&self, index: usize) -> Option<Node<'doc>> {
-        let raw = unsafe { ffi::yeptris_node_seq_at(self.raw, index) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Node {
-                raw,
-                _doc: PhantomData,
-            })
-        }
+        let raw = ffi::node_seq_at(self.raw, index)?;
+        Some(Node {
+            raw,
+            _doc: PhantomData,
+        })
     }
 
     /// Iterate a sequence's items.
@@ -504,32 +452,21 @@ impl<'doc> Node<'doc> {
 
     /// Number of entries in a mapping.
     pub fn map_count(&self) -> usize {
-        unsafe { ffi::yeptris_node_map_count(self.raw) }
+        ffi::node_map_count(self.raw)
     }
 
     /// Value for string key `key` in a mapping.
     pub fn get(&self, key: &str) -> Option<Node<'doc>> {
-        let raw = unsafe {
-            ffi::yeptris_node_map_get(self.raw, key.as_ptr() as *const c_char, key.len())
-        };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Node {
-                raw,
-                _doc: PhantomData,
-            })
-        }
+        let raw = ffi::node_map_get(self.raw, key)?;
+        Some(Node {
+            raw,
+            _doc: PhantomData,
+        })
     }
 
     /// Key/value pair `index` of a mapping.
     pub fn map_at(&self, index: usize) -> Option<(Node<'doc>, Node<'doc>)> {
-        let mut key: ffi::YeptrisNode = std::ptr::null_mut();
-        let mut value: ffi::YeptrisNode = std::ptr::null_mut();
-        let ok = unsafe { ffi::yeptris_node_map_at(self.raw, index, &mut key, &mut value) };
-        if ok != 0 || key.is_null() || value.is_null() {
-            return None;
-        }
+        let (key, value) = ffi::node_map_at(self.raw, index)?;
         Some((
             Node {
                 raw: key,
@@ -567,11 +504,7 @@ impl<'doc> Node<'doc> {
         if count == 0 {
             return Vec::new();
         }
-        let mut raws: Vec<ffi::YeptrisNode> = Vec::with_capacity(count);
-        let filled = unsafe { ffi::yeptris_node_children(self.raw, raws.as_mut_ptr(), count) };
-        // `filled` cannot exceed `count` (both come from the same
-        // dnode); the guard only keeps set_len honest
-        unsafe { raws.set_len(filled.min(count)) };
+        let raws = ffi::node_children(self.raw, count);
         raws.into_iter()
             .map(|raw| Node {
                 raw,
@@ -675,7 +608,7 @@ pub mod plan {
 
     impl Drop for Plan {
         fn drop(&mut self) {
-            unsafe { ffi::yeptris_plan_free(self.raw) };
+            ffi::plan_free(self.raw);
         }
     }
 
@@ -683,22 +616,12 @@ pub mod plan {
         /// Compile from a strict-JSON spec document.
         pub fn compile(spec: &str) -> Result<Plan, Error> {
             let mut st = ffi::YEPTRIS_OK;
-            let raw = unsafe {
-                ffi::yeptris_plan_compile(
-                    spec.as_ptr() as *const std::os::raw::c_char,
-                    spec.len(),
-                    &mut st,
-                )
-            };
-            if raw.is_null() {
-                Err(Error::from_status(st))
-            } else {
-                Ok(Plan { raw })
-            }
+            let raw = ffi::plan_compile(spec, &mut st).ok_or_else(|| Error::from_status(st))?;
+            Ok(Plan { raw })
         }
 
         pub fn column_count(&self) -> usize {
-            unsafe { ffi::yeptris_plan_column_count(self.raw) }
+            ffi::plan_column_count(self.raw)
         }
 
         /// The raw handle (crate-internal): the json face's tape leg
@@ -757,17 +680,17 @@ pub mod plan {
 
     impl Drop for PlanColumns<'_> {
         fn drop(&mut self) {
-            unsafe { ffi::yeptris_plan_result_free(self.raw) };
+            ffi::plan_result_free(self.raw);
         }
     }
 
     impl PlanColumns<'_> {
         pub fn rows(&self) -> usize {
-            unsafe { ffi::yeptris_plan_result_rows(self.raw) }
+            ffi::plan_result_rows(self.raw)
         }
 
         pub fn column_kind(&self, col: usize) -> Result<PlanColumnKind, Error> {
-            let k = unsafe { ffi::yeptris_plan_result_kind(self.raw, col) };
+            let k = ffi::plan_result_kind(self.raw, col);
             PlanColumnKind::from_raw(k)
                 .ok_or(ErrorKind::Arg)
                 .map_err(crate::Error::from)
@@ -776,20 +699,12 @@ pub mod plan {
         /// INT and BOOL columns (bools read as 0/1).
         pub fn ints(&self, col: usize) -> Result<&[i64], Error> {
             self.column_kind(col)?;
-            let p = unsafe { ffi::yeptris_plan_result_ints(self.raw, col) };
-            if p.is_null() {
-                return Err(ErrorKind::Arg.into());
-            }
-            Ok(unsafe { std::slice::from_raw_parts(p, self.rows()) })
+            ffi::plan_result_ints(self.raw, col, self.rows()).ok_or(ErrorKind::Arg.into())
         }
 
         pub fn floats(&self, col: usize) -> Result<&[f64], Error> {
             self.column_kind(col)?;
-            let p = unsafe { ffi::yeptris_plan_result_floats(self.raw, col) };
-            if p.is_null() {
-                return Err(ErrorKind::Arg.into());
-            }
-            Ok(unsafe { std::slice::from_raw_parts(p, self.rows()) })
+            ffi::plan_result_floats(self.raw, col, self.rows()).ok_or(ErrorKind::Arg.into())
         }
 
         /// STR columns: (ptr, len) views into the document.
@@ -797,15 +712,11 @@ pub mod plan {
             if self.column_kind(col)? != PlanColumnKind::Str {
                 return Err(ErrorKind::Arg.into());
             }
-            let p = unsafe { ffi::yeptris_plan_result_strs(self.raw, col) };
-            if p.is_null() {
-                return Err(ErrorKind::Arg.into());
-            }
-            let raw = unsafe { std::slice::from_raw_parts(p, self.rows()) };
+            let raw = ffi::plan_result_strs(self.raw, col, self.rows()).ok_or(ErrorKind::Arg)?;
             Ok(raw
                 .iter()
                 .map(|s| PlanStr {
-                    bytes: unsafe { std::slice::from_raw_parts(s.p as *const u8, s.len) },
+                    bytes: ffi::span(s.p, s.len).unwrap_or(&[]),
                 })
                 .collect())
         }
@@ -813,11 +724,10 @@ pub mod plan {
         /// Per-column null markers: 1 = the row's leaf was null or
         /// missing. Length equals `rows()`.
         pub fn nulls(&self, col: usize) -> &[u8] {
-            let p = unsafe { ffi::yeptris_plan_result_nulls(self.raw, col) };
-            if p.is_null() || self.rows() == 0 {
+            if self.rows() == 0 {
                 return &[];
             }
-            unsafe { std::slice::from_raw_parts(p, self.rows()) }
+            ffi::plan_result_nulls(self.raw, col, self.rows()).unwrap_or(&[])
         }
     }
 
@@ -827,12 +737,9 @@ pub mod plan {
         /// the document.
         pub fn plan_walk(&self, plan: &Plan) -> Result<PlanColumns<'_>, Error> {
             let mut st = ffi::YEPTRIS_OK;
-            let raw = unsafe { ffi::yeptris_document_plan_walk(self.raw, plan.raw, &mut st) };
-            if raw.is_null() {
-                Err(Error::from_status(st))
-            } else {
-                Ok(PlanColumns { raw, _doc: self })
-            }
+            let raw = ffi::document_plan_walk(self.raw, plan.raw, &mut st)
+                .ok_or_else(|| Error::from_status(st))?;
+            Ok(PlanColumns { raw, _doc: self })
         }
     }
 }

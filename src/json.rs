@@ -24,7 +24,6 @@
 //! price the tape without any tree, and [`Plan::compile`] + [`Plan::walk`]
 //! price the compiled-descriptor walk — typed columns in one C pass.
 
-use std::ffi::c_char;
 use std::fmt::Write as _;
 
 use serde::de::DeserializeOwned;
@@ -105,9 +104,7 @@ impl Document<'_> {
     /// while the [`Document`] lives.
     pub fn parse_json<'a>(input: &'a [u8]) -> Result<Document<'a>> {
         let mut status: ffi::YeptrisStatus = ffi::YEPTRIS_OK;
-        let raw = unsafe {
-            ffi::yeptris_parse_json(input.as_ptr() as *const c_char, input.len(), &mut status)
-        };
+        let raw = ffi::parse_json(input, &mut status);
         if raw.is_null() {
             return Err(Error::from_status(status));
         }
@@ -136,20 +133,8 @@ impl Document<'_> {
     /// engine's own faces, `yeptris_serialize_json_ex` (compact) and
     /// `yeptris_serialize_json` (spaced).
     pub fn serialize_json_with(&self, options: &SerializeOptions) -> Result<Vec<u8>> {
-        let mut len: usize = 0;
-        let raw = unsafe {
-            ffi::yeptris_serialize_json_ex(
-                self.raw,
-                &mut len,
-                i32::from(options.spacing == Spacing::Compact),
-            )
-        };
-        if raw.is_null() {
-            return Err(Error::not_representable("JSON"));
-        }
-        let out = unsafe { std::slice::from_raw_parts(raw as *const u8, len) }.to_vec();
-        unsafe { ffi::yeptris_free(raw as *mut core::ffi::c_void) };
-        Ok(out)
+        let compact = options.spacing == Spacing::Compact;
+        ffi::serialize_json(self.raw, compact).ok_or_else(|| Error::not_representable("JSON"))
     }
 
     /// Serialize to canonical JSON as an owned UTF-8 string.
@@ -195,14 +180,12 @@ fn parse_bytes(src: &[u8]) -> Result<Value> {
 /// FALLBACK signal — never surfaced directly ([`parse`]).
 fn parse_tape(src: &[u8]) -> Result<Value> {
     let mut tape = ffi::YeptrisJsonTape::ZEROED;
-    let st = unsafe {
-        ffi::yeptris_parse_json_tape(src.as_ptr() as *const c_char, src.len(), &mut tape)
-    };
+    let st = ffi::parse_json_tape(src, &mut tape);
     if st != ffi::YEPTRIS_OK {
         return Err(Error::from_status(st));
     }
     let out = build_value(src, &tape);
-    unsafe { ffi::yeptris_tape_free(&mut tape) };
+    ffi::tape_free(&mut tape);
     out
 }
 
@@ -223,9 +206,7 @@ enum Frame {
 fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
     debug_assert_eq!(t.rec_primary, 0); // the strict route is column-primary
     let n = t.count;
-    let kinds = unsafe { std::slice::from_raw_parts(t.kinds, n) };
-    let offs = unsafe { std::slice::from_raw_parts(t.offs, n) };
-    let lens = unsafe { std::slice::from_raw_parts(t.lens, n) };
+    let (kinds, offs, lens) = ffi::tape_cols(t);
 
     let mut root: Option<Value> = None;
     let mut stack: Vec<Frame> = Vec::new();
@@ -417,12 +398,12 @@ fn hex4(raw: &[u8]) -> Option<u32> {
 fn decode_json_str(raw: &[u8]) -> String {
     if !raw.contains(&b'\\') {
         debug_assert!(std::str::from_utf8(raw).is_ok());
-        // SAFETY: `raw` is a span of a strict-route tape, and the strict
-        // entry (yeptris_parse_json_tape) validates the whole input's
-        // UTF-8 well-formedness before any record exists — a span that
-        // reaches here is valid UTF-8 by construction. The debug_assert
-        // above re-checks it on every debug-build parse.
-        return unsafe { std::str::from_utf8_unchecked(raw) }.to_owned();
+        // the strict-route tape validated the input's UTF-8 before any
+        // record existed: the boundary's one unchecked conversion (its
+        // contract is in ffi::validated_utf8) — a span that reaches
+        // here is valid UTF-8 by construction. The debug_assert above
+        // re-checks it on every debug-build parse.
+        return ffi::validated_utf8(raw).to_owned();
     }
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -1303,30 +1284,16 @@ mod tests {
         let src = corpus.as_bytes();
         // the engine's verdict: the tape + its bulk convert
         let mut tape = ffi::YeptrisJsonTape::ZEROED;
-        let st = unsafe {
-            ffi::yeptris_parse_json_tape(src.as_ptr() as *const c_char, src.len(), &mut tape)
-        };
+        let st = ffi::parse_json_tape(src, &mut tape);
         assert_eq!(st, ffi::YEPTRIS_OK, "the corpus must be strict JSON");
         let n = tape.count;
-        let (kinds, offs, lens) = unsafe {
-            (
-                std::slice::from_raw_parts(tape.kinds, n),
-                std::slice::from_raw_parts(tape.offs, n),
-                std::slice::from_raw_parts(tape.lens, n),
-            )
-        };
         let mut ivals = vec![0i64; n];
         let mut dvals = vec![0.0f64; n];
-        let converted = unsafe {
-            ffi::yeptris_tape_convert(
-                &tape as *const ffi::YeptrisJsonTape as *mut ffi::YeptrisJsonTape,
-                0,
-                n,
-                ivals.as_mut_ptr(),
-                dvals.as_mut_ptr(),
-            )
-        };
+        // the bulk convert runs before the columns are read (it takes
+        // the handle mutably)
+        let converted = ffi::tape_convert(&mut tape, 0, n, &mut ivals, &mut dvals);
         assert_ne!(converted, usize::MAX);
+        let (kinds, offs, lens) = ffi::tape_cols(&tape);
         let int_min = tape.int_min != 0;
         for i in 1..n {
             let (off, len) = (offs[i] as usize, lens[i] as usize);
@@ -1359,7 +1326,7 @@ mod tests {
                 _ => {}
             }
         }
-        unsafe { ffi::yeptris_tape_free(&mut tape) };
+        ffi::tape_free(&mut tape);
         // and the public face agrees with the DOM route on the corpus
         let dom = Document::parse_json(src).and_then(|d| Value::from_document(&d));
         assert_eq!(parse(&corpus).unwrap(), dom.unwrap(), "corpus route drift");

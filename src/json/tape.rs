@@ -20,10 +20,8 @@
 //! carry text spans only (parse validates the grammar; conversion is
 //! the consumer's move, [`crate::json::parse`] shows the bulk route).
 
-use std::ffi::c_char;
 use std::fmt;
 use std::marker::PhantomData;
-use std::slice;
 
 use crate::ffi;
 use crate::{Error, ErrorKind};
@@ -66,7 +64,7 @@ pub struct Tape<'input> {
 
 impl Drop for Tape<'_> {
     fn drop(&mut self) {
-        unsafe { ffi::yeptris_tape_free(&mut self.raw) };
+        ffi::tape_free(&mut self.raw);
     }
 }
 
@@ -83,9 +81,7 @@ impl<'input> Tape<'input> {
     /// and position ([`Error::message`]).
     pub fn parse(input: &'input str) -> Result<Tape<'input>, Error> {
         let mut raw = ffi::YeptrisJsonTape::ZEROED;
-        let st = unsafe {
-            ffi::yeptris_parse_json_tape(input.as_ptr() as *const c_char, input.len(), &mut raw)
-        };
+        let st = ffi::parse_json_tape(input.as_bytes(), &mut raw);
         if st != ffi::YEPTRIS_OK {
             return Err(Error::from_status(st));
         }
@@ -107,44 +103,19 @@ impl<'input> Tape<'input> {
     /// (a lenient-route tape's columns are lazy), so this face makes
     /// it unconditionally.
     pub fn columns(&self) -> Result<TapeColumns<'_>, Error> {
-        let rc = unsafe {
-            ffi::yeptris_tape_columns(
-                &self.raw as *const ffi::YeptrisJsonTape as *mut ffi::YeptrisJsonTape,
-            )
-        };
+        let rc = ffi::tape_columns(&self.raw);
         if rc != 0 {
             return Err(ErrorKind::Memory.into());
         }
-        let n = self.raw.count;
-        let (kinds, offs, lens) = unsafe {
-            (
-                col(self.raw.kinds, n),
-                col(self.raw.offs, n),
-                col(self.raw.lens, n),
-            )
-        };
+        let (kinds, offs, lens) = ffi::tape_cols(&self.raw);
         Ok(TapeColumns { kinds, offs, lens })
     }
 
     /// The raw handle (crate-internal): the plan face's tape leg
     /// walks this tape in C ([`crate::json::Plan::walk`]).
-    pub(crate) fn ptr(&self) -> *const ffi::YeptrisJsonTape {
+    pub(crate) fn handle(&self) -> &ffi::YeptrisJsonTape {
         &self.raw
     }
-}
-
-/// A column pointer as a slice. NULL (which a zero-record tape
-/// carries; the record count can never be zero in practice) reads as
-/// empty rather than crossing `from_raw_parts` with a null base.
-///
-/// # Safety
-/// `p` must be null or valid for `n` elements of `T` (the engine's
-/// carve/columns contract for the tape it produced).
-unsafe fn col<'a, T>(p: *mut T, n: usize) -> &'a [T] {
-    if p.is_null() || n == 0 {
-        return &[];
-    }
-    unsafe { slice::from_raw_parts(p, n) }
 }
 
 /// One column materialization: three parallel slices, one entry per
