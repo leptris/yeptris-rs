@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The compiled JSON Schema validation face (issue #231) by @[object]
+- Borrowed deserialization, events/recorder, and the FFI safety fence by @[object]
+
+### Fixed
+
+- The YeptrisEvent layout assert holds per pointer width (88 on 64-bit, 60 on wasm32) by @[object]
+- The zero-row column reads as the empty slice, not an Arg error by @[object]
+
 ### Other
 
 - The engine at v0.6.120 by @[object]
