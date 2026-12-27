@@ -589,8 +589,14 @@ pub(crate) fn span<'a>(p: *const c_char, len: usize) -> Option<&'a [u8]> {
 /// [`span`] for a pointer the engine documents as always valid for
 /// `n` elements (a column the engine carved for the result handle).
 pub(crate) fn column<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
-    if p.is_null() || n == 0 {
+    if p.is_null() {
         return None;
+    }
+    // a carved column with zero elements reads as the empty slice
+    // (the found-but-empty rows container — the C contract's zero-row
+    // result, tests/json_plan_tape.rs); only NULL is the Arg verdict
+    if n == 0 {
+        return Some(&[]);
     }
     // SAFETY: same contract as `span`, element-typed.
     Some(unsafe { std::slice::from_raw_parts(p, n) })
