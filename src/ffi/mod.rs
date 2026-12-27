@@ -266,8 +266,14 @@ pub struct YeptrisEventRecord {
 
 const _: () = assert!(std::mem::size_of::<YeptrisEventRecord>() == 44);
 /* The pull/push record the bulk cursor hands the engine a buffer of:
- * 5 ints + 4 (padding) + 6 pointer/size pairs + 4 u32 marks. */
+ * 5 ints + 4 (padding) + 3 (pointer, usize) pairs + 4 u32 marks.
+ * The pairs carry the target's pointer width — 88 B on 64-bit hosts,
+ * 60 B on wasm32 (the browser lane compiles this module for
+ * wasm32-unknown-unknown; the C struct shrinks the same way). */
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<YeptrisEvent>() == 88);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<YeptrisEvent>() == 60);
 
 /* Flag bits in YeptrisEventRecord.flags (events.h) */
 pub const YEPTRIS_EF_FLOW: u8 = 1 << 0;
