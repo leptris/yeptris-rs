@@ -1507,14 +1507,25 @@ static int re_compile(const char* pat, uint32_t pat_len, re_prog* out) {
     p.inst_n = c.inst_n;
     p.cls_n = c.cls_n;
     p.entry = entry;
+    /* #1953: the class table's byte count must not wrap size_t — on
+     * ILP32 `cls_n * 32` wraps past 2^27 classes and the memcpy below
+     * would run off a short allocation. The parse budget RE_MAX_CLS (24)
+     * bounds cls_n long before that, so the guard is unreachable today;
+     * it pins the arithmetic against a budget change, and a hostile
+     * count fails the compile cleanly (-1: the kernel's ignore posture,
+     * "the pattern is unusable") instead of under-allocating. */
+    if (c.cls_n < 0 || (size_t)c.cls_n > SIZE_MAX / 32u) {
+        return -1;
+    }
+    size_t cls_bytes = (size_t)c.cls_n * 32u;
     p.inst = yep_alloc(sys, (size_t)c.inst_n * sizeof(re_inst));
-    p.cls = yep_alloc(sys, (size_t)(c.cls_n > 0 ? c.cls_n : 1) * 32);
+    p.cls = yep_alloc(sys, cls_bytes > 0 ? cls_bytes : 32u);
     if (p.inst == NULL || p.cls == NULL) {
         re_prog_free(&p);
         return -1;
     }
     memcpy(p.inst, c.inst, (size_t)c.inst_n * sizeof(re_inst));
-    memcpy(p.cls, c.cls, (size_t)c.cls_n * 32);
+    memcpy(p.cls, c.cls, cls_bytes);
     memcpy((void*)p.ucls, (const void*)c.ucls, sizeof(p.ucls)); /* MSVC C4090: the
                                                                  * const-pointee array decays
                                                                  * at the wrong level for

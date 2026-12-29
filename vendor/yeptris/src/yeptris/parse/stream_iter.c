@@ -61,6 +61,10 @@ struct yeptris_stream_iter {
                                       * the same buffer space) */
     unsigned char* owned;            /* UTF-16/32 transcode output */
     char* norm;                      /* NEL/LS/PS-normalized copy */
+    int owns_buf;                    /* buf is owned/norm, not the caller's: a
+                                      * returned document carries its OWN copy of
+                                      * its slice (the documents outlive the
+                                      * iterator; free must not free their bytes) */
     const YeptrisParseOptions* opts; /* borrowed */
     size_t index;                    /* 0-based stream document index (errors consume
                                       * one too — the host's yield order is the stream's) */
@@ -184,20 +188,28 @@ YeptrisStatus yeptris_stream_iter_next(struct yeptris_stream_iter* it, YeptrisDo
                 it->buf = (const char*)owned;
                 it->len = tlen;
                 it->cursor = 0;
+                it->owns_buf = 1; /* a BOM-only source transcodes to nothing:
+                                   * buf is NULL from here on, and the runs
+                                   * below ride `base` (NULL+0 is UB) */
             } else {
                 it->cursor = bom;
             }
             size_t nlen = 0;
             int kept_raw = 0;
-            char* norm = yep_engine_normalize_breaks(sys, it->buf + it->cursor,
-                                                     it->len - it->cursor, &nlen, &kept_raw);
+            const char* nsrc = it->buf != NULL ? it->buf : ""; /* NULL+0 is UB */
+            char* norm = yep_engine_normalize_breaks(sys, nsrc + it->cursor, it->len - it->cursor,
+                                                     &nlen, &kept_raw);
             if (norm != NULL) {
                 it->norm = norm;
                 it->buf = norm;
                 it->len = nlen;
                 it->cursor = 0;
+                it->owns_buf = 1;
             }
         }
+        /* the runs' base: never NULL+0 (UBSan's pointer-overflow — the
+         * parse front-end's own law); an empty stream has no bytes */
+        const char* base = it->buf != NULL ? it->buf : "";
         if (it->done) {
             it_fail(it, YEPTRIS_OK, 0, 0);
             return YEPTRIS_OK; /* *out stays NULL: the stream is over */
@@ -221,9 +233,9 @@ YeptrisStatus yeptris_stream_iter_next(struct yeptris_stream_iter* it, YeptrisDo
                          .on_block_open = NULL,
                          .on_block_item = NULL};
         yep_text_stats pst;
-        yep_text_active()->scan_stats(it->buf + it->cursor, it->len - it->cursor, &pst);
+        yep_text_active()->scan_stats(base + it->cursor, it->len - it->cursor, &pst);
         yep_engine_prepare(eng, &pst);
-        int rc = yep_engine_run(eng, it->buf + it->cursor, it->len - it->cursor, &sink);
+        int rc = yep_engine_run(eng, base + it->cursor, it->len - it->cursor, &sink);
         size_t pos = yep_engine_pos(eng);
         yep_err_code err_code = YEP_ERR_NONE;
         uint32_t err_line = 0, err_col = 0;
@@ -254,7 +266,7 @@ YeptrisStatus yeptris_stream_iter_next(struct yeptris_stream_iter* it, YeptrisDo
              * marker and keep going */
             it_fail(it, err_code == YEP_ERR_DEPTH ? YEPTRIS_ERROR_DEPTH : YEPTRIS_ERROR_PARSE,
                     err_line, err_col);
-            size_t at = next_marker(it->buf, it->len, it->cursor);
+            size_t at = next_marker(base, it->len, it->cursor);
             if (at >= it->len) {
                 it->done = 1; /* the tail is unrecoverable */
             } else {
@@ -275,15 +287,40 @@ YeptrisStatus yeptris_stream_iter_next(struct yeptris_stream_iter* it, YeptrisDo
 
         /* the frame is [cursor, cursor+pos): parse it as ONE document
          * (the slice's own marker or bare content rides parse_ex's
-         * contract; the default tape route is what load uses) */
+         * contract; the default tape route is what load uses).
+         *
+         * When the iterator OWNS the active buffer (the transcode or
+         * NEL-normalize copy above), the document gets its own copy of
+         * the slice: a document is the caller's to keep past this
+         * iterator, and every document view borrows its parse input (the
+         * DOM's input_base, the tape's spans). Without the copy,
+         * yeptris_stream_iter_free freed the bytes under every returned
+         * document — an ASan heap-use-after-free on the first read
+         * (serialize). The document owns the copy through `transcoded`
+         * (parse_impl's own law for the front-end's copy: the document
+         * frees it, the views offset against it). The caller's own-buffer
+         * route stays zero-copy — the caller already owns those bytes. */
         YeptrisStatus st = YEPTRIS_OK;
-        YeptrisDocument doc = yeptris_parse_ex(it->buf + it->cursor, pos, it->opts, &st);
+        unsigned char* copy = NULL;
+        const char* slice = base + it->cursor;
+        if (it->owns_buf && pos > 0) {
+            copy = (unsigned char*)yep_alloc(yep_system_allocator(), pos);
+            if (copy == NULL) {
+                it->done = 1;
+                it_fail(it, YEPTRIS_ERROR_MEMORY, 0, 0);
+                return YEPTRIS_ERROR_MEMORY;
+            }
+            memcpy(copy, slice, pos);
+            slice = (const char*)copy;
+        }
+        YeptrisDocument doc = yeptris_parse_ex(slice, pos, it->opts, &st);
         if (doc == NULL || st != YEPTRIS_OK) {
             /* the boundary run accepted what the slice parse refused:
              * report as a failed document and resync the same way */
             it_fail(it, st == YEPTRIS_OK ? YEPTRIS_ERROR_PARSE : st, 0, 0);
             yeptris_document_free(doc);
-            size_t at = next_marker(it->buf, it->len, it->cursor);
+            yep_free(yep_system_allocator(), copy); /* NULL-safe; the doc owns it below */
+            size_t at = next_marker(base, it->len, it->cursor);
             if (at >= it->len) {
                 it->done = 1;
             } else {
@@ -294,6 +331,17 @@ YeptrisStatus yeptris_stream_iter_next(struct yeptris_stream_iter* it, YeptrisDo
                 *index = it->index - 1;
             }
             return it->last_status;
+        }
+        if (copy != NULL) {
+            yeptris_document* d = (yeptris_document*)doc;
+            if (d->transcoded == NULL) {
+                d->transcoded = copy; /* the document owns (and frees) the slice */
+                d->transcoded_len = pos;
+            } else {
+                /* unreachable by construction (the slice is post-gate), but
+                 * if the parse made its own copy the views borrow THAT one */
+                yep_free(yep_system_allocator(), copy);
+            }
         }
         it_fail(it, YEPTRIS_OK, 0, 0);
         it->last_off = it->cursor;

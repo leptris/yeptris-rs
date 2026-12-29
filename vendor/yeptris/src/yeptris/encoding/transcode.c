@@ -155,3 +155,123 @@ int yep_transcode_to_utf8(const yep_allocator* sys, yep_encoding enc, const unsi
         return -2; /* not a transcoding source */
     }
 }
+
+/* ---- UTF-8 → UTF-16 output transcoding (#1951) -------------------------
+ *
+ * The emitter's own bytes are well-formed UTF-8, so the strictness here
+ * is belt and braces: an ill-formed sequence refuses (-2) rather than
+ * emitting a wrong unit. The BOM and endianness rules mirror libyaml's
+ * emitter (encoding.h's header comment). */
+
+size_t yep_utf16_room(size_t len) {
+    if (len > (SIZE_MAX - 8u) / 2u) {
+        return SIZE_MAX;
+    }
+    return len * 2u + 8u;
+}
+
+void yep_utf16_writer_init(yep_utf16_writer* w, int big_endian) {
+    w->big_endian = big_endian != 0;
+    w->bom_pending = 1;
+    w->cp = 0;
+    w->min = 0;
+    w->need = 0;
+}
+
+static unsigned char* yep_emit_unit(unsigned char* o, uint32_t u, int big_endian) {
+    if (big_endian) {
+        *o++ = (unsigned char)(u >> 8);
+        *o++ = (unsigned char)(u & 0xFFu);
+    } else {
+        *o++ = (unsigned char)(u & 0xFFu);
+        *o++ = (unsigned char)(u >> 8);
+    }
+    return o;
+}
+
+int yep_utf16_encode(yep_utf16_writer* w, const unsigned char* src, size_t len, unsigned char* dst,
+                     size_t dst_cap, size_t* out_len, size_t* err_pos) {
+    if (w == NULL || dst == NULL || out_len == NULL || (src == NULL && len != 0)) {
+        return -1;
+    }
+    size_t room = yep_utf16_room(len);
+    if (room == SIZE_MAX || dst_cap < room) {
+        return -1;
+    }
+    unsigned char* o = dst;
+    if (w->bom_pending) {
+        o = yep_emit_unit(o, 0xFEFFu, w->big_endian);
+        w->bom_pending = 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char b = src[i];
+        if (w->need > 0) {
+            if ((b & 0xC0u) != 0x80u) {
+                goto ill;
+            }
+            w->cp = (w->cp << 6) | (uint32_t)(b & 0x3Fu);
+            if (--w->need == 0) {
+                uint32_t cp = w->cp;
+                if (cp < w->min || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+                    goto ill;
+                }
+                if (cp < 0x10000u) {
+                    o = yep_emit_unit(o, cp, w->big_endian);
+                } else {
+                    uint32_t v = cp - 0x10000u;
+                    o = yep_emit_unit(o, 0xD800u + (v >> 10), w->big_endian);
+                    o = yep_emit_unit(o, 0xDC00u + (v & 0x3FFu), w->big_endian);
+                }
+            }
+        } else if (b < 0x80u) {
+            o = yep_emit_unit(o, b, w->big_endian);
+        } else if (b >= 0xC2u && b <= 0xDFu) { /* C0/C1 overlong */
+            w->cp = b & 0x1Fu;
+            w->min = 0x80u;
+            w->need = 1;
+        } else if (b >= 0xE0u && b <= 0xEFu) {
+            w->cp = b & 0x0Fu;
+            w->min = 0x800u;
+            w->need = 2;
+        } else if (b >= 0xF0u && b <= 0xF4u) { /* F5+ is > U+10FFFF */
+            w->cp = b & 0x07u;
+            w->min = 0x10000u;
+            w->need = 3;
+        } else {
+            goto ill;
+        }
+        continue;
+    ill:
+        if (err_pos != NULL) {
+            *err_pos = i;
+        }
+        return -2;
+    }
+    *out_len = (size_t)(o - dst);
+    return 0;
+}
+
+int yep_utf8_to_utf16(const yep_allocator* sys, int big_endian, const unsigned char* src,
+                      size_t len, unsigned char** out, size_t* out_len) {
+    if (sys == NULL || out == NULL || out_len == NULL || (src == NULL && len != 0)) {
+        return -1;
+    }
+    size_t room = yep_utf16_room(len);
+    if (room == SIZE_MAX) {
+        return -1;
+    }
+    unsigned char* dst = yep_alloc(sys, room);
+    if (dst == NULL) {
+        return -1;
+    }
+    yep_utf16_writer w;
+    yep_utf16_writer_init(&w, big_endian);
+    size_t n = 0;
+    if (yep_utf16_encode(&w, src, len, dst, room, &n, NULL) != 0 || w.need != 0) {
+        yep_free(sys, dst);
+        return -2; /* ill-formed, or a truncated final sequence */
+    }
+    *out = dst;
+    *out_len = n;
+    return 0;
+}

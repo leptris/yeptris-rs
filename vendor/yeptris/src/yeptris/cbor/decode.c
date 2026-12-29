@@ -506,7 +506,7 @@ static int cbor_item(yep_cdec* c) {
         if (arg > c->len - c->i) {
             CBOR_REJECT("truncated string");
         }
-        if (mt == 3 && !yep_utf8_validate(c->p + c->i, (size_t)arg, NULL)) {
+        if (mt == 3 && !yep_utf8_span_ok(c->p + c->i, (size_t)arg, c->p + c->len)) {
             yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, c->i,
                           "ill-formed UTF-8 in text string at byte %zu", c->i);
             c->status = YEPTRIS_ERROR_ENCODING;
@@ -1049,6 +1049,22 @@ YEPTRIS_API YeptrisDocument yeptris_cbor_decode(const void* buf, size_t len, uin
     }
     dom->input_base = (const char*)buf;
     dom->input_len = len;
+    /* Pre-size the node array from the input (#1935): every other front
+     * end reserves before it builds (parse.c, schema.c), and the CBOR
+     * decode was the one that grew 64 -> 128 -> ... one doubling at a
+     * time — the growth memcpy of the node array was 20% of the medium
+     * decode and 10% of the large one. The count is an EXACT reserve, not
+     * yep_dom_prepare_len's halving-then-doubling: real CBOR runs ~0.16
+     * nodes per byte (one node per item plus a container node per
+     * collection), so len/4 is a comfortable bound, while len/2 rounded
+     * up to a 128-node power of two pushed a 103-byte document's block
+     * past the pool's first 8 KiB page and cost it a second block (small
+     * decode 0.93x); doubling still carries documents that outrun the
+     * estimate. The arena hint is prepare_len's own. */
+    if (len >= 512u) { /* below the DOM's own first 64-node block: nothing to save */
+        (void)dom_reserve_total(dom, (uint32_t)(len / 4u + 64u));
+        yep_dom_reserve(dom, 0, (uint32_t)(len / 16u + 256u));
+    }
     YeptrisStatus st = (YeptrisStatus)yep_cbor_decode_dom(dom, (const unsigned char*)buf, len,
                                                           (opts & YEPTRIS_CBOR_STRICT) != 0, NULL);
     if (st != YEPTRIS_OK) {

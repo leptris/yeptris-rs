@@ -131,9 +131,14 @@ YEPTRIS_API void yeptris_batch_free(YeptrisBatchResult* results, size_t n);
  *   // yeptris_stream_iter_status), keep iterating.
  *
  * Memory: the caller owns each *out (yeptris_document_free). The
- * iterator borrows `buf` until free. Each document parses twice (the
- * boundary run + the slice parse) — the tolerance contract is the
- * point; a single-pass upgrade rides the same seam when needed.
+ * iterator borrows `buf` until free. A returned document never borrows
+ * the ITERATOR's own bytes: when the gate copied the input (a UTF-16/32
+ * transcode, a NEL/LS/PS normalization) each document carries its own
+ * copy of its slice, so documents may outlive the iterator; on the
+ * caller's own-buffer route they borrow `buf` exactly as yeptris_parse
+ * would (keep it alive). Each document parses twice (the boundary run +
+ * the slice parse) — the tolerance contract is the point; a single-pass
+ * upgrade rides the same seam when needed.
  */
 typedef struct yeptris_stream_iter yeptris_stream_iter;
 

@@ -358,6 +358,57 @@ int yep_mut_seq_set(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value) {
     return 0;
 }
 
+/* RFC 6902's array `add`: the new node lands BEFORE the entry at
+ * `index` (index == count appends), the entries at and after it shift
+ * one slot right — the chain stays contiguous, so the #377 cache
+ * invalidation and the depth walk match every other link. */
+int yep_mut_seq_insert(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value) {
+    if (d == NULL || seq >= d->ncount || d->nodes[seq].kind != YEP_DOM_SEQUENCE) {
+        return MUT_ERR;
+    }
+    yep_dnode* s = &d->nodes[seq];
+    if (index > s->count) {
+        return MUT_ERR;
+    }
+    int rc = mut_attach_ok(d, seq, value);
+    if (rc != 0) {
+        return rc;
+    }
+    uint32_t cur = s->first_child;
+    for (uint32_t i = 0; i < index && cur != UINT32_MAX; i++) {
+        cur = d->nodes[cur].next_sibling;
+    }
+    uint32_t prev = UINT32_MAX;
+    if (cur != UINT32_MAX && s->first_child != cur) {
+        prev = s->first_child;
+        while (d->nodes[prev].next_sibling != cur) {
+            prev = d->nodes[prev].next_sibling;
+        }
+    }
+    if (cur == UINT32_MAX) {
+        /* the tail: the new node is the last child */
+        if (s->last_child == UINT32_MAX) {
+            s->first_child = value;
+        } else {
+            d->nodes[s->last_child].next_sibling = value;
+        }
+        s->last_child = value;
+        d->nodes[value].next_sibling = UINT32_MAX;
+    } else if (prev == UINT32_MAX) {
+        s->first_child = value;
+        d->nodes[value].next_sibling = cur;
+    } else {
+        d->nodes[prev].next_sibling = value;
+        d->nodes[value].next_sibling = cur;
+    }
+    dom_mut_set_att(d, value, 1);
+    yep_mut_set_depths(d, value, (uint16_t)(dom_mut_depth(d, seq) + 1));
+    s->count++;
+    d->child_cache_id = UINT32_MAX; /* #377: the list changed */
+    d->child_cache_len = 0;
+    return 0;
+}
+
 int yep_mut_map_add_node(yep_dom* d, uint32_t map, uint32_t key, uint32_t value) {
     if (d == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
@@ -427,5 +478,26 @@ int yep_mut_add_root(yep_dom* d, uint32_t node) {
     dom_mut_set_depth(d, node, 0);
     yep_mut_set_depths(d, node, 0);
     d->docs[d->dcount++] = node;
+    return 0;
+}
+
+/* RFC 6902's root add/replace: the document's slot takes `node`, the old
+ * root is unlinked (its arena lifetime is unchanged — handles stay valid
+ * until document_free, the deletion law). */
+int yep_mut_doc_set_root(yep_dom* d, uint32_t index, uint32_t node) {
+    if (d == NULL || index >= d->dcount || node >= d->ncount) {
+        return MUT_ERR;
+    }
+    if (dom_mut_att(d, node)) {
+        return MUT_ATTACHED;
+    }
+    uint32_t h = 0;
+    if (mut_height(d, node, &h) != 0 || h + 1 > YEP_DOM_MAX_DEPTH) {
+        return MUT_DEPTH;
+    }
+    dom_mut_set_att(d, d->docs[index], 0);
+    dom_mut_set_att(d, node, 1);
+    yep_mut_set_depths(d, node, 0);
+    d->docs[index] = node;
     return 0;
 }

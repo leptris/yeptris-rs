@@ -33,9 +33,10 @@
 #include "common/error.h"
 #include "common/simd_text.h"
 #include "encoding/encoding.h"
-#include "memory/allocator.h"
+#include "memory/carve.h"
 #include "parse/scalars.h"
 #include "scan/json.h"
+#include "tape_in.h"
 
 typedef struct {
     yeptris_json_tape* t;
@@ -64,18 +65,49 @@ static YeptrisStatus tape_carve(yeptris_json_tape* t, size_t len, int with_recs)
      * region is not allocated at all — the strict route never touches
      * it, and carrying it made the block 17 bytes per input byte (the
      * #474 profile's madvise lane rode the free of the unused 8).
-     * recs == NULL is the documented column-primary shape (tape.h). */
-    char* block =
-        yep_alloc(yep_system_allocator(), off_o + 2 * cap * sizeof(uint32_t) +
-                                              (with_recs ? cap * sizeof(yeptris_tape_rec) : 0));
-    if (block == NULL) {
+     * recs == NULL is the documented column-primary shape (tape.h).
+     *
+     * with_recs=1 (the record-primary routes: the lenient walk and the
+     * DOM route's lazy tape): the carve reserves the RECORDS ALONE (8
+     * bytes per input byte). The columns are the tape's lazy auxiliary
+     * (yep_carve_aux, carved by yeptris_tape_columns on first touch):
+     * reserving them together made the reservation 17 B/byte, past
+     * libmalloc's large-cache budget under churn, so every parse
+     * re-faulted the pages it touches (the carve's first-touch finding,
+     * PERF-LEDGER 2026-12-14) and no consumer that never reads the
+     * columns paid for them. */
+    /* the hostile-size guard (the arena's law): on an ILP32 host a
+     * length near the pointer space must FAIL the carve, not wrap the
+     * reservation into a small block the walk then writes past */
+    size_t pay;
+    if (with_recs) {
+        if (cap > SIZE_MAX / sizeof(yeptris_tape_rec)) {
+            return YEPTRIS_ERROR_MEMORY;
+        }
+        pay = cap * sizeof(yeptris_tape_rec);
+    } else {
+        if (cap > (SIZE_MAX - off_o) / (2 * sizeof(uint32_t))) {
+            return YEPTRIS_ERROR_MEMORY;
+        }
+        pay = off_o + 2 * cap * sizeof(uint32_t);
+    }
+    yep_carve* c = yep_carve_reserve(pay);
+    if (c == NULL) {
         return YEPTRIS_ERROR_MEMORY;
     }
-    t->_block = block;
-    t->kinds = (uint8_t*)block;
-    t->offs = (uint32_t*)(void*)(block + off_o);
-    t->lens = t->offs + cap;
-    t->recs = with_recs ? (yeptris_tape_rec*)(void*)(t->lens + cap) : NULL;
+    char* block = (char*)yep_carve_ptr(c);
+    t->_block = c;
+    if (with_recs) {
+        t->kinds = NULL;
+        t->offs = NULL;
+        t->lens = NULL;
+        t->recs = (yeptris_tape_rec*)(void*)block;
+    } else {
+        t->kinds = (uint8_t*)block;
+        t->offs = (uint32_t*)(void*)(block + off_o);
+        t->lens = t->offs + cap;
+        t->recs = NULL;
+    }
     t->count = 0;
     t->int_min = 0;
     t->_rec_primary = 0;
@@ -87,11 +119,29 @@ static YeptrisStatus tape_carve(yeptris_json_tape* t, size_t len, int with_recs)
 
 /* The lazy column materialization (TODO.max-perf/07): records are the
  * primary storage on the lenient route; the column ABI materializes
- * from them on first touch. */
+ * from them on first touch. The column region is the tape's lazy
+ * auxiliary carve (8+1 B/byte reserved only once a consumer asks for
+ * the columns); the layout is derived from the RECORD carve's own size
+ * (`cap`), so a reused scratch block keeps agreeing with the pointers
+ * a prior materialization left behind. */
 YEPTRIS_API int yeptris_tape_columns(yeptris_json_tape* t) {
     if (t == NULL || !t->_rec_primary || t->recs == NULL || t->_cols_ready) {
         return 0; /* column-primary (the strict route) or ready */
     }
+    size_t cap = yep_carve_size(t->_block) / sizeof(yeptris_tape_rec);
+    size_t off_o = (cap + 15) & ~(size_t)15;
+    char* cols;
+    if (t->kinds != NULL) {
+        cols = (char*)t->kinds; /* a reused scratch tape: the aux is carved */
+    } else {
+        cols = (char*)yep_carve_aux(t->_block, off_o + 2 * cap * sizeof(uint32_t));
+        if (cols == NULL) {
+            return 1; /* allocation failure: the columns stay unmaterialized */
+        }
+    }
+    t->kinds = (uint8_t*)cols;
+    t->offs = (uint32_t*)(void*)(cols + off_o);
+    t->lens = t->offs + cap;
     for (size_t i = 0; i < t->count; i++) {
         yeptris_tape_rec r = t->recs[i];
         t->lens[i] = (uint32_t)((r >> 8) & 0xFFFFFFu);
@@ -2188,9 +2238,8 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape_lenient(const char* source, si
         return YEPTRIS_ERROR_ARG;
     }
     memset(tape, 0, sizeof(*tape));
-    if (len > 0xFFFFFFF0u) {
-        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
-                      "tape spans are uint32; document exceeds 4 GiB");
+    if (len > YEP_JSON_LEN_MAX) {
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0, YEP_JSON_LEN_REFUSED_MSG);
         return YEPTRIS_ERROR_ARG;
     }
 
@@ -2320,9 +2369,8 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape(const char* source, size_t len
         return YEPTRIS_ERROR_ARG;
     }
     memset(tape, 0, sizeof(*tape));
-    if (len > 0xFFFFFFF0u) {
-        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
-                      "tape spans are uint32; document exceeds 4 GiB");
+    if (len > YEP_JSON_LEN_MAX) {
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0, YEP_JSON_LEN_REFUSED_MSG);
         return YEPTRIS_ERROR_ARG;
     }
 
@@ -2437,8 +2485,13 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape(const char* source, size_t len
 
 YEPTRIS_API size_t yeptris_tape_convert(yeptris_json_tape* t, size_t from, size_t to,
                                         int64_t* ivals, double* dvals) {
-    yeptris_tape_columns(t);
-    if (t == NULL || t->_src == NULL || from > to || to > t->count) {
+    if (t == NULL) {
+        return SIZE_MAX;
+    }
+    if (yeptris_tape_columns(t) != 0) {
+        return SIZE_MAX; /* the columns could not be materialized */
+    }
+    if (t->_src == NULL || from > to || to > t->count) {
         return SIZE_MAX;
     }
     const char* p = (const char*)t->_src;
@@ -2481,6 +2534,6 @@ YEPTRIS_API void yeptris_tape_free(yeptris_json_tape* tape) {
     if (tape == NULL) {
         return;
     }
-    yep_free(yep_system_allocator(), tape->_block);
+    yep_carve_release((yep_carve*)tape->_block);
     memset(tape, 0, sizeof(*tape));
 }

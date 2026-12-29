@@ -16,6 +16,7 @@ set(YEPTRIS_SOURCES
     yeptris/memory/allocator.c
     yeptris/memory/pool.c
     yeptris/memory/arena.c
+    yeptris/memory/carve.c
     yeptris/encoding/bom.c
     yeptris/encoding/transcode.c
     yeptris/encoding/utf8_validate.c
@@ -37,6 +38,7 @@ set(YEPTRIS_SOURCES
     yeptris/events/pull.c
     yeptris/events/recorder.c
     yeptris/events/iterparse.c
+    yeptris/events/json_pull.c
     yeptris/events/yaml_compat.c
     yeptris/resolve/tags.c
     yeptris/resolve/core12.c
@@ -69,6 +71,8 @@ set(YEPTRIS_SOURCES
     yeptris/emit/float/print.c
     yeptris/emit/float/dragon.c
     yeptris/emit/float/fpconv.c
+    yeptris/query/ptr.c
+    yeptris/query/patch.c
 )
 
 if(YEPTRIS_WITH_CBOR)
@@ -117,6 +121,7 @@ set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/dom.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/error.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/events.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/json_events.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/emit.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/resolve.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/parse.h
@@ -129,6 +134,7 @@ set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/visit.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/json.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/types.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/query.h
 )
 
 set(YEPTRIS_INCLUDE_DIRS

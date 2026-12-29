@@ -30,6 +30,8 @@ typedef struct yeptris_pull* YeptrisPullParser;
 typedef struct yeptris_recorder* YeptrisRecorder;
 typedef struct yeptris_iterparse* YeptrisIterparse;
 typedef struct yeptris_emitter* YeptrisEmitter;
+/* The strict-JSON pull cursor (json_events.h, #1960). */
+typedef struct yeptris_json_pull* YeptrisJsonPullParser;
 
 #ifdef __cplusplus
 }

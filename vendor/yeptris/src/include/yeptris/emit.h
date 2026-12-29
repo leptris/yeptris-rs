@@ -23,6 +23,19 @@
 extern "C" {
 #endif
 
+/* Output byte encoding (#1951 — libyaml's yaml_emitter_set_encoding
+ * parity). The emitter writes UTF-8 by default; UTF-16LE/UTF-16BE
+ * transcode the output at the flush and OPEN the stream with its BOM
+ * (LE FF FE, BE FE FF), exactly libyaml's rule
+ * (yaml_emitter_emit_stream_start: a non-UTF-8 stream writes
+ * yaml_emitter_write_bom before its first document). UTF-8 emits no
+ * BOM. The returned byte counts are bytes in the requested encoding. */
+typedef enum {
+    YEPTRIS_EMIT_ENCODING_UTF8 = 0,    /* the default: no BOM, no transcode */
+    YEPTRIS_EMIT_ENCODING_UTF16LE = 1, /* BOM FF FE, little-endian units */
+    YEPTRIS_EMIT_ENCODING_UTF16BE = 2, /* BOM FE FF, big-endian units */
+} YeptrisEmitEncoding;
+
 /* Emission options (13B). Versioned by size: initialize with
  * {sizeof(yeptris_emit_options)} so future fields stay optional.
  *
@@ -86,6 +99,13 @@ typedef struct yeptris_emit_options {
                                * JSON keep their fixed forms. Only read
                                * when the caller's struct is large
                                * enough. */
+    int encoding;             /* (#1951) output byte encoding: a
+                               * YeptrisEmitEncoding value (UTF-8 default,
+                               * UTF-16LE, UTF-16BE). A UTF-16 document is
+                               * transcoded at the flush and opens with its
+                               * BOM; a value outside the enum rides the
+                               * default UTF-8. Only read when the caller's
+                               * struct is large enough (size-versioned). */
 } yeptris_emit_options;
 
 /* Options-aware entries; opts == NULL selects the fidelity mode

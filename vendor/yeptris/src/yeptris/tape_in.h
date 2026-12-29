@@ -17,6 +17,16 @@
 extern "C" {
 #endif
 
+/* The JSON faces' input cap (#1953): a tape record carries a uint32
+ * span and a 24-bit length field, so a document past 4 GiB - 16 refuses
+ * BEFORE any byte is read — YEPTRIS_ERROR_ARG with the message below.
+ * The public tape entries enforce it at their head; yeptris_parse_json
+ * enforces the same cap so an over-cap buffer gets ONE verdict on every
+ * JSON face (the eager-DOM fallback below the cap is byte-identical
+ * either way). */
+#define YEP_JSON_LEN_MAX 0xFFFFFFF0u
+#define YEP_JSON_LEN_REFUSED_MSG "tape spans are uint32; document exceeds 4 GiB"
+
 /* tape.c (was tape_walk_lnt_fused) */
 int yep_tape_long_simple_key(const yeptris_json_tape* t);
 

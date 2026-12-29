@@ -27,6 +27,15 @@ typedef enum {
     YEPTRIS_ERROR_INTERNAL = 8,    /* invariant violation — a bug, please report */
     YEPTRIS_ERROR_SCHEMA = 9,      /* validation: the report carries diagnostics (#882);
                                     * descriptor materialization: REQUIRED missing (#238) */
+    YEPTRIS_ERROR_NOT_FOUND = 10,  /* a JSON Pointer (RFC 6901) names no value in the
+                                    * document/tape: a missing member, an array index at
+                                    * or past the end, an index into a non-array, or a
+                                    * step through a scalar (query.h, #1944) */
+    YEPTRIS_ERROR_PATCH = 11,      /* a JSON Patch (RFC 6902) operation could not be
+                                    * applied: an unknown op, a malformed op object, a
+                                    * missing/absent target, a failed `test`. The op
+                                    * index and path ride yeptris_last_error(); the
+                                    * document is unchanged (query.h, #1946) */
 } YeptrisStatus;
 
 /* Message of the most recent failure on the calling thread, with its

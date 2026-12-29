@@ -38,7 +38,9 @@ extern "C" {
     X(YEP_ERR_INVALID_ESCAPE, "invalid escape sequence in double-quoted scalar")                   \
     X(YEP_ERR_BAD_DIRECTIVE, "invalid or unsupported directive")                                   \
     X(YEP_ERR_INTERNAL, "internal invariant violation")                                            \
-    X(YEP_ERR_SCHEMA, "required descriptor node missing")
+    X(YEP_ERR_SCHEMA, "required descriptor node missing")                                          \
+    X(YEP_ERR_POINTER, "JSON Pointer: invalid syntax or no such value")                            \
+    X(YEP_ERR_PATCH, "JSON Patch: operation could not be applied")
 
 typedef enum {
 #define YEP_ERROR_ENUM(code, str) code,

@@ -437,8 +437,17 @@ static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t r
 YEPTRIS_API yeptris_plan_result*
 yeptris_tape_plan_walk(const yeptris_json_tape* tape, const yeptris_plan* plan, YeptrisStatus* st) {
     /* item 07: the lenient tape's columns are lazy — materialize (a
-     * cache write through a const view; idempotent) */
-    yeptris_tape_columns((yeptris_json_tape*)tape);
+     * cache write through a const view; idempotent). The columns are the
+     * tape's lazy auxiliary block, carved on first touch, so the call
+     * can fail there: the contract's failure arm is honored before
+     * anything reads the columns (dom.c:1566's law) — a failed column
+     * carve reads MEMORY here, never a NULL kinds walk. */
+    if (yeptris_tape_columns((yeptris_json_tape*)tape) != 0) {
+        if (st != NULL) {
+            *st = YEPTRIS_ERROR_MEMORY;
+        }
+        return NULL;
+    }
     if (st != NULL) {
         *st = YEPTRIS_OK;
     }

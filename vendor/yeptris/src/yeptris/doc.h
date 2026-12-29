@@ -67,6 +67,13 @@ extern "C" {
 yep_dom* yep_doc_dom(yeptris_document* doc);
 yeptris_node* yep_handle_new(yeptris_document* doc, uint32_t id);
 
+/* Releases everything the document owns (dom, lazy tape, finish pool,
+ * the transcoded copy) but keeps the handle and its mutex — the query
+ * patch face's atomic swap-in (query/patch.c frees the caller's old
+ * contents, then adopts the scratch document's fields). The document
+ * holds no root afterwards. */
+void yep_doc_release_contents(yeptris_document* doc);
+
 /* parse.c's sink-entry seam (#902): the DOM route's exact front-end and
  * engine run into a caller sink — no DOM, no tape. Statuses are the
  * parse route's (OK, or PARSE / DEPTH / ENCODING / MEMORY; the sink's

@@ -130,8 +130,9 @@ YEPTRIS_API const YeptrisEvent* yeptris_iterparse_next(YeptrisIterparse it, size
             }
             size_t nlen = 0;
             int kept_raw = 0;
-            char* norm = yep_engine_normalize_breaks(sys, it->buf + it->cursor,
-                                                     it->len - it->cursor, &nlen, &kept_raw);
+            const char* nsrc = it->buf != NULL ? it->buf : ""; /* NULL+0 is UB */
+            char* norm = yep_engine_normalize_breaks(sys, nsrc + it->cursor, it->len - it->cursor,
+                                                     &nlen, &kept_raw);
             if (norm != NULL) {
                 it->norm = norm;
                 it->buf = norm;
@@ -139,6 +140,10 @@ YEPTRIS_API const YeptrisEvent* yeptris_iterparse_next(YeptrisIterparse it, size
                 it->cursor = 0; /* the copy starts at its own zero */
             }
         }
+        /* the run base: a BOM-only UTF-16 source transcodes to NO bytes
+         * and leaves buf NULL — the runs ride a non-NULL base (NULL+0 is
+         * UB, UBSan's pointer-overflow) */
+        const char* run_base = it->buf != NULL ? it->buf : "";
         if (it->done && it->pending_stream_end && it->next >= it->store.n) {
             it->pending_stream_end = 0;
             if (!it->emitted_stream_start) {
@@ -212,9 +217,9 @@ YEPTRIS_API const YeptrisEvent* yeptris_iterparse_next(YeptrisIterparse it, size
                          .on_block_open = NULL,
                          .on_block_item = NULL};
         yep_text_stats pst;
-        yep_text_active()->scan_stats(it->buf + it->cursor, it->len - it->cursor, &pst);
+        yep_text_active()->scan_stats(run_base + it->cursor, it->len - it->cursor, &pst);
         yep_engine_prepare(eng, &pst);
-        int rc = yep_engine_run(eng, it->buf + it->cursor, it->len - it->cursor, &sink);
+        int rc = yep_engine_run(eng, run_base + it->cursor, it->len - it->cursor, &sink);
         size_t pos = yep_engine_pos(eng);
         /* the error slot lives inside the engine and destroy munmaps it
          * (glibc serves the ~260KB engine with mmap): copy the verdict

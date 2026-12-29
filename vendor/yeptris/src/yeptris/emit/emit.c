@@ -10,6 +10,7 @@
 
 #include "../../include/yeptris/emit.h"
 #include "../doc.h"
+#include "../encoding/encoding.h"
 #include "writer.h"
 
 /* Every field reads behind ITS OWN offsetof gate — never the whole
@@ -96,6 +97,24 @@ static int opts_prefer_single_quotes(const yeptris_emit_options* opts) {
     return opts->prefer_single_quotes != 0;
 }
 
+static yep_encoding opts_encoding(const yeptris_emit_options* opts) {
+    /* size-versioned (#1951): the encoding field is the LAST appended
+     * one — a caller compiled against the smaller struct keeps UTF-8,
+     * and a value outside the enum rides the default with it. */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, encoding) + sizeof(int))) {
+        return YEP_ENC_UTF8;
+    }
+    switch (opts->encoding) {
+    case YEPTRIS_EMIT_ENCODING_UTF16LE:
+        return YEP_ENC_UTF16LE;
+    case YEPTRIS_EMIT_ENCODING_UTF16BE:
+        return YEP_ENC_UTF16BE;
+    default:
+        return YEP_ENC_UTF8;
+    }
+}
+
 /* The emitter's SCRATCH rides the document's allocator (#904 item 3):
  * sc_dec and the streaming window are emitter-internal (never leak
  * into caller hands), so the fail-injection harness — a counting
@@ -172,11 +191,13 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     if (em.w.canonical && !yep_nametab_init(&em.canon_names, emit_sys(em.doc))) {
         return 0;
     }
-    if (buf == NULL) {
+    yep_encoding enc = opts_encoding(opts);
+    if (buf == NULL && enc == YEP_ENC_UTF8) {
         /* the size query: the dry pass counts, and with no wet pass to
          * feed there is no memo to record — no allocation at all (the
          * canonical name table, when the options asked for it, still
-         * owns its own) */
+         * owns its own). A UTF-16 size query cannot count without the
+         * code points, so it takes the staged pass below (#1951). */
         size_t need = yep_emit_run(&em, 1);
         if (em.canon_names.sys != NULL) {
             yep_nametab_free(&em.canon_names);
@@ -220,14 +241,70 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
         return 0;
     }
     scr[wrote] = '\0';
-    if (cap >= wrote + 1) {
-        memcpy(buf, scr, wrote + 1); /* the document and its terminator */
+    size_t ret = wrote;
+    if (enc != YEP_ENC_UTF8) {
+        /* #1951: the flush transcode. A UTF-16 document is 2x its ASCII
+         * source, so it never expands in place: the staged UTF-8 crosses
+         * into a document-owned block here (BOM first — libyaml's rule).
+         * The block's slack carries the terminator. */
+        unsigned char* enc_out = NULL;
+        size_t enc_len = 0;
+        if (yep_utf8_to_utf16(emit_sys(em.doc), enc == YEP_ENC_UTF16BE, (const unsigned char*)scr,
+                              wrote, &enc_out, &enc_len) != 0) {
+            yep_free(emit_sys(em.doc), scr);
+            if (em.canon_names.sys != NULL) {
+                yep_nametab_free(&em.canon_names);
+            }
+            return 0;
+        }
+        yep_free(emit_sys(em.doc), scr);
+        scr = (char*)enc_out;
+        ret = enc_len;
+        scr[ret] = '\0';
+    }
+    if (buf != NULL && cap >= ret + 1) {
+        memcpy(buf, scr, ret + 1); /* the document and its terminator */
     }
     yep_free(emit_sys(em.doc), scr);
     if (em.canon_names.sys != NULL) {
         yep_nametab_free(&em.canon_names);
     }
-    return wrote;
+    return ret;
+}
+
+/* #1951: the trusted route's encoded flush. The one-pass, no-allocation
+ * law above is the UTF-8 DEFAULT's — a UTF-16 document cannot expand in
+ * place, so the encoded form stages through the caller-buffer route
+ * (the exact size, then one fill) and hands the caller what fits: the
+ * whole document with its terminator when it fits, a real byte prefix
+ * when it does not, and the exact encoded size either way (the retry
+ * with cap >= ret + 1 writes identical bytes). */
+static size_t yep_serialize_into_trusted_enc(YeptrisDocument handle,
+                                             const yeptris_emit_options* opts, char* buf,
+                                             size_t cap) {
+    size_t need = yeptris_serialize_into_ex(handle, opts, NULL, 0);
+    if (need == 0) {
+        return 0;
+    }
+    const yep_allocator* sys = emit_sys((const yeptris_document*)handle);
+    unsigned char* staged = (unsigned char*)yep_alloc(sys, need + 1);
+    if (staged == NULL) {
+        return 0;
+    }
+    size_t got = yeptris_serialize_into_ex(handle, opts, (char*)staged, need + 1);
+    if (got != need) { /* the walk is deterministic; a mismatch is a bug */
+        yep_free(sys, staged);
+        return 0;
+    }
+    size_t copy = need < cap ? need : cap - 1;
+    if (copy > 0) {
+        memcpy(buf, staged, copy);
+    }
+    if (need < cap) {
+        buf[need] = '\0';
+    }
+    yep_free(sys, staged);
+    return need;
 }
 
 YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
@@ -235,6 +312,9 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
                                                   size_t cap) {
     if (handle == NULL || buf == NULL || cap == 0) {
         return 0;
+    }
+    if (opts_encoding(opts) != YEP_ENC_UTF8) {
+        return yep_serialize_into_trusted_enc(handle, opts, buf, cap);
     }
     yep_emitter em;
     em.w.sc_dec = NULL;
@@ -384,6 +464,33 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
             yep_nametab_free(&em.canon_names);
         }
         return NULL;
+    }
+    yep_encoding enc = opts_encoding(opts);
+    if (enc != YEP_ENC_UTF8) {
+        /* #1951: the flush transcode. The staged UTF-8 is the malloc'd
+         * route's own buffer; the encoded replacement comes from the
+         * SYSTEM allocator ON PURPOSE (#904 item 3) — this buffer is
+         * RETURNED, so the host's free() must own it. The block's slack
+         * (room = 2n + 8) carries the terminator. */
+        unsigned char* enc_out = NULL;
+        size_t enc_len = 0;
+        if (yep_utf8_to_utf16(yep_system_allocator(), enc == YEP_ENC_UTF16BE,
+                              (const unsigned char*)out, wrote, &enc_out, &enc_len) != 0) {
+            free(out);
+            if (em.canon_names.sys != NULL) {
+                yep_nametab_free(&em.canon_names);
+            }
+            return NULL;
+        }
+        free(out);
+        if (em.canon_names.sys != NULL) {
+            yep_nametab_free(&em.canon_names);
+        }
+        enc_out[enc_len] = '\0';
+        if (len != NULL) {
+            *len = enc_len;
+        }
+        return (char*)enc_out;
     }
     if (em.w.cap - (wrote + 1) > em.w.cap / 8) {
         char* tight = (char*)realloc(out, wrote + 1);
@@ -677,6 +784,38 @@ YEPTRIS_API char* yeptris_serialize(YeptrisDocument handle, size_t* len) {
     return yeptris_serialize_ex(handle, NULL, len);
 }
 
+/* #1951: the streaming route's encoded flush. The writer cuts its window
+ * anywhere (wr_maybe_flush, the chunked put), so the encoder carries an
+ * incomplete UTF-8 sequence across cuts and hands the sink WHOLE UTF-16
+ * chunks; the BOM rides the first flush (libyaml's stream-start rule).
+ * The window's encoded twin is 2x its size — the route's memory bound is
+ * the same law, one constant larger. */
+typedef struct {
+    yeptris_emit_sink sink; /* the caller's sink */
+    void* ctx;
+    yep_utf16_writer enc;
+    unsigned char* buf; /* the encoded chunk */
+    size_t cap;
+    size_t total; /* encoded bytes handed over */
+} yep_enc_sink;
+
+static int yep_enc_sink_flush(void* ctxx, const char* bytes, size_t len) {
+    yep_enc_sink* s = (yep_enc_sink*)ctxx;
+    size_t out_len = 0;
+    if (yep_utf16_encode(&s->enc, (const unsigned char*)bytes, len, s->buf, s->cap, &out_len,
+                         NULL) != 0) {
+        return 1; /* abort: the emitter's own UTF-8 is well-formed by construction */
+    }
+    if (out_len == 0) {
+        return 0; /* a cut inside a sequence: nothing complete to hand over yet */
+    }
+    if (s->sink(s->ctx, (const char*)s->buf, out_len) != 0) {
+        return 1;
+    }
+    s->total += out_len;
+    return 0;
+}
+
 /* Streaming writer (13C): the writer appends linearly (nothing is
  * back-patched), so flushing at a high-water mark is always safe —
  * memory stays bounded by the mark, never the document. */
@@ -743,8 +882,37 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
      * than the window used to memcpy straight past it) */
     em.w.cap = YEP_EMIT_WATERMARK * 2;
     em.w.sink_aborted = 0;
+    /* #1951: the encoder sits between the writer and the caller's sink */
+    yep_encoding enc = opts_encoding(opts);
+    yep_enc_sink encs;
+    memset(&encs, 0, sizeof(encs));
+    if (enc != YEP_ENC_UTF8) {
+        encs.sink = sink;
+        encs.ctx = ctx;
+        yep_utf16_writer_init(&encs.enc, enc == YEP_ENC_UTF16BE);
+        encs.cap = yep_utf16_room(em.w.cap);
+        encs.buf = (unsigned char*)yep_alloc(emit_sys(em.doc), encs.cap);
+        if (encs.buf == NULL) {
+            yep_free(emit_sys(em.doc), window);
+            if (em.canon_names.sys != NULL) {
+                yep_nametab_free(&em.canon_names);
+            }
+            return 0;
+        }
+        em.w.sink = yep_enc_sink_flush;
+        em.w.sink_ctx = &encs;
+    }
     size_t total = yep_emit_run(&em, 0);
-    if (em.w.len > 0 && !em.w.sink_aborted) {
+    if (enc != YEP_ENC_UTF8) {
+        /* the tail goes through the encoder too (an EMPTY stream still
+         * writes its BOM); the writer's own count is in UTF-8 bytes, so
+         * the route answers with the encoder's total */
+        if (!em.w.sink_aborted && yep_enc_sink_flush(&encs, window, em.w.len) != 0) {
+            em.w.sink_aborted = 1;
+        }
+        total = encs.total;
+        yep_free(emit_sys(em.doc), encs.buf);
+    } else if (em.w.len > 0 && !em.w.sink_aborted) {
         if (sink(ctx, window, em.w.len) != 0) {
             em.w.sink_aborted = 1;
         } else {
