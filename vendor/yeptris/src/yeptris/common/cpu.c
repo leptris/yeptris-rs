@@ -3,7 +3,7 @@
  * Advanced flags come from __builtin_cpu_supports where available.
  */
 
-#include <stdatomic.h>
+#include "yep_atomic.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -73,14 +73,15 @@ static yep_cpu_features yep_cpu_compute(void) {
     return f;
 }
 
-static _Atomic yep_cpu_features yep_cpu_cached;
+static yep_atomic(yep_cpu_features) yep_cpu_cached;
 
 yep_cpu_features yep_cpu_detect(void) {
-    yep_cpu_features f = atomic_load_explicit(&yep_cpu_cached, memory_order_acquire);
+    yep_cpu_features f;
+    yep_atomic_load(&yep_cpu_cached, &f);
     if (!f.detected) {
         f = yep_cpu_compute();
         f.detected = 1;
-        atomic_store_explicit(&yep_cpu_cached, f, memory_order_release);
+        yep_atomic_store(&yep_cpu_cached, &f);
     }
     return f;
 }
@@ -89,8 +90,9 @@ int yep_cpu_count(void) {
     /* atomic-lazy (the feature snapshot's pattern): sysconf/sysctl is
      * a syscall per call — the batch parity gate (n=1 within +-2% of
      * the plain parse) cannot pay it on every entry */
-    static _Atomic int cached = 0;
-    int n = atomic_load_explicit(&cached, memory_order_acquire);
+    static yep_atomic(int) cached = 0;
+    int n;
+    yep_atomic_load(&cached, &n);
     if (n > 0) {
         return n;
     }
@@ -110,6 +112,6 @@ int yep_cpu_count(void) {
     if (n > 256) {
         n = 256;
     }
-    atomic_store_explicit(&cached, n, memory_order_release);
+    yep_atomic_store(&cached, &n);
     return n;
 }

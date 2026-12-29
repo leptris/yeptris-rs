@@ -323,7 +323,10 @@ static void yep_neon_scan_stats(const char* s, size_t len, yep_text_stats* out) 
             a_am = vpadalq_u8(a_am, vandq_u8(vceqq_u8(v, kamp), one));
             /* c-printable-ASCII violations, non-ASCII masked out:
              * b < 0x20 except TAB/LF/CR, plus DEL */
-            uint8x16_t is_ascii = vcltzq_s8(vreinterpretq_s8_u8(veorq_u8(v, k80)));
+            /* vcltzq_s8 spelled as vcltq_s8 against zero: the
+             * compare-to-zero forms are absent from GCC 4.8's
+             * arm_neon.h (the manylinux2014 aarch64 cross, 4.8.5) */
+            uint8x16_t is_ascii = vcltq_s8(vreinterpretq_s8_u8(veorq_u8(v, k80)), vdupq_n_s8(0));
             uint8x16_t lo = vcltq_u8(v, klow20);
             uint8x16_t allowed =
                 vorrq_u8(vceqq_u8(v, ktab9), vorrq_u8(vceqq_u8(v, klf), vceqq_u8(v, kcr)));

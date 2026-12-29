@@ -14,15 +14,13 @@
 
 #define NUM_BUF 80
 
-/* strips '_' and ',' into a NUL-terminated stack buffer; returns the
- * cleaned length (the raw length when nothing needed stripping —
- * callers then use the original bytes) */
+/* strips '_' and ',' into a NUL-terminated buffer; returns the cleaned
+ * length. The caller sizes `buf` to at least len + 1 bytes (the stack
+ * NUM_BUF for short text, a heap copy for longer — the copy is never
+ * truncated: a long fraction or exponent must still convert). */
 static size_t num_clean(const char* p, uint32_t len, char* buf) {
-    if (memchr(p, '_', len) == NULL && memchr(p, ',', len) == NULL) {
-        return len; /* caller reads p directly */
-    }
     size_t o = 0;
-    for (uint32_t i = 0; i < len && o + 1 < NUM_BUF; i++) {
+    for (uint32_t i = 0; i < len; i++) {
         char c = p[i];
         if (c == '_' || c == ',') {
             continue;
@@ -115,20 +113,18 @@ int yep_num_i64(const char* p, uint32_t len, int64_t* out) {
     if (p == NULL || len == 0) {
         return 1;
     }
-    char buf[NUM_BUF];
-    size_t l = num_clean(p, len, buf);
-    const char* num =
-        (l == len && memchr(p, '_', len) == NULL && memchr(p, ',', len) == NULL) ? p : buf;
-    if (num != p) {
-        /* cleaned copy already NUL-terminated by num_clean */
-    } else {
-        if (l >= NUM_BUF) {
+    char sbuf[NUM_BUF];
+    char* heap = NULL;
+    char* buf = sbuf;
+    if (len >= NUM_BUF) {
+        heap = (char*)malloc((size_t)len + 1);
+        if (heap == NULL) {
             return 1;
         }
-        memcpy(buf, num, l);
-        buf[l] = '\0';
-        num = buf;
+        buf = heap;
     }
+    size_t l = num_clean(p, len, buf);
+    int rc = 1;
     int base = 10;
     const char* s = buf;
     if (buf[0] == '-' || buf[0] == '+') {
@@ -167,13 +163,13 @@ int yep_num_i64(const char* p, uint32_t len, int64_t* out) {
              * too (UBSan: 2222222222222222222 * 10 overflowed, the
              * nightly's round on the combined build) */
             if (v > (LLONG_MAX - (long long)d) / 10) {
-                return 1;
+                goto done;
             }
             v = v * 10 + d;
             q++;
         }
         if (v > LLONG_MAX / 3600) {
-            return 1;
+            goto done;
         }
         v *= 3600; /* e0 weight */
         if (sign < 0)
@@ -191,91 +187,119 @@ int yep_num_i64(const char* p, uint32_t len, int64_t* out) {
                  * 999999999999999999 * 10, the nightly's run
                  * 39049702014) */
                 if (g > (LLONG_MAX - (long long)dg) / 10) {
-                    return 1;
+                    goto done;
                 }
                 g = g * 10 + dg;
                 q++;
                 d++;
             }
             if (d == 0) {
-                return 1;
+                goto done;
             }
             long long w = groups == 0 ? 60 : 1; /* e1 then e2 */
             if (g > LLONG_MAX / w || v > LLONG_MAX - g * w) {
-                return 1;
+                goto done;
             }
             v += g * w;
             groups++;
         }
         if (groups == 0 || *q != '\0') {
-            return 1;
+            goto done;
         }
         *out = v;
-        return 0;
+        rc = 0;
+        goto done;
     }
     char* end = NULL;
     errno = 0;
     long long v = strtoll(buf, &end, base);
     if (end == buf || *end != '\0' || errno == ERANGE) {
-        return 1;
+        goto done;
     }
     *out = (int64_t)v;
-    return 0;
+    rc = 0;
+done:
+    free(heap);
+    return rc;
 }
 
 int yep_num_f64(const char* p, uint32_t len, double* out) {
     if (p == NULL || len == 0) {
         return 1;
     }
-    char buf[NUM_BUF];
-    size_t l = num_clean(p, len, buf);
-    const char* num =
-        (l == len && memchr(p, '_', len) == NULL && memchr(p, ',', len) == NULL) ? p : buf;
-    /* 08B fast path: the common decimal shape converts exactly with
-     * integer arithmetic; everything else falls to strtod */
-    {
+    char sbuf[NUM_BUF];
+    char* heap = NULL;
+    char* num = sbuf;
+    size_t l = len;
+    if (memchr(p, '_', len) == NULL && memchr(p, ',', len) == NULL) {
+        /* 08B fast path: the common decimal shape converts exactly with
+         * integer arithmetic; everything else falls to strtod */
+        double fast;
+        if (fast_double(p, len, &fast)) {
+            *out = fast;
+            return 0;
+        }
+        /* NUL-terminated copy for the conversion below: stack for the
+         * short case (the hot path), heap past NUM_BUF — a long fraction
+         * or exponent must convert, never truncate or decline (#1962) */
+        if (len < NUM_BUF) {
+            memcpy(sbuf, p, len);
+            sbuf[len] = '\0';
+        } else {
+            heap = (char*)malloc((size_t)len + 1);
+            if (heap == NULL) {
+                return 1;
+            }
+            memcpy(heap, p, len);
+            heap[len] = '\0';
+            num = heap;
+        }
+    } else {
+        /* cleaned copy ('_'/',' stripped): never truncated */
+        if (len >= NUM_BUF) {
+            heap = (char*)malloc((size_t)len + 1);
+            if (heap == NULL) {
+                return 1;
+            }
+            num = heap;
+        }
+        l = num_clean(p, len, num);
         double fast;
         if (fast_double(num, l, &fast)) {
+            free(heap);
             *out = fast;
             return 0;
         }
     }
-    if (num != p) {
-        /* cleaned copy is NUL-terminated */
-    } else {
-        if (l >= NUM_BUF) {
-            return 1;
-        }
-        memcpy(buf, num, l);
-        buf[l] = '\0';
-        num = buf;
-    }
+    int rc = 1;
     /* .inf / .nan family (sign allowed on inf) */
     {
-        const char* s = buf;
+        const char* s = num;
         size_t sl = l;
-        if (s[0] == '-' || s[0] == '+') {
+        if (sl > 0 && (s[0] == '-' || s[0] == '+')) {
             s++;
             sl--;
         }
         if (sl == 4 && s[0] == '.') {
             if ((s[1] == 'i' || s[1] == 'I') && (s[2] == 'n' || s[2] == 'N') &&
                 (s[3] == 'f' || s[3] == 'F')) {
-                *out = (buf[0] == '-') ? -INFINITY : INFINITY;
-                return 0;
+                *out = (num[0] == '-') ? -INFINITY : INFINITY;
+                rc = 0;
+                goto done;
             }
             if ((s[1] == 'n' || s[1] == 'N') && (s[2] == 'a' || s[2] == 'A') &&
                 (s[3] == 'n' || s[3] == 'N')) {
                 *out = NAN;
-                return 0;
+                rc = 0;
+                goto done;
             }
         }
     }
     /* sexagesimal float — Psych's fold: weights 60**|e-2|, sign on
      * the first component, the fraction on the LAST component
      * (1:30.5 -> 1*3600 + 30.5*60 = 5430.0). */
-    if (memchr(buf, ':', l) != NULL) {
-        const char* s = buf;
+    if (memchr(num, ':', l) != NULL) {
+        const char* s = num;
         double sign = 1.0;
         if (s[0] == '-' || s[0] == '+') {
             if (s[0] == '-')
@@ -305,7 +329,7 @@ int yep_num_f64(const char* p, uint32_t len, double* out) {
                 d++;
             }
             if (d == 0) {
-                return 1;
+                goto done;
             }
             if (*q == '.') {
                 double frac = 0.0, scale = 0.1;
@@ -324,20 +348,25 @@ int yep_num_f64(const char* p, uint32_t len, double* out) {
         }
         (void)last;
         if (groups == 0 || *q != '\0') {
-            return 1;
+            goto done;
         }
         *out = v;
-        return 0;
+        rc = 0;
+        goto done;
     }
-    char* end = NULL;
-    errno = 0;
-    double v = strtod(buf, &end);
-    if (end == buf || *end != '\0') {
-        return 1;
+    {
+        char* end = NULL;
+        errno = 0;
+        double v = strtod(num, &end);
+        if (end != num && *end == '\0') {
+            *out = v;
+            rc = 0;
+        }
+        (void)errno;
     }
-    (void)errno;
-    *out = v;
-    return 0;
+done:
+    free(heap);
+    return rc;
 }
 
 int yep_num_bool(const char* p, uint32_t len) {

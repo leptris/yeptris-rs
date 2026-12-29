@@ -4,11 +4,10 @@
  * every extern resolves on every platform.
  */
 
-#include <stdatomic.h>
-
+#include "simd_text.h"
 #include "cpu.h"
 #include "port.h"
-#include "simd_text.h"
+#include "yep_atomic.h"
 
 extern const yep_text_kernels yep_text_kernels_scalar;
 
@@ -37,13 +36,14 @@ static const yep_text_kernels* yep_text_pick(void) {
     return &yep_text_kernels_scalar;
 }
 
-static _Atomic(const yep_text_kernels*) yep_text_cached;
+static yep_atomic(const yep_text_kernels*) yep_text_cached;
 
 const yep_text_kernels* yep_text_active(void) {
-    const yep_text_kernels* k = atomic_load_explicit(&yep_text_cached, memory_order_acquire);
+    const yep_text_kernels* k;
+    yep_atomic_load(&yep_text_cached, &k);
     if (k == NULL) {
         k = yep_text_pick();
-        atomic_store_explicit(&yep_text_cached, k, memory_order_release);
+        yep_atomic_store(&yep_text_cached, &k);
     }
     return k;
 }

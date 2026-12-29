@@ -18,10 +18,13 @@
  *
  * Byte contract — identical to emit_json_node_p over the DOM
  * dom_from_tape builds from the same tape, by construction:
- *   - typed tokens ride json_typed_token (the #739 resolver both walks
- *     share: same predicates, same printer); a declined token quotes its
- *     span through the escape loop, exactly like the json_clean=0 node
- *     the materializer would record for it;
+ *   - typed tokens spell from their record kind (the #1935 law: the
+ *     record kind IS the spelling for null/true/false and for an INT
+ *     span the walk validated at record time), a FLOAT rides
+ *     json_typed_token (the #739 resolver both walks share: same
+ *     predicates, same printer); a declined token quotes its span through
+ *     the escape loop, exactly like the json_clean=0 node the
+ *     materializer would record for it;
  *   - strings take the raw quote+memcpy+quote write when
  *     yep_scan_json_clean proves the span (the fact the materializer
  *     records per node), the escape loop otherwise; an escaped source
@@ -36,6 +39,29 @@
  * unbalanced tape, a depth past the walk's own bound. Pretty output
  * never reaches this route (its depth/indent bookkeeping is the
  * generic path's).
+ *
+ * The #1935 remainder (the tape write's own loop was 44% of this lane's
+ * samples, 25% the resolver and 15% the token writer — four out-of-line
+ * calls and a 64-byte token struct per map member):
+ *   - a scalar's spelling has a FAST arm answered in registers (the
+ *     literals, an INT span, a clean STR) and a SLOW arm out of line
+ *     (FLOAT through json_typed_token, a span that needs the escape
+ *     loop). The fast arm is force-inlined (TQ_ALWAYS) — small now that
+ *     the slow arms and the SSOT scan are out of it; the earlier
+ *     forced-inline dead end carried the whole resolver, probe and all,
+ *     at every scalar site (the generation lanes paid 5-10% of frame
+ *     growth for it);
+ *   - the token struct is 16 bytes (was 64: the float scratch moved to
+ *     the walk's own frame), and the write goes through the cursor
+ *     directly (tq_put) instead of a second out-of-line call;
+ *   - the level flags live in a register and touch the stack only on a
+ *     push (the per-pair `lvl[depth]` load/store was a store-forwarding
+ *     chain on every map member);
+ *   - the walk's cursor holds len/cap/last/reserve in registers between
+ *     tokens: one pointer compare is the room test, and the writer's own
+ *     door (tq_room -> wr_grow, the escape loop's wr_put/wr_byte) is
+ *     entered only to grow or to spell an escaped span — the same
+ *     reservation law and the same byte primitives, one engine.
  */
 
 #include "writer.h"
@@ -85,7 +111,23 @@ static int tq_rec_ok(uint8_t kind, uint32_t len) {
  * value's decoded bytes overwrite the key's before they are written
  * (the parity sweep's `{"dé":"eé"}`: the key came out "eé").
  * Short strings decode on the stack; a longer span takes a doc-allocator
- * scratch that lives to the walk's end. */
+ * scratch that lives to the walk's end. The float re-spelling scratch
+ * rides here too (it outlives the token that pointed at it — the
+ * #1829 byte-equality pin: a buffer inside the token died with its
+ * frame). */
+/* The #1935 remainder: the two hot helpers below are small enough to want
+ * inlining (the probe's long tail moved out of line for exactly this), and
+ * LTO's cost model still left them as calls — the forced-inline dead end
+ * was an earlier, much larger resolver (the whole SSOT scan inlined into
+ * it); this cut keeps the bodies at a few instructions' worth of work. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TQ_ALWAYS __forceinline
+#elif defined(__GNUC__)
+#define TQ_ALWAYS __attribute__((always_inline)) inline
+#else
+#define TQ_ALWAYS inline
+#endif
+
 #define TQ_SLOTS 2
 #define TQ_SLOT_TOKEN 0
 #define TQ_SLOT_PAIR 1
@@ -98,24 +140,18 @@ typedef struct yep_tq {
     char* heap[TQ_SLOTS]; /* the heap scratch per slot (len > sbuf) */
     uint32_t heap_cap[TQ_SLOTS];
     char sbuf[TQ_SLOTS][1024]; /* short escaped strings decode on the stack */
+    char numbuf[TQ_SLOTS][48]; /* FLOAT: the 39-byte strtod copy + NUL, then the spelling */
 } yep_tq;
 
 /* A resolved JSON token: [quotes] tp[0..tl) [quotes] through one
  * reservation, or esc = the span rides emit_dq_json's escape loop.
- * numbuf is the token's OWN storage for a re-spelled number (48 bytes,
- * json_typed_token's scratch contract: the 39-byte strtod copy + NUL,
- * then the spelling): the float arm prints into the caller's buffer and
- * points tp at it, and the write happens in the CALLER's frame, after
- * tq_resolve has returned — a buffer local to tq_resolve died there
- * (stack-use-after-return: garbage digits on the Linux Debug builds;
- * found by the #1829 byte-equality pin). tp points into numbuf, at
- * the source span, or at a static word — whichever outlives the token. */
+ * 16 bytes: the fast arm answers it in registers (the #1935 cut), and
+ * the slow arm fills the same shape. */
 typedef struct yep_tq_tok {
     const char* tp;
     uint32_t tl;
-    int quoted;
-    int esc;
-    char numbuf[48];
+    uint8_t quoted;
+    uint8_t esc;
 } yep_tq_tok;
 
 /* Room for `total` more bytes. The growable route only (grow=1, no
@@ -129,14 +165,6 @@ static inline int tq_room(yep_writer* w, size_t total) {
         }
     }
     return 1;
-}
-
-/* The reservation stays honest after a direct write (the #739 lane-1
- * law): the escape loop's wr_put consults w->reserve between tokens. */
-static void tq_commit(yep_writer* w, size_t total, char last) {
-    w->reserve = total <= w->reserve ? w->reserve - total : 0;
-    w->len += total;
-    w->last = last;
 }
 
 /* The separator / colon writers: one or two bytes by store (the lengths
@@ -185,22 +213,35 @@ static void tq_scratch_release(yep_tq* c) {
     }
 }
 
-/* Resolves one scalar record to its JSON spelling (the header's
- * contract). Returns 0 only on a scratch allocation failure (oom set). */
-static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t len,
-                      yep_tq_tok* t) {
-    /* The record's kind IS the spelling for the four token classes the
-     * walk validated at record time (#1935): tape.c's literal arm matched
-     * `true`/`false`/`null` byte for byte and checked the boundary, and its
-     * digits-only arm (strict_nums=1 — this route's only producer,
-     * parse_json's clean walk) proved an INT record to be exactly JSON's
-     * -?(0|[1-9][0-9]*). json_typed_token re-derived both — the bool's
-     * 8-word case-insensitive scan and json_int_token's digit loop were
-     * 11% of the medium generation lane — to answer what the kind already
-     * says; the DOM walk it must match writes the same bytes (the
-     * materializer's node carries the literal's own text, and its INT arm
-     * keeps JSON-shaped source text raw). FLOAT still rides the resolver:
-     * its shortest-round-trip spelling is the printer's, not the source's. */
+/* The clean fact for a record's span — this walk's shape of it (#1935).
+ * The tapes this route reads have ONE producer: parse_json's lazy route,
+ * the fused walk at parse.c with clean_only=1. Its STR records cannot
+ * carry a quote (the scan closed the string on the first unescaped one),
+ * cannot carry a C0 control (raw controls reject, and clean_only rejects
+ * every high byte), so such a span is JSON-clean — the yep_scan_json_clean
+ * fact the materializer records per node — EXACTLY when it carries no
+ * backslash. One SWAR test per word instead of the SSOT's three: the probe
+ * sits on every string of every document, and its three tests plus their
+ * lane masks were a quarter of this lane (the #1935 remainder profile; the
+ * no-probe experiment read 1.49x). A span the test declines rides the SSOT
+ * in tq_spell_slow — the dirty path's verdict stays the fact's own, never
+ * this route's guess. TapeJsonRoute.CleanSpansAreBackslashFree pins the
+ * invariant against the producer, and the corpus FNV faces pin the bytes. */
+static TQ_ALWAYS int tq_span_clean(const char* p, uint32_t len, const char* end) {
+    return !yep_span_has_short(p, len, '\\', end);
+}
+
+/* The FAST spelling — the shapes every real document is made of, answered
+ * without a call: the four literal classes the record kind IS (#1935: the
+ * walk validated `true`/`false`/`null` byte for byte and an INT span's
+ * JSON digit grammar at record time, so no byte is re-derived) and a
+ * string whose span tq_span_clean proves (the fact the materializer
+ * records per node). Returns 0 for the slow arm: a FLOAT (its
+ * shortest-round-trip spelling is the printer's, not the source's) and a
+ * span the probe declines (escapes, or the non-JSON bytes a hand-built
+ * tape can carry — the SSOT rules there, never this route's guess). */
+static TQ_ALWAYS int tq_spell(uint8_t kind, const char* p, uint32_t len, const char* end,
+                              yep_tq_tok* t) {
     switch (kind) {
     case YEP_T_NULL:
         t->tp = "null";
@@ -226,18 +267,40 @@ static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t
         t->quoted = 0;
         t->esc = 0;
         return 1;
+    case YEP_T_STR:
+        if (tq_span_clean(p, len, end)) {
+            t->tp = p;
+            t->tl = len;
+            t->quoted = 1;
+            t->esc = 0;
+            return 1;
+        }
+        return 0;
     default:
-        break;
+        return 0;
     }
+}
+
+/* The SLOW spelling, out of line on purpose (#1935: the whole resolver
+ * inlined at every scalar site was the code-size dead end — the
+ * generation lanes lost 5-10% to the frame growth). A FLOAT rides
+ * json_typed_token; a string the fast probe declined rides the fact SSOT:
+ * clean (a dirty byte the walk's own grammar cannot produce) stays raw
+ * quoted, a span with no backslash is the escape loop over the raw span, a
+ * span with one decodes into its slot's scratch first (the DOM's arena
+ * arm) and the fact decides raw or loop over the DECODED bytes. Returns 0
+ * only on a scratch allocation failure (oom set). */
+static int tq_spell_slow(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t len,
+                         yep_tq_tok* t) {
+    t->esc = 0;
     if (kind == YEP_T_FLOAT) {
         const char* tp = NULL;
         uint32_t tl = 0;
         int quoted = 0;
-        if (json_typed_token(c->w, YEPTRIS_TAG_FLOAT, p, len, t->numbuf, &tp, &tl, &quoted)) {
+        if (json_typed_token(c->w, YEPTRIS_TAG_FLOAT, p, len, c->numbuf[slot], &tp, &tl, &quoted)) {
             t->tp = tp;
             t->tl = tl;
-            t->quoted = quoted;
-            t->esc = 0;
+            t->quoted = (uint8_t)quoted;
             return 1;
         }
         /* the resolver declined: the span rides quoted through the loop
@@ -248,11 +311,10 @@ static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t
         t->esc = 1;
         return 1;
     }
-    if (yep_scan_json_clean_bounded(p, len, c->src_end)) {
+    if (yep_scan_json_clean(p, len)) {
         t->tp = p;
         t->tl = len;
         t->quoted = 1;
-        t->esc = 0;
         return 1;
     }
     if (memchr(p, '\\', len) == NULL) {
@@ -285,22 +347,9 @@ static int tq_resolve(yep_tq* c, int slot, uint8_t kind, const char* p, uint32_t
     }
 }
 
-/* Writes `pre` (the separator + key + colon bytes already assembled at
- * w->p + w->len) plus the token through one reservation. pre_len = the
- * prefix length; the prefix bytes are the caller's (written before the
- * token through the same cursor). esc tokens commit the prefix and ride
- * the loop. */
-static inline int tq_write_tok(yep_tq* c, char* q, uint32_t pre_len, const yep_tq_tok* t) {
-    yep_writer* w = c->w;
-    if (t->esc) {
-        tq_commit(w, pre_len, pre_len > 0 ? q[-1] : w->last);
-        emit_dq_json(w, t->tp, t->tl);
-        return 1;
-    }
-    uint32_t total = pre_len + t->tl + (t->quoted ? 2u : 0u);
-    /* the prefix bytes sit at q already (room was taken for them); the
-     * token's bytes follow in the same reservation when the room covers
-     * the whole — the caller reserved pre + the token's bound */
+/* Writes a clean token at q ([quotes] + span) and returns the advanced
+ * cursor. The caller holds the room (tq_room) for the token's bound. */
+static TQ_ALWAYS char* tq_put(char* q, const yep_tq_tok* t) {
     if (t->quoted) {
         *q++ = '"';
     }
@@ -311,8 +360,42 @@ static inline int tq_write_tok(yep_tq* c, char* q, uint32_t pre_len, const yep_t
     if (t->quoted) {
         *q++ = '"';
     }
-    tq_commit(w, total, (t->quoted || t->tl == 0) ? '"' : t->tp[t->tl - 1]);
+    return q;
+}
+
+/* The token's last byte (the writer's one-byte history, dry-safe: every
+ * caller here is wet). */
+static inline char tq_last(const yep_tq_tok* t) {
+    return (t->quoted || t->tl == 0) ? '"' : t->tp[t->tl - 1];
+}
+
+/* The cursor's grow door: syncs the writer's length, takes the writer's
+ * own reservation (wr_grow may move the buffer), and rebases the cursor.
+ * Returns 0 on oom with the writer's length synced. Out of line: the hot
+ * path tests the cursor against q_end in one compare and never enters. */
+static YEP_NOINLINE int tq_refit(yep_writer* w, size_t len, size_t total, char** qp, char** q,
+                                 char** q_end) {
+    w->len = len;
+    if (!tq_room(w, total)) {
+        return 0;
+    }
+    *qp = w->p;
+    *q = w->p + w->len;
+    *q_end = w->p + w->cap - 1;
     return 1;
+}
+
+/* The escape loop's door: its writer primitives (wr_put / wr_byte, the
+ * reservation door) own w->len, w->p and w->last while it runs, so the
+ * cursor syncs out around it and the caller reloads. Returns 0 when the
+ * writer's oom is set. */
+static YEP_NOINLINE int tq_esc_write(yep_writer* w, size_t len, char last, const char* tp,
+                                     uint32_t tl) {
+    w->len = len;
+    w->last = last;
+    w->reserve = 0; /* the cursor's room is spent; the primitives refill */
+    emit_dq_json(w, tp, tl);
+    return !w->oom;
 }
 
 size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* declined) {
@@ -347,19 +430,31 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
     memset(c.heap_cap, 0, sizeof(c.heap_cap));
 
     const yeptris_tape_rec* recs = t->recs;
+    const size_t count = t->count;
     const char* src = c.src;
-    uint8_t lvl[YEP_JSON_WALK_DEPTH];
+    const char* src_end = c.src_end;
+    const int compact = w->json_compact;
+    uint8_t lvl[YEP_JSON_WALK_DEPTH]; /* the SAVED parent flags (a push writes one) */
     int depth = -1;
+    uint8_t cur = 0; /* the current level's flags (== lvl[depth] while depth >= 0) */
     int root_scalar = 0;
-    const uint32_t sep_len = w->json_compact ? 1u : 2u;
-    const uint32_t colon_len = w->json_compact ? 1u : 2u;
+    const uint32_t sep_len = compact ? 1u : 2u;
+    const uint32_t colon_len = compact ? 1u : 2u;
+    /* the walk's cursor (#1935): the writer's length, capacity, last byte
+     * and reservation live in registers between tokens — they sync to the
+     * writer at the grow door (tq_refit) and around the escape loop
+     * (tq_esc_write), and once at the exit. The terminator's slot is the
+     * bound: q_end = p + cap - 1 (wr_put_raw's own law). */
+    char* qp = w->p;
+    char* q = qp;
+    char* q_end = qp + w->cap - 1;
+    char last = 0;
 
-    for (size_t i = 1; i < t->count; i++) {
+    for (size_t i = 1; i < count; i++) {
         yeptris_tape_rec r = recs[i];
         uint8_t kind = TQ_KIND(r);
         uint32_t len = TQ_LEN(r);
         const char* p = src + TQ_OFF(r);
-        char* q;
         /* the walk's token set only (tq_rec_ok): a DOC record past the
          * head, a NUM span (the lenient public entry's deferred
          * contract — never a document), a kind past the enum, the CONT
@@ -383,31 +478,36 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
             uint32_t pre = 0;
             if (depth < 0) {
                 /* the root */
-            } else if (lvl[depth] & TQ_MAP) {
-                if (!(lvl[depth] & TQ_KEY)) {
+            } else if (cur & TQ_MAP) {
+                if (!(cur & TQ_KEY)) {
                     *declined = 1; /* a container at KEY position: the DOM's
-                                    explicit "? key : " form is the generic walk's */
+                                    * explicit "? key : " form is the generic walk's */
                     goto decline;
                 }
                 /* a map VALUE: the key took the separator */
-            } else if (lvl[depth] & TQ_HAS) {
+            } else if (cur & TQ_HAS) {
                 pre = sep_len;
             }
             if ((size_t)depth + 1 >= sizeof(lvl)) {
                 *declined = 1; /* deeper than the walk's bound: not our tape */
                 goto decline;
             }
-            if (!tq_room(w, (size_t)pre + 1u)) {
-                goto oom;
+            size_t total = (size_t)pre + 1u;
+            if ((size_t)(q_end - q) < total &&
+                !tq_refit(w, (size_t)(q - qp), total, &qp, &q, &q_end)) {
+                goto oom_only;
             }
-            q = w->p + w->len;
             if (pre > 0) {
-                q = tq_sep(q, w->json_compact);
+                q = tq_sep(q, compact);
             }
             *q = (kind == YEP_T_MAP_OPEN) ? '{' : '[';
-            tq_commit(w, (size_t)pre + 1u, *q);
+            last = *q;
+            q++;
+            if (depth >= 0) {
+                lvl[depth] = cur; /* the parent's flags: the close restores them */
+            }
             depth++;
-            lvl[depth] = (kind == YEP_T_MAP_OPEN) ? TQ_MAP : 0u;
+            cur = (kind == YEP_T_MAP_OPEN) ? TQ_MAP : 0u;
             break;
         }
         case YEP_T_CLOSE: {
@@ -415,7 +515,7 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
                 *declined = 1;
                 goto decline;
             }
-            if (lvl[depth] & TQ_KEY) {
+            if (cur & TQ_KEY) {
                 /* a map's odd child (a key without its value): the
                  * materializer's MAP_END law owns that node's spelling
                  * (an empty implicit scalar, not a JSON null) — the
@@ -424,56 +524,62 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
                 *declined = 1;
                 goto decline;
             }
-            if (!tq_room(w, 1u)) {
-                goto oom;
+            if ((size_t)(q_end - q) < 1u && !tq_refit(w, (size_t)(q - qp), 1u, &qp, &q, &q_end)) {
+                goto oom_only;
             }
-            q = w->p + w->len;
-            *q = (lvl[depth] & TQ_MAP) ? '}' : ']';
-            tq_commit(w, 1u, *q);
+            *q = (cur & TQ_MAP) ? '}' : ']';
+            last = *q;
+            q++;
             depth--;
             if (depth >= 0) {
-                lvl[depth] = (uint8_t)((lvl[depth] | TQ_HAS) & ~TQ_KEY);
+                cur = (uint8_t)((lvl[depth] | TQ_HAS) & ~TQ_KEY);
             }
             break;
         }
         default: {
             /* a scalar record: key, value, or item */
-            int at_key = (depth >= 0 && (lvl[depth] & TQ_MAP) != 0 && (lvl[depth] & TQ_KEY) == 0);
+            int at_key = (depth >= 0 && (cur & (TQ_MAP | TQ_KEY)) == TQ_MAP);
             if (kind == YEP_T_STR && at_key) {
-                yep_tq_tok k;
-                if (!tq_resolve(&c, TQ_SLOT_TOKEN, kind, p, len, &k)) {
+                yep_tq_tok k = {NULL, 0, 0, 0};
+                if (!tq_spell(kind, p, len, src_end, &k) &&
+                    !tq_spell_slow(&c, TQ_SLOT_TOKEN, kind, p, len, &k)) {
                     goto oom;
                 }
                 if (k.esc) {
                     /* the key's own escape loop: [sep] then the quoted key */
-                    uint32_t pre = (lvl[depth] & TQ_HAS) ? sep_len : 0u;
-                    if (!tq_room(w, pre)) {
-                        goto oom;
+                    uint32_t pre = (cur & TQ_HAS) ? sep_len : 0u;
+                    if ((size_t)(q_end - q) < pre &&
+                        !tq_refit(w, (size_t)(q - qp), pre, &qp, &q, &q_end)) {
+                        goto oom_only;
                     }
-                    q = w->p + w->len;
                     if (pre > 0) {
-                        (void)tq_sep(q, w->json_compact);
+                        q = tq_sep(q, compact);
                     }
-                    tq_commit(w, pre, ',');
-                    emit_dq_json(w, k.tp, k.tl);
-                    if (!tq_room(w, colon_len)) {
-                        goto oom;
+                    if (!tq_esc_write(w, (size_t)(q - qp), pre > 0 ? q[-1] : last, k.tp, k.tl)) {
+                        goto oom_only;
                     }
-                    q = w->p + w->len;
-                    (void)tq_colon(q, w->json_compact);
-                    tq_commit(w, colon_len, ':');
-                    lvl[depth] |= TQ_KEY;
+                    qp = w->p;
+                    q = qp + w->len;
+                    q_end = qp + w->cap - 1;
+                    last = w->last;
+                    if ((size_t)(q_end - q) < colon_len &&
+                        !tq_refit(w, (size_t)(q - qp), colon_len, &qp, &q, &q_end)) {
+                        goto oom_only;
+                    }
+                    q = tq_colon(q, compact);
+                    last = ':';
+                    cur |= TQ_KEY;
                     break;
                 }
                 /* the fused pair: a scalar value record follows — write
                  * [sep] "key": value as ONE token; a container value
                  * writes the prefix and the next record takes over.
                  * The token starts zeroed: it is read only under `fused`,
-                 * which tq_resolve alone raises — a flow MSVC's C4701
+                 * which tq_spell alone raises — a flow MSVC's C4701
                  * cannot follow (the windows CI leg builds /W4 /WX) */
                 int fused = 0;
-                yep_tq_tok v = {NULL, 0, 0, 0, {0}};
-                if (i + 1 < t->count) {
+                yep_tq_tok v = {NULL, 0, 0, 0};
+                if (i + 1 < count) {
                     yeptris_tape_rec rv = recs[i + 1];
                     uint8_t vkind = TQ_KIND(rv);
                     if (tq_rec_ok(vkind, TQ_LEN(rv))) {
@@ -481,78 +587,90 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
                          * writes its own opener, a close is the odd
                          * child, anything else declines at the next
                          * head. Its OWN scratch slot (see yep_tq) */
-                        if (!tq_resolve(&c, TQ_SLOT_PAIR, vkind, src + TQ_OFF(rv), TQ_LEN(rv),
-                                        &v)) {
+                        if (!tq_spell(vkind, src + TQ_OFF(rv), TQ_LEN(rv), src_end, &v) &&
+                            !tq_spell_slow(&c, TQ_SLOT_PAIR, vkind, src + TQ_OFF(rv), TQ_LEN(rv),
+                                           &v)) {
                             goto oom;
                         }
                         fused = 1;
                     }
                 }
-                uint32_t pre = ((lvl[depth] & TQ_HAS) ? sep_len : 0u) + k.tl + 2u + colon_len;
+                uint32_t pre = ((cur & TQ_HAS) ? sep_len : 0u) + k.tl + 2u + colon_len;
                 uint32_t total = pre + (fused ? v.tl + (v.quoted ? 2u : 0u) : 0u);
-                if (!tq_room(w, total)) {
-                    goto oom;
+                if ((size_t)(q_end - q) < total &&
+                    !tq_refit(w, (size_t)(q - qp), total, &qp, &q, &q_end)) {
+                    goto oom_only;
                 }
-                q = w->p + w->len;
-                char* qs = q;
-                if (lvl[depth] & TQ_HAS) {
-                    q = tq_sep(q, w->json_compact);
+                if (cur & TQ_HAS) {
+                    q = tq_sep(q, compact);
                 }
-                *q++ = '"';
-                if (k.tl > 0) {
-                    wr_copy(q, k.tp, k.tl);
-                    q += k.tl;
-                }
-                *q++ = '"';
-                q = tq_colon(q, w->json_compact);
+                q = tq_put(q, &k);
+                q = tq_colon(q, compact);
                 if (fused && !v.esc) {
-                    tq_write_tok(&c, q, (uint32_t)(q - qs), &v);
-                    lvl[depth] = (uint8_t)((lvl[depth] | TQ_HAS) & ~TQ_KEY);
+                    q = tq_put(q, &v);
+                    last = tq_last(&v);
+                    cur = (uint8_t)((cur | TQ_HAS) & ~TQ_KEY);
                     i++; /* the value record is consumed */
                     break;
                 }
-                tq_commit(w, (uint32_t)(q - qs), ':');
+                last = ':';
                 if (fused) {
-                    emit_dq_json(w, v.tp, v.tl);
-                    lvl[depth] = (uint8_t)((lvl[depth] | TQ_HAS) & ~TQ_KEY);
+                    if (!tq_esc_write(w, (size_t)(q - qp), last, v.tp, v.tl)) {
+                        goto oom_only;
+                    }
+                    qp = w->p;
+                    q = qp + w->len;
+                    q_end = qp + w->cap - 1;
+                    last = w->last;
+                    cur = (uint8_t)((cur | TQ_HAS) & ~TQ_KEY);
                     i++;
                     break;
                 }
-                lvl[depth] |= TQ_KEY;
+                cur |= TQ_KEY;
                 break;
             }
             /* a value (its key wrote the separator) or an item */
-            if (depth >= 0 && (lvl[depth] & TQ_MAP) && !(lvl[depth] & TQ_KEY)) {
+            if (depth >= 0 && (cur & TQ_MAP) && !(cur & TQ_KEY)) {
                 *declined = 1; /* a non-string key: the explicit "? key : "
                                 form is the generic walk's (never this route) */
                 goto decline;
             }
-            yep_tq_tok v;
-            if (!tq_resolve(&c, TQ_SLOT_TOKEN, kind, p, len, &v)) {
+            yep_tq_tok v = {NULL, 0, 0, 0};
+            if (!tq_spell(kind, p, len, src_end, &v) &&
+                !tq_spell_slow(&c, TQ_SLOT_TOKEN, kind, p, len, &v)) {
                 goto oom;
             }
             uint32_t pre = 0;
             if (depth < 0) {
                 root_scalar = 1;
-            } else if (!(lvl[depth] & TQ_MAP) && (lvl[depth] & TQ_HAS)) {
+            } else if (!(cur & TQ_MAP) && (cur & TQ_HAS)) {
                 pre = sep_len;
             }
-            if (!tq_room(w, (size_t)pre + v.tl + 2u)) {
-                goto oom;
+            size_t total = (size_t)pre + v.tl + 2u;
+            if ((size_t)(q_end - q) < total &&
+                !tq_refit(w, (size_t)(q - qp), total, &qp, &q, &q_end)) {
+                goto oom_only;
             }
-            q = w->p + w->len;
             if (pre > 0) {
-                q = tq_sep(q, w->json_compact);
+                q = tq_sep(q, compact);
             }
-            tq_write_tok(&c, q, pre, &v);
+            if (v.esc) {
+                if (!tq_esc_write(w, (size_t)(q - qp), pre > 0 ? q[-1] : last, v.tp, v.tl)) {
+                    goto oom_only;
+                }
+                qp = w->p;
+                q = qp + w->len;
+                q_end = qp + w->cap - 1;
+                last = w->last;
+            } else {
+                q = tq_put(q, &v);
+                last = tq_last(&v);
+            }
             if (depth >= 0) {
-                lvl[depth] = (uint8_t)((lvl[depth] | TQ_HAS) & ~TQ_KEY);
+                cur = (uint8_t)((cur | TQ_HAS) & ~TQ_KEY);
             }
             break;
         }
-        }
-        if (w->oom) {
-            goto oom;
         }
     }
     if (depth >= 0) {
@@ -560,14 +678,16 @@ size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* decl
         goto decline;
     }
     /* the run-end law: a collection root closes with a newline */
-    if (!root_scalar && w->last != '\n') {
-        if (!tq_room(w, 1u)) {
-            goto oom;
+    if (!root_scalar && last != '\n') {
+        if ((size_t)(q_end - q) < 1u && !tq_refit(w, (size_t)(q - qp), 1u, &qp, &q, &q_end)) {
+            goto oom_only;
         }
-        w->p[w->len++] = '\n';
-        w->last = '\n';
-        w->reserve = w->reserve > 0 ? w->reserve - 1 : 0;
+        *q++ = '\n';
+        last = '\n';
     }
+    w->len = (size_t)(q - qp);
+    w->last = last;
+    w->reserve = (size_t)(q_end - q);
     tq_scratch_release(&c);
     return w->len;
 decline:
@@ -575,6 +695,14 @@ decline:
     w->len = 0;
     return 0;
 oom:
+    w->len = (size_t)(q - qp);
+    w->last = last;
+oom_only:
+    /* the writer's one door (wr_oom's law, writer.c): oom means "count
+     * on, touch nothing", and the primitives consult w->reserve BEFORE
+     * w->oom — so a reservation left standing behind a refused write is a
+     * write past the buffer. The cursor's room is spent here. */
+    w->reserve = 0;
     tq_scratch_release(&c);
     w->oom = 1;
     return 0;

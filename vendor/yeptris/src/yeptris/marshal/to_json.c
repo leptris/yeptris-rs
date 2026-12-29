@@ -23,11 +23,11 @@
 #include "emit/writer.h"
 
 #include <math.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/yep_atomic.h"
 #include "emit/float/api.h"
 
 #include <yeptris/marshal.h>
@@ -297,11 +297,12 @@ static int mj_discard_value_inner(mj_ctx* c) {
  * threads store the identical verdict through the atomic (the
  * cpu.c one-time-detect shape). */
 static int mj_debug_env(void) {
-    static atomic_int cached = -1;
-    int v = atomic_load_explicit(&cached, memory_order_acquire);
+    static yep_atomic(int) cached = -1;
+    int v;
+    yep_atomic_load(&cached, &v);
     if (v < 0) {
         v = getenv("MJ_DEBUG") != NULL;
-        atomic_store_explicit(&cached, v, memory_order_release);
+        yep_atomic_store(&cached, &v);
     }
     return v;
 }

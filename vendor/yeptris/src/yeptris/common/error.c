@@ -58,7 +58,7 @@ int yep_error_set(yep_error* slot, yep_err_code code, uint32_t line, uint32_t co
     return 0;
 }
 
-static _Thread_local yep_error yep_tls_error = {YEP_ERR_NONE, 0, 0, 0, ""};
+static YEP_THREAD_LOCAL yep_error yep_tls_error = {YEP_ERR_NONE, 0, 0, 0, ""};
 
 yep_error* yep_error_tls(void) {
     return &yep_tls_error;

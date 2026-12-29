@@ -130,9 +130,20 @@ yep_sview yep_dom_str_put(yep_dom* d, const char* p, uint32_t len) {
      * committed view through dom_str_in): snapshot the self-offset
      * BEFORE str_grow — the grow reallocates and frees the old buffer
      * (the #1468 heap-use-after-free). A staged piece is always
-     * committed first, so the region read is within str_len. */
+     * committed first, so the region read is within str_len.
+     *
+     * "Inside" is STRICTLY inside the committed bytes. The old `<=` also
+     * admitted a pointer exactly one past them, and that address belongs
+     * to whoever the allocator sat next door: a caller's own buffer that
+     * starts there is a FOREIGN span, but the guard read it as a
+     * self-reference, took the staged-past-str_len arm, and handed back
+     * an EMPTY view — a document built with two same-size names silently
+     * lost the second one (the emitted alias read "- *", which re-parses
+     * as nothing: windows-11-arm, where a 255-byte name is exactly the
+     * arena's first block and the caller's 256-byte string landed right
+     * after it). One past the end is nobody's self-reference. */
     uint32_t self_off = UINT32_MAX;
-    if (d->str != NULL && p >= d->str && p <= d->str + d->str_len) {
+    if (d->str != NULL && p >= d->str && p < d->str + d->str_len) {
         uint64_t off = (uint64_t)(p - d->str);
         if (off + len > d->str_len) {
             /* a staged region extending past str_len would be garbage
@@ -1560,14 +1571,24 @@ int dom_from_tape(yep_dom* d, const yeptris_json_tape* t) {
     if (d == NULL || t == NULL || t->_src == NULL) {
         return -1;
     }
-    /* the columns are the one representation valid on every route
-     * (strict: native; lenient fused: lazily materialized from the
-     * records; scalar-root lenient: native column writes) */
-    if (yeptris_tape_columns((yeptris_json_tape*)t) != 0) {
-        return -1;
-    }
-    if (t->kinds == NULL) {
-        return -1;
+    /* The record walk reads the records DIRECTLY when the tape is
+     * record-primary (the lenient route): the column ABI is the tape's
+     * lazy auxiliary (carved on first touch by yeptris_tape_columns,
+     * for the column consumers — the plan walk, yeptris_tape_convert).
+     * The DOM build needs (kind, off, len) per record and nothing else,
+     * so it takes them from the 8-byte record instead of paying the
+     * column materialization: no 9 B/byte reservation and no column
+     * write for the document-read route. */
+    const yeptris_tape_rec* recs = (t->_rec_primary && t->recs != NULL) ? t->recs : NULL;
+    if (recs == NULL) {
+        /* the columns are the one representation on the strict route
+         * (native columns; scalar-root lenient: native column writes) */
+        if (yeptris_tape_columns((yeptris_json_tape*)t) != 0) {
+            return -1;
+        }
+        if (t->kinds == NULL) {
+            return -1;
+        }
     }
     d->input_base = (const char*)t->_src;
     d->input_len = t->_srclen;
@@ -1586,9 +1607,20 @@ int dom_from_tape(yep_dom* d, const yeptris_json_tape* t) {
     const char* src = (const char*)t->_src;
     d->depth = 0;
     for (uint32_t i = 0; i < t->count; i++) {
-        const uint8_t kind = t->kinds[i];
-        const uint32_t len = t->lens[i];
-        const uint32_t off = t->offs[i];
+        uint8_t kind;
+        uint32_t len;
+        uint32_t off;
+        if (recs != NULL) {
+            /* the record layout (tape.h): off:u32 | len:u24 | kind:u8 */
+            const yeptris_tape_rec r = recs[i];
+            kind = (uint8_t)(r & 0xFFu);
+            len = (uint32_t)((r >> 8) & 0xFFFFFFu);
+            off = (uint32_t)(r >> 32);
+        } else {
+            kind = t->kinds[i];
+            len = t->lens[i];
+            off = t->offs[i];
+        }
         switch (kind) {
         case YEP_T_DOC:
             break; /* the stream boundary record */

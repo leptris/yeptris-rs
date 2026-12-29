@@ -407,14 +407,21 @@ int yep_json_number_scan(const char* p, size_t len, size_t* i, int* is_float, in
             *is_float = 1;
         }
         if (dv != NULL) {
-            yep_num_f64(p + *i, (uint32_t)(k - *i), dv);
+            /* a conversion failure is a loud reject, never a silent 0.0
+             * (#1962: the verdict used to be dropped, leaving *dv at the
+             * caller's initial value) */
+            if (yep_num_f64(p + *i, (uint32_t)(k - *i), dv) != 0) {
+                return 0;
+            }
         }
     } else if (overflow || mag > limit) {
         if (is_float != NULL) {
             *is_float = 2;
         }
         if (dv != NULL) {
-            yep_num_f64(p + *i, (uint32_t)(k - *i), dv);
+            if (yep_num_f64(p + *i, (uint32_t)(k - *i), dv) != 0) {
+                return 0;
+            }
         }
     } else {
         if (is_float != NULL) {

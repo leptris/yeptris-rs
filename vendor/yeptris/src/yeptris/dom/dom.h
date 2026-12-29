@@ -348,6 +348,10 @@ uint32_t yep_mut_new_alias(yep_dom* d, uint32_t target, const char* name, size_t
 /* Replace the entry at index (json-c array_put_idx): unlinks the old
  * subtree and splices the new node in at the SAME position. */
 int yep_mut_seq_set(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value);
+/* Insert BEFORE index (RFC 6902's array `add` — the entries at and
+ * after index shift one slot right); index == count appends. 0 ok,
+ * -1 invalid/bad index, -3 depth, -4 node already attached. */
+int yep_mut_seq_insert(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value);
 int yep_mut_map_del(yep_dom* d, uint32_t map, const char* key, size_t klen);
 
 /* Appends a pre-built (key,value) pair (the generator path: keys are
@@ -356,6 +360,11 @@ int yep_mut_map_del(yep_dom* d, uint32_t map, const char* key, size_t klen);
 int yep_mut_map_add_node(yep_dom* d, uint32_t map, uint32_t key, uint32_t value);
 int yep_mut_map_append(yep_dom* d, uint32_t map, uint32_t key, uint32_t value);
 int yep_mut_add_root(yep_dom* d, uint32_t node);
+/* Replaces document `index`'s root with `node` (RFC 6902's root add/
+ * replace): the old root is unlinked (its arena lifetime is unchanged —
+ * handles stay valid until document_free) and the new root takes its
+ * slot. 0 ok, -1 invalid/attached, -3 depth. */
+int yep_mut_doc_set_root(yep_dom* d, uint32_t index, uint32_t node);
 void yep_mut_set_depths(yep_dom* d, uint32_t id, uint16_t depth);
 
 /* The sink's flow fast path (TODO.restructure/50): builds the

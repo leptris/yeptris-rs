@@ -13,6 +13,17 @@
 
 #define YEP_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
+/* Thread-local storage for the per-thread error channel (error.c): the
+ * C11 keyword is GCC 4.9+ — the manylinux2014 cross images still compile
+ * with 4.8.5, where the GNU __thread extension has the same shape for C
+ * objects. */
+#if defined(__GNUC__) && !defined(__clang__) &&                                                    \
+    (__GNUC__ < 4 || (__GNUC__ == 4 && __GNUC_MINOR__ < 9))
+#define YEP_THREAD_LOCAL __thread
+#else
+#define YEP_THREAD_LOCAL _Thread_local
+#endif
+
 /* The out-of-line switch for a helper a hot loop calls on its COLD arm
  * only: inlined, the helper's body lands in every caller expansion and
  * spills the hot path's registers (the writer's #1490 lesson; the tape
