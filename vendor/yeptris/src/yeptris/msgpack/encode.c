@@ -18,8 +18,12 @@
  * - a scalar whose tag text is empty encodes as str when its bytes are
  *   valid UTF-8, bin otherwise (the byte-string fidelity rule)
  * - a scalar whose tag text is "ext:N" encodes as an ext item (type N,
- *   payload the scalar's bytes); any other tag text — and any tag on a
- *   container — is YEPTRIS_ERROR_UNSUPPORTED
+ *   payload the scalar's bytes); a well-formed timestamp payload (N =
+ *   -1, #1999) re-encodes in its shortest timestamp form (32 when it
+ *   fits, else 64, else 96 — the spec's serializer rule, and what
+ *   STRICT decode requires), while a malformed ext:-1 payload stays
+ *   opaque bytes; any other tag text — and any tag on a container — is
+ *   YEPTRIS_ERROR_UNSUPPORTED
  * - aliases (YAML input) are UNSUPPORTED: the MessagePack model has none
  */
 #include "msgpack.h"
@@ -244,6 +248,29 @@ static void mp_put_ext(uint8_t* out, size_t* pos, int8_t type, const void* p, si
         memcpy(out + *pos, p, n);
         *pos += n;
     }
+}
+
+/* The ext item's payload as it goes on the wire. A well-formed timestamp
+ * extension payload (type -1) re-encodes in its shortest timestamp form
+ * (#1999); every other type and every malformed ext:-1 payload keeps the
+ * DOM's bytes verbatim. tmp (YEP_MP_TIMESTAMP_MAX_LEN bytes) hosts a
+ * normalized timestamp; *body (when requested) receives the source. */
+static size_t mp_ext_body(const yep_view* v, int8_t type, const unsigned char** body,
+                          unsigned char* tmp) {
+    if (type == -1) {
+        int64_t sec;
+        uint32_t ns;
+        if (yep_msgpack_timestamp_decode((const unsigned char*)v->p, v->len, &sec, &ns)) {
+            if (body != NULL) {
+                *body = tmp;
+            }
+            return yep_msgpack_timestamp_encode(sec, ns, tmp);
+        }
+    }
+    if (body != NULL) {
+        *body = (const unsigned char*)v->p;
+    }
+    return v->len;
 }
 
 static size_t mp_array_head_bytes(uint32_t count) {
@@ -627,7 +654,8 @@ static size_t mp_size_scalar(menc* e, const yep_dnode* n) {
                 e->status = YEPTRIS_ERROR_UNSUPPORTED;
                 return 0;
             }
-            return mp_ext_bytes(v.len);
+            unsigned char tmp[YEP_MP_TIMESTAMP_MAX_LEN];
+            return mp_ext_bytes(mp_ext_body(&v, type, NULL, tmp));
         }
         if (v.len == 0 || yep_utf8_validate((const unsigned char*)v.p, v.len, NULL)) {
             return mp_str_bytes(v.len);
@@ -724,7 +752,10 @@ static void mp_write_scalar(menc* e, const yep_dnode* n, uint8_t* out, size_t* p
             if (!mp_tag_ext(&tv, &type)) {
                 return; /* pass 1 already failed on this; unreachable */
             }
-            mp_put_ext(out, pos, type, v.p, v.len);
+            unsigned char tmp[YEP_MP_TIMESTAMP_MAX_LEN];
+            const unsigned char* body = NULL;
+            size_t bn = mp_ext_body(&v, type, &body, tmp);
+            mp_put_ext(out, pos, type, body, bn);
             return;
         }
         if (v.len == 0 || yep_utf8_validate((const unsigned char*)v.p, v.len, NULL)) {

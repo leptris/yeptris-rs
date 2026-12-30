@@ -118,6 +118,10 @@ typedef enum {
     /* the 2020-12 unevaluated* annotation model (the sota sweep) */
     YEPTRIS_DIAG_UNEVALUATED_PROPERTY = 34, /* no sibling/applicator evaluated it */
     YEPTRIS_DIAG_UNEVALUATED_ITEM = 35,
+    /* the format assertion vocabulary (#1996): a string failing its
+     * declared format (format-assertion declared by the dialect, or
+     * assertion forced by the compile options) */
+    YEPTRIS_DIAG_FORMAT = 36,
 } YeptrisDiagCode;
 
 /* Bounded diagnostic text; always NUL-terminated (over-long paths and
@@ -229,7 +233,9 @@ YEPTRIS_API YeptrisStatus yeptris_validate_stream(const char* buf, size_t len, Y
  * (the OUTERMOST schema resource in scope defining the anchor). No
  * network: a reference resolves only against the schema's own
  * identifier space — an external target (the metaschema, an HTTP
- * fixture) is a DIAG_REF, never a fetch. Boolean schemas
+ * fixture) is a DIAG_REF, never a fetch; the options-bearing face
+ * (yeptris_schema_compile_ex) lets the caller supply external
+ * documents into that space up front. Boolean schemas
  * (`true`/`false`) apply. Unknown keywords and known keywords with
  * unreadable values are ignored (2020-12). Instance types ride the
  * core-schema resolution (the YAML->JSON data model): "y" is boolean,
@@ -280,6 +286,86 @@ YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char*
                                                   yeptris_validate_report** out);
 
 YEPTRIS_API void yeptris_schema_free(yeptris_schema* s);
+
+/* ---- external documents, dialect vocabularies and format assertion (#1996)
+ *
+ * The face performs NO I/O. A schema that references a document outside
+ * its own identifier space — the dialect's metaschema named by
+ * "$schema", an external "$ref" target addressed by URI — resolves it
+ * only when the CALLER supplies the document: one entry per retrieval
+ * URI, parsed with the same engine at compile time and joined to the
+ * schema's identifier space (its "$id", anchors, dynamic scope and
+ * references take part exactly like an embedded resource). An
+ * unresolvable target stays DIAG_REF, never a fetch.
+ *
+ * VOCABULARY NEGOTIATION (2020-12 core spec section 8.1, validation
+ * spec section 7): a schema resource's DIALECT is its "$schema"
+ * metaschema. The standard 2020-12 metaschema URI selects the standard
+ * vocabularies (core, applicator, unevaluated, validation, meta-data,
+ * format-annotation, content). A custom metaschema supplied among the
+ * external documents contributes its "$vocabulary" map: the recognized
+ * 2020-12 vocabulary URIs switch their semantics on, an unknown
+ * vocabulary required with `true` refuses the schema (compile returns
+ * NULL with the error channel set), an unknown optional vocabulary
+ * (`false`) is ignored. A resource without "$schema" inherits its
+ * parent's dialect; a dialect that names no supplied metaschema and is
+ * not the standard URI (an older draft's "$schema", say) keeps the
+ * standard vocabularies, the pre-#1996 behavior.
+ *
+ * For a resource whose dialect leaves the validation vocabulary out,
+ * the validation keywords (type, enum, const, the numeric/string/
+ * array/object bounds, required, dependentRequired, ...) are not
+ * assertions; the applicator and core vocabularies still apply.
+ *
+ * FORMAT (`format` keyword): a pure annotation under the
+ * format-annotation vocabulary (2020-12 validation spec 7.2.1). It
+ * asserts when (a) the resource's dialect declares the format-assertion
+ * vocabulary (spec 7.2.2 — both the `true` and `false` required flags
+ * assert for an implementation that recognizes the vocabulary, per the
+ * test suite's format-assertion.json), or (b) the caller forces it with
+ * options.format_assertion = 1 (the annotation vocabulary's optional
+ * MAY, disabled by default — the mode the suite's optional/format
+ * section runs under). With assertion on, a failing string emits
+ * YEPTRIS_DIAG_FORMAT at the instance pointer; a format attribute the
+ * implementation does not recognize is ignored under (b) and fails
+ * under (a) (spec 7.2.3: unknown formats MUST fail when the
+ * format-assertion vocabulary is declared).
+ *
+ * The published 2020-12 formats implemented: date-time, date, time,
+ * duration, email, idn-email, hostname, idn-hostname, ipv4, ipv6, uri,
+ * uri-reference, iri, iri-reference, uuid, uri-template, json-pointer,
+ * relative-json-pointer, regex. */
+typedef struct yeptris_schema_resource {
+    const char* uri; /* retrieval URI (or the document's own $id), UTF-8 */
+    uint32_t uri_len;
+    const char* schema; /* the document bytes (JSON parses as YAML flow) */
+    uint32_t schema_len;
+} yeptris_schema_resource;
+
+typedef struct yeptris_schema_options {
+    uint32_t size; /* sizeof(yeptris_schema_options) */
+    /* External documents (borrowed for the compile/validate call only;
+     * the compiled handle copies what it keeps). Size-versioned: read
+     * only when the caller's struct reaches the field. */
+    const yeptris_schema_resource* resources;
+    uint32_t resource_count;
+    /* 0 (default): format asserts only when the schema's dialect
+     * declares the format-assertion vocabulary. 1: force assertion in
+     * every dialect. */
+    uint32_t format_assertion;
+} yeptris_schema_options;
+
+/* yeptris_schema_compile with options: identical statuses and
+ * ownership; NULL options selects the defaults (no external documents,
+ * vocabulary-driven format assertion). */
+YEPTRIS_API yeptris_schema* yeptris_schema_compile_ex(const char* bytes, size_t n,
+                                                      const yeptris_schema_options* opts);
+
+/* The one-shot twin of yeptris_json_schema_validate with options. */
+YEPTRIS_API YeptrisStatus yeptris_json_schema_validate_ex(const char* schema, size_t schema_len,
+                                                          const char* buf, size_t len,
+                                                          const yeptris_schema_options* opts,
+                                                          yeptris_validate_report** out);
 
 /* ---- the TAG-DRIVEN SCHEMA registry (#906 slice 4) -----------------------
  *

@@ -9,6 +9,7 @@
 #ifndef YEP_RE_H
 #define YEP_RE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -29,6 +30,14 @@ void yep_re_cache_free(yep_re_cache* t);
 int yep_re_cache_add(yep_re_cache* t, const char* pat, uint32_t plen);
 int yep_re_cache_search(const yep_re_cache* t, const char* pat, uint32_t plen, const char* s,
                         uint32_t s_len);
+
+/* Unicode general-category membership over the kernel's generated
+ * category tables (the one home for category truth). `name` is the
+ * RFC 9485 I-Regexp category code ("Lu", "Zs", "Nd", ...); returns 1
+ * when the scalar `cp` is in that category, 0 otherwise, -1 for an
+ * unknown name. The JSON5 face asks these for the ECMAScript
+ * IdentifierName classes and the Zs whitespace set. */
+int yep_unicode_prop_has(const char* name, size_t nl, uint32_t cp);
 
 #ifdef __cplusplus
 }

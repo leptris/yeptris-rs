@@ -20,9 +20,14 @@
  *   bytes are valid UTF-8, a bin otherwise
  * - ext items map to the node's tag field as "ext:N" (N the signed
  *   8-bit extension type in decimal, e.g. "ext:-1"), the payload as the
- *   scalar bytes; the standard timestamp ext (-1) stays tag+bytes
- *   (never interpreted). Encode splits "ext:N" back into an ext item;
- *   any other tag text is YEPTRIS_ERROR_UNSUPPORTED
+ *   scalar bytes; the standard timestamp ext (-1) stays tag+bytes in
+ *   the DOM (never a typed node — code its payload with the timestamp
+ *   helpers below). STRICT rejects a well-formed timestamp payload
+ *   that is not in its shortest form (a 64-bit payload that fits 32, a
+ *   96-bit payload that fits 64), and encode re-emits a well-formed
+ *   timestamp payload in its shortest form; a malformed ext:-1 payload
+ *   stays opaque bytes in both modes. Encode splits "ext:N" back into
+ *   an ext item; any other tag text is YEPTRIS_ERROR_UNSUPPORTED
  * - non-string map keys: STRICT rejects (string key required); lenient
  *   materializes diagnostic text for SCALAR keys (decimal integers,
  *   shortest floats, true/false/null, h'hex' for bin,
@@ -46,7 +51,8 @@ extern "C" {
 /* Flags. */
 #define YEPTRIS_MSGPACK_STRICT                                                                     \
     0x1u /* decode: reject non-minimal widths                                                      \
-            (integer, str, bin, array, map, ext) and                                               \
+            (integer, str, bin, array, map, ext),                                                  \
+            non-minimal timestamp ext payloads, and                                                \
             non-string map keys (the deterministic                                                 \
             input profile) */
 #define YEPTRIS_MSGPACK_CANONICAL                                                                  \
@@ -148,9 +154,11 @@ YEPTRIS_API void* yeptris_msgpack_encode_sequence(YeptrisDocument* items, size_t
  * Integers use the minimal width; floats use float32 when the value
  * round-trips exactly, float64 otherwise (NaN canonicalizes to the
  * float32 qNaN 0x7fc00000, sign dropped); str/bin/ext use the minimal
- * width. Canonical opts sort map keys bytewise on their encoded forms;
- * without it, insertion order. encode(decode(x)) is byte-stable across
- * repeated calls. */
+ * width, and a well-formed timestamp ext payload (ext:-1) re-encodes
+ * in its shortest timestamp form (32 when it fits, else 64, else 96;
+ * malformed ext:-1 payloads stay opaque bytes). Canonical opts sort map
+ * keys bytewise on their encoded forms; without it, insertion order.
+ * encode(decode(x)) is byte-stable across repeated calls. */
 YEPTRIS_API size_t yeptris_msgpack_encode_into(YeptrisDocument doc, uint32_t opts, void* buf,
                                                size_t cap);
 
@@ -158,6 +166,53 @@ YEPTRIS_API size_t yeptris_msgpack_encode_into(YeptrisDocument doc, uint32_t opt
  * free(). Returns NULL on failure; *len (may be NULL) receives the
  * byte count. */
 YEPTRIS_API void* yeptris_msgpack_encode(YeptrisDocument doc, uint32_t opts, size_t* len);
+
+/* ---- the timestamp extension (ext type -1) ----------------------------
+ *
+ * The MessagePack spec's timestamp extension defines three payload forms
+ * (the ext type byte is -1; these helpers code the payload ONLY — the
+ * item head is fixed per form):
+ *   timestamp 32 — 4 bytes: seconds since 1970-01-01T00:00:00Z in a
+ *                  big-endian 32-bit unsigned integer; nanoseconds 0.
+ *                  Item head 0xd6 0xff (fixext 4, type -1).
+ *   timestamp 64 — 8 bytes: nanoseconds in the high 30 bits and seconds
+ *                  in the low 34 bits of one big-endian 64-bit word
+ *                  (both unsigned). Item head 0xd7 0xff (fixext 8).
+ *   timestamp 96 — 12 bytes: nanoseconds in a big-endian 32-bit unsigned
+ *                  integer, then seconds in a big-endian 64-bit signed
+ *                  integer. Item head 0xc7 0x0c 0xff (ext 8, length 12).
+ * Nanoseconds must not exceed 999999999 in the 64- and 96-bit forms.
+ * The DOM never interprets ext:-1 (it stays tag "ext:-1" + payload
+ * bytes); these helpers decode and encode that payload.
+ */
+
+/* Decodes one timestamp payload. len must be 4, 8, or 12 and, for the
+ * 64/96-bit forms, nanoseconds <= 999999999; otherwise YEPTRIS_ERROR_PARSE
+ * (yeptris_last_error() says why). A NULL payload is YEPTRIS_ERROR_ARG.
+ * On success *seconds (the Unix-epoch seconds) and *nanos receive the
+ * decoded fields; either pointer may be NULL to discard that field.
+ *
+ * Memory: none — borrows payload for the call only. */
+YEPTRIS_API YeptrisStatus yeptris_msgpack_timestamp_parts(const unsigned char* payload, size_t len,
+                                                          int64_t* seconds, uint32_t* nanos);
+
+/* Encodes (seconds, nanos) as the shortest timestamp payload: timestamp
+ * 32 when nanoseconds are 0 and seconds fit an unsigned 32-bit integer
+ * (0..2^32-1), timestamp 64 when 0 <= seconds < 2^34, timestamp 96
+ * otherwise (negative seconds or seconds >= 2^34). Nanoseconds above
+ * 999999999 return YEPTRIS_ERROR_ARG (nothing written, *written 0).
+ *
+ * out == NULL sizes: nothing is written, *written (may be NULL)
+ * receives the needed payload length (4, 8, or 12), cap is ignored,
+ * and the status is YEPTRIS_OK. Otherwise the payload is written when
+ * cap is large enough (YEPTRIS_OK; *written receives the byte count). A
+ * cap below the needed length writes nothing, stores the need in
+ * *written for the retry, and returns YEPTRIS_ERROR_ARG.
+ *
+ * Memory: writes into out only; borrows nothing. */
+YEPTRIS_API YeptrisStatus yeptris_msgpack_timestamp_encode(int64_t seconds, uint32_t nanos,
+                                                           unsigned char* out, size_t cap,
+                                                           size_t* written);
 
 #ifdef __cplusplus
 }

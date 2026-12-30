@@ -1245,6 +1245,20 @@ static void emit_canonical_scalar(yep_writer* w, const yep_dnode* n) {
             tmp[tl] = '\0';
             double d = strtod(tmp, &end);
             if (end != NULL && *end == '\0' && end != tmp) {
+                int nf = yep_d2s_nonfinite(d, buf);
+                if (nf > 0) {
+                    /* a decimal token that overflows to a non-finite
+                     * double ("2e999"): the finite printers refuse it —
+                     * JSON carries the word quoted (no JSON infinity,
+                     * the same spelling a parsed .inf word takes, #937),
+                     * canonical YAML the word plain (value-true) */
+                    if (w->json) {
+                        emit_dq_json_raw(w, buf, (uint32_t)nf);
+                    } else {
+                        wr_put(w, buf, (uint32_t)nf);
+                    }
+                    return;
+                }
                 /* JSON floats carry the json-gem byte shape so
                  * JSON.generate round trips stay byte-identical
                  * (yeptris#651); YAML keeps the shortest shape. */
@@ -3920,6 +3934,18 @@ int json_typed_token(yep_writer* w, uint8_t tag, const char* p, uint32_t len, ch
         double d = strtod(numbuf, &end);
         if (end == NULL || *end != '\0' || end == numbuf) {
             return 0; /* unparseable view: the general path quotes it */
+        }
+        int nf = yep_d2s_nonfinite(d, numbuf);
+        if (nf > 0) {
+            /* a decimal token that overflows to a non-finite double
+             * ("2e999"): yep_d2s_json would print the bare word (not
+             * JSON). Spell it QUOTED — the parsed .inf word's spelling
+             * (#937) — so the JSON image re-parses as strict JSON (the
+             * fuzz_json_patch fixed-point invariant). */
+            *tp = numbuf;
+            *tl = (uint32_t)nf;
+            *quoted = 1;
+            return 1;
         }
         *tl = (uint32_t)yep_d2s_json(d, numbuf);
         *tp = numbuf;

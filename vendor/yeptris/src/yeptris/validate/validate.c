@@ -732,10 +732,10 @@ static void check_tag_schema(yep_vctx* c, uint32_t id, const yep_dnode* n) {
     }
     yep_schema_view v;
     yep_schema_view_of(bound, &v);
-    if (v.dom == NULL) {
+    if (v.units == NULL || v.units->n == 0) {
         return;
     }
-    yep_jsonschema_apply_subtree(v.dom, v.sroot, c, id, v.cache, v.res);
+    yep_jsonschema_apply_subtree(v.units, c, id, v.cache, v.res, v.force_format);
 }
 
 static void walk_children(yep_vctx* c, uint32_t first, const yep_resolver* fam, int json_family) {
@@ -1023,6 +1023,13 @@ YEPTRIS_API YeptrisStatus yeptris_validate(const char* buf, size_t len, YeptrisS
 YEPTRIS_API YeptrisStatus yeptris_json_schema_validate(const char* schema, size_t schema_len,
                                                        const char* buf, size_t len,
                                                        yeptris_validate_report** out) {
+    return yeptris_json_schema_validate_ex(schema, schema_len, buf, len, NULL, out);
+}
+
+YEPTRIS_API YeptrisStatus yeptris_json_schema_validate_ex(const char* schema, size_t schema_len,
+                                                          const char* buf, size_t len,
+                                                          const yeptris_schema_options* opts,
+                                                          yeptris_validate_report** out) {
     if (out == NULL || (buf == NULL && len != 0) || (schema == NULL && schema_len != 0)) {
         return YEPTRIS_ERROR_ARG;
     }
@@ -1033,7 +1040,7 @@ YEPTRIS_API YeptrisStatus yeptris_json_schema_validate(const char* schema, size_
      * — the observable statuses and byte-for-byte verdicts are the
      * suite port's 1298 cases, unchanged */
     YeptrisStatus st = YEPTRIS_OK;
-    yeptris_schema* s = yep_schema_compile_st(schema, schema_len, &st);
+    yeptris_schema* s = yep_schema_compile_ex(schema, schema_len, opts, &st);
     if (s == NULL) {
         return st; /* the schema's parse/arg failure, verbatim */
     }

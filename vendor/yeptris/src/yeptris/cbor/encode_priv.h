@@ -20,6 +20,11 @@ void yep_cbor_put_head(uint8_t* out, size_t* pos, uint8_t mt, uint64_t arg);
 /* s4.2.2: the smallest of half/single/double that round-trips. */
 uint8_t yep_cbor_float_width(double d);
 
+/* Appendix D: the half-precision bit pattern's double value (NaN and
+ * infinity included). ONE decoder shared by the width rule and the
+ * diagnostic renderer. */
+double yep_cbor_half_to_double(uint16_t h);
+
 /* s4.2.2: one float at the requested width (NaN canonicalizes). */
 void yep_cbor_put_float(uint8_t* out, size_t* pos, double d, uint8_t width);
 

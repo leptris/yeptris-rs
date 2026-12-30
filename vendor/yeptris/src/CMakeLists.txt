@@ -33,6 +33,7 @@ set(YEPTRIS_SOURCES
     yeptris/dom/mutate.c
     yeptris/dom/comments.c
     yeptris/parse.c
+    yeptris/json5/parse.c
     yeptris/batch.c
     yeptris/parse/stream_iter.c
     yeptris/build.c
@@ -57,6 +58,7 @@ set(YEPTRIS_SOURCES
     yeptris/validate/jsonschema.c
     yeptris/validate/registry.c
     yeptris/validate/output.c
+    yeptris/validate/format.c
     yeptris/validate/stream.c
     yeptris/tape.c
     yeptris/plan.c
@@ -87,15 +89,16 @@ set(YEPTRIS_SOURCES
 
 if(YEPTRIS_WITH_CBOR)
     list(APPEND YEPTRIS_SOURCES yeptris/cbor/decode.c yeptris/cbor/encode.c
-        yeptris/cbor/from_marshal.c)
+        yeptris/cbor/from_marshal.c yeptris/cbor/diag.c yeptris/cbor/diag_parse.c)
 endif()
 
 if(YEPTRIS_WITH_MSGPACK)
-    list(APPEND YEPTRIS_SOURCES yeptris/msgpack/decode.c yeptris/msgpack/encode.c)
+    list(APPEND YEPTRIS_SOURCES yeptris/msgpack/decode.c yeptris/msgpack/encode.c
+        yeptris/msgpack/timestamp.c)
 endif()
 
 if(YEPTRIS_WITH_TOML)
-    list(APPEND YEPTRIS_SOURCES yeptris/toml/parse.c)
+    list(APPEND YEPTRIS_SOURCES yeptris/toml/parse.c yeptris/toml/emit.c)
 endif()
 
 # batch.c carries the GLIBC .symver compat pins (the 2.34
