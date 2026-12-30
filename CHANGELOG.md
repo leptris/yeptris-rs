@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- The engine at v0.6.122 by @[object]
+
 ### Added
 
 - The compiled JSON Schema validation face (issue #231) by @[object]
