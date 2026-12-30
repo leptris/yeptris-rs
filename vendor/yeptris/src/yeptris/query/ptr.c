@@ -194,9 +194,10 @@ static size_t tape_rec_next(size_t i, ptr_trec r) {
 }
 
 /* Compares a raw JSON string span (inner bytes, escapes intact) with a
- * decoded token. 1 match, 0 no match, -1 allocation failure. */
-static int tape_key_eq(const char* src, uint32_t off, uint32_t len, const char* tok,
-                       size_t tok_len) {
+ * decoded token. 1 match, 0 no match, -1 allocation failure. Shared
+ * with the JMESPath face (query_in.h) — the one tape-key equality. */
+int yep_ptr_tape_key_eq(const char* src, uint32_t off, uint32_t len, const char* tok,
+                        size_t tok_len) {
     const char* p = src + off;
     if (memchr(p, '\\', len) == NULL) {
         return len == tok_len && (len == 0 || memcmp(p, tok, len) == 0);
@@ -331,7 +332,7 @@ static YeptrisStatus tape_at_pointer(const yeptris_json_tape* tape, const char* 
                 tape_rec(tape, c, &k);
                 tape_rec(tape, c + 1, &v);
                 if (k.k == YEP_T_STR) {
-                    int eq = tape_key_eq(src, k.off, k.len, tok.p, tok.len);
+                    int eq = yep_ptr_tape_key_eq(src, k.off, k.len, tok.p, tok.len);
                     if (eq < 0) {
                         ptr_tok_release(&tok);
                         return YEPTRIS_ERROR_MEMORY;

@@ -36,6 +36,16 @@ typedef enum {
                                     * missing/absent target, a failed `test`. The op
                                     * index and path ride yeptris_last_error(); the
                                     * document is unchanged (query.h, #1946) */
+    YEPTRIS_ERROR_JMESPATH_SYNTAX = 12,           /* malformed JMESPath expression: a lexical or
+                                                   * syntax error at compile (jmespath.h, #1945) */
+    YEPTRIS_ERROR_JMESPATH_UNKNOWN_FUNCTION = 13, /* a JMESPath function name is not in
+                                                   * the built-in table (jmespath.h) */
+    YEPTRIS_ERROR_JMESPATH_ARITY = 14,            /* wrong argument count for a JMESPath function
+                                                   * (jmespath.h) */
+    YEPTRIS_ERROR_JMESPATH_TYPE = 15,             /* a JMESPath function argument's type disagrees
+                                                   * with its signature (jmespath.h) */
+    YEPTRIS_ERROR_JMESPATH_VALUE = 16,            /* a semantically invalid JMESPath value: a slice
+                                                   * step of zero (jmespath.h) */
 } YeptrisStatus;
 
 /* Message of the most recent failure on the calling thread, with its

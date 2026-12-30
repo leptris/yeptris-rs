@@ -14,7 +14,11 @@
 #ifdef YEPTRIS_WITH_CBOR
 #include <yeptris/cbor.h>
 #endif
+#ifdef YEPTRIS_WITH_MSGPACK
+#include <yeptris/msgpack.h>
+#endif
 #include <yeptris/events.h>
+#include <yeptris/jmespath.h>
 #include <yeptris/parse.h>
 #include <yeptris/resolve.h>
 #include <yeptris/types.h>

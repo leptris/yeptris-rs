@@ -40,7 +40,8 @@ extern "C" {
     X(YEP_ERR_INTERNAL, "internal invariant violation")                                            \
     X(YEP_ERR_SCHEMA, "required descriptor node missing")                                          \
     X(YEP_ERR_POINTER, "JSON Pointer: invalid syntax or no such value")                            \
-    X(YEP_ERR_PATCH, "JSON Patch: operation could not be applied")
+    X(YEP_ERR_PATCH, "JSON Patch: operation could not be applied")                                 \
+    X(YEP_ERR_JMESPATH, "JMESPath: expression compiled or evaluated with an error")
 
 typedef enum {
 #define YEP_ERROR_ENUM(code, str) code,
