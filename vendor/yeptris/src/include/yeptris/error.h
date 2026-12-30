@@ -46,6 +46,17 @@ typedef enum {
                                                    * with its signature (jmespath.h) */
     YEPTRIS_ERROR_JMESPATH_VALUE = 16,            /* a semantically invalid JMESPath value: a slice
                                                    * step of zero (jmespath.h) */
+    YEPTRIS_ERROR_JSONPATH_SYNTAX = 17,           /* malformed JSONPath query: a lexical or syntax
+                                                   * error at compile (jsonpath.h, #1978) */
+    YEPTRIS_ERROR_JSONPATH_UNKNOWN_FUNCTION = 18, /* a JSONPath function name is not in the
+                                                   * built-in table (jsonpath.h) */
+    YEPTRIS_ERROR_JSONPATH_ARITY = 19,            /* wrong argument count for a JSONPath function
+                                                   * (jsonpath.h) */
+    YEPTRIS_ERROR_JSONPATH_TYPE = 20,             /* a JSONPath function expression is not
+                                                   * well-typed for its context (jsonpath.h) */
+    YEPTRIS_ERROR_JSONPATH_VALUE = 21,            /* a JSONPath integer selector or slice bound
+                                                   * is outside the I-JSON exact range
+                                                   * (jsonpath.h) */
 } YeptrisStatus;
 
 /* Message of the most recent failure on the calling thread, with its

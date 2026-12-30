@@ -1091,6 +1091,12 @@ yep_dom* yep_dom_create(const yep_allocator* sys) {
     d->input_ascii = 0;
     d->memo_state = 0;
     memset(d->fact_memo, 0, sizeof(d->fact_memo));
+    /* the appended tail fields (after the field-scoped zero's stop):
+     * #1952's mutation-sync flag and #1948's comment table */
+    d->mut_synced = 0;
+    d->comments = NULL;
+    d->ncomments = 0;
+    d->ccap = 0;
     d->sys = sys;
     d->pool = pool;
     /* #157: the handle pool is lazy — two allocations and a mutex per
@@ -1200,6 +1206,7 @@ void yep_dom_destroy(yep_dom* d) {
     yep_free(d->sys, d->mut_depth);
     yep_hpool_destroy(d->handles);
     yep_free(d->sys, d->child_cache);
+    yep_free(d->sys, d->comments);
     yep_pool_destroy(d->pool);
     yep_free(d->sys, d);
 }

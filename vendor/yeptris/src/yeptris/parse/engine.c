@@ -6538,9 +6538,17 @@ static int engine_run_impl(yep_engine* e, const char* buf, size_t len, const yep
              * own content it is a plain bare-colon pair, and consuming
              * the pending there skipped this line's empty-key emit,
              * leaving an orphaned (anchorable) child the DOM could not
-             * pair and the emit dropped (the nightly's round 102) */
-            int completes_q =
-                e->q_key_pending && e->qmd_n > 0 && e->depth == e->qmd_stack[e->qmd_n - 1];
+             * pair and the emit dropped (the nightly's round 102).
+             * The stack itself is the pending set: an inner '?' pair
+             * whose ':' line completed clears the single q_key_pending
+             * flag while the outer slot is still pending, so keying on
+             * the flag stranded the outer pair's value line as a bare
+             * ':' entry (issue #1980: "?\n  ? a\n  : b\n: v" read
+             * {inner => null}, {null => v}, {null => null} where
+             * libyaml reads {inner => v}; the crash-bcc0f52c fix's
+             * stacked-pending law). qmd_n > 0 is the flag the stack
+             * keeps truthful. */
+            int completes_q = e->qmd_n > 0 && e->depth == e->qmd_stack[e->qmd_n - 1];
             if (!completes_q) {
                 yep_event kv;
                 e_event_init(&kv, YEP_EV_SCALAR);

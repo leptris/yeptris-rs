@@ -106,6 +106,17 @@ typedef struct yeptris_emit_options {
                                * BOM; a value outside the enum rides the
                                * default UTF-8. Only read when the caller's
                                * struct is large enough (size-versioned). */
+    int preserve_comments;    /* (#1948) nonzero: re-emit the comment spans
+                               * the parse recorded (#1948 CST-lite) at
+                               * their recorded place and indentation — an
+                               * own-line comment before its node, a
+                               * trailing comment at the end of its node's
+                               * line, document comments at the top/bottom.
+                               * DEFAULT 0: the emitted bytes are exactly
+                               * today's (comments are not emitted; the
+                               * comment table is never read). Only read
+                               * when the caller's struct is large enough
+                               * (size-versioned). */
 } yeptris_emit_options;
 
 /* Options-aware entries; opts == NULL selects the fidelity mode

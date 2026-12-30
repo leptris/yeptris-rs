@@ -1,12 +1,14 @@
-/* regexp.c — the bounded ECMA-regex subset behind JSON Schema's
+/* regexp.c — the bounded regex kernel shared by JSON Schema's
  * `pattern` keyword (#882 slice 2; #885 item 2; the 2020-12 sota
- * sweep's code-point classes).
+ * sweep's code-point classes) and JSONPath's match()/search()
+ * (RFC 9485 I-Regexp, #1978; moved here as its own module when the
+ * query module became the second consumer).
  *
  * Supported: literals, '.', [...] classes (ranges, negation, \d\w\s
  * and their negations, \n\t\r\f\v\0, \xHH, \cX control codes,
- * \p{Letter}/\p{digit} property escapes), groups (capturing ignored,
- * (?:...) fine), alternation, the quantifiers * + ? {n} {n,} {n,m}
- * (lazy markers parse and are ignored — match/no-match has no
+ * \p{...}/\P{...} general-category property escapes), groups (capturing
+ * ignored, (?:...) fine), alternation, the quantifiers * + ? {n} {n,}
+ * {n,m} (lazy markers parse and are ignored — match/no-match has no
  * preference), the ^ $ \b \B assertions. Unsupported constructs
  * (backreferences, lookaround) are SyntaxErrors, and unknown LETTER
  * escapes are identity escapes (non-unicode ECMA-262 Annex B: an
@@ -21,14 +23,14 @@
  * alike); the named classes carry range tables (\d and \w are the
  * ASCII classes ECMA-262 defines, \s is ECMA WhiteSpace plus
  * LineTerminator, \D/\W/\S their code-point complements,
- * \p{Letter}/\p{digit} the generated Unicode tables above). Thread
+ * \p{...}/\P{...} the generated Unicode general-category tables:
+ * Letter/digit plus every RFC 9485 I-Regexp category code). Thread
  * positions are per-thread in a five-slot ring — a consumer advances
  * by its code point's length, so the window is bounded and every
  * array stays fixed-size. Parse -> AST -> Thompson NFA -> Pike-style
  * simulation: O(subject * program), NO backtracking blowup, no
  * recursion over the subject. Every array is a fixed budget; overflow
- * is a SyntaxError (-1), never a crash. Truth lives here once (MECE:
- * a second consumer moves this to its own module).
+ * is a SyntaxError (-1), never a crash. Truth lives here once.
  *
  * Two consumption shapes over one compiler (#885 item 3):
  * `yep_re_search` compiles into a stack ctx and drops it (the one-shot
@@ -42,7 +44,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "internal.h"
+#include "common/regexp.h"
+#include "memory/allocator.h"
 
 #define RE_MAX_PAT 1024
 #define RE_MAX_AST 256
@@ -54,10 +57,12 @@
 /* The Unicode range tables behind the kernel's code-point classes
  * (the 2020-12 sota sweep): sorted inclusive (lo, hi) pairs over
  * scalar values, generated from Unicode 13.0.0 (python unicodedata).
- * The kernel carries exactly two named properties -- Letter (general
- * category L) and digit (Nd), the suite's exercised set; every other
- * \p{...} name stays the Annex B identity escape. \d and \w are the
- * ASCII classes ECMA-262 defines them to be; \s is ECMA WhiteSpace
+ * The kernel carries Letter (general category L) and digit (Nd) — the
+ * schema suite's exercised names — plus every RFC 9485 I-Regexp
+ * general-category code (L, Lu, Ll, ... / Nd / Pc / ...), generated
+ * into regexp_props.inc; every other \p{...} name stays the Annex B
+ * identity escape. \d and \w are
+ * the ASCII classes ECMA-262 defines them to be; \s is ECMA WhiteSpace
  * plus LineTerminator (Unicode-aware); \D \W \S are their code-point
  * complements. */
 static const uint32_t RE_PROP_L[] = {
@@ -206,6 +211,46 @@ static const uint32_t RE_PROP_ND[] = {
 };
 #define RE_PROP_ND_N 61u
 
+#include "regexp_props.inc"
+
+/* The property-name table: Letter/digit (the schema suite's spellings)
+ * and the RFC 9485 I-Regexp category codes, exact and case-sensitive.
+ * Returns NULL for any other name (the Annex B identity escape). */
+static const uint32_t* re_prop_lookup(const char* name, size_t nl, uint16_t* n_out) {
+    static const struct {
+        const char* name;
+        const uint32_t* ranges;
+        uint16_t n;
+    } props[] = {
+        {"Letter", RE_PROP_L, (uint16_t)RE_PROP_L_N}, {"digit", RE_PROP_ND, (uint16_t)RE_PROP_ND_N},
+        {"L", RE_PROP_L, (uint16_t)RE_PROP_L_N},      {"Lu", RE_PROP_LU, (uint16_t)RE_PROP_LU_N},
+        {"Ll", RE_PROP_LL, (uint16_t)RE_PROP_LL_N},   {"Lt", RE_PROP_LT, (uint16_t)RE_PROP_LT_N},
+        {"Lm", RE_PROP_LM, (uint16_t)RE_PROP_LM_N},   {"Lo", RE_PROP_LO, (uint16_t)RE_PROP_LO_N},
+        {"M", RE_PROP_M, (uint16_t)RE_PROP_M_N},      {"Mc", RE_PROP_MC, (uint16_t)RE_PROP_MC_N},
+        {"Me", RE_PROP_ME, (uint16_t)RE_PROP_ME_N},   {"Mn", RE_PROP_MN, (uint16_t)RE_PROP_MN_N},
+        {"N", RE_PROP_N, (uint16_t)RE_PROP_N_N},      {"Nd", RE_PROP_ND, (uint16_t)RE_PROP_ND_N},
+        {"Nl", RE_PROP_NL, (uint16_t)RE_PROP_NL_N},   {"No", RE_PROP_NO, (uint16_t)RE_PROP_NO_N},
+        {"P", RE_PROP_P, (uint16_t)RE_PROP_P_N},      {"Pc", RE_PROP_PC, (uint16_t)RE_PROP_PC_N},
+        {"Pd", RE_PROP_PD, (uint16_t)RE_PROP_PD_N},   {"Ps", RE_PROP_PS, (uint16_t)RE_PROP_PS_N},
+        {"Pe", RE_PROP_PE, (uint16_t)RE_PROP_PE_N},   {"Pi", RE_PROP_PI, (uint16_t)RE_PROP_PI_N},
+        {"Pf", RE_PROP_PF, (uint16_t)RE_PROP_PF_N},   {"Po", RE_PROP_PO, (uint16_t)RE_PROP_PO_N},
+        {"Z", RE_PROP_Z, (uint16_t)RE_PROP_Z_N},      {"Zl", RE_PROP_ZL, (uint16_t)RE_PROP_ZL_N},
+        {"Zp", RE_PROP_ZP, (uint16_t)RE_PROP_ZP_N},   {"Zs", RE_PROP_ZS, (uint16_t)RE_PROP_ZS_N},
+        {"S", RE_PROP_S, (uint16_t)RE_PROP_S_N},      {"Sc", RE_PROP_SC, (uint16_t)RE_PROP_SC_N},
+        {"Sk", RE_PROP_SK, (uint16_t)RE_PROP_SK_N},   {"Sm", RE_PROP_SM, (uint16_t)RE_PROP_SM_N},
+        {"So", RE_PROP_SO, (uint16_t)RE_PROP_SO_N},   {"C", RE_PROP_C, (uint16_t)RE_PROP_C_N},
+        {"Cc", RE_PROP_CC, (uint16_t)RE_PROP_CC_N},   {"Cf", RE_PROP_CF, (uint16_t)RE_PROP_CF_N},
+        {"Cn", RE_PROP_CN, (uint16_t)RE_PROP_CN_N},   {"Co", RE_PROP_CO, (uint16_t)RE_PROP_CO_N},
+    };
+    for (size_t i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+        if (strlen(props[i].name) == nl && memcmp(props[i].name, name, nl) == 0) {
+            *n_out = props[i].n;
+            return props[i].ranges;
+        }
+    }
+    return NULL;
+}
+
 static const uint32_t RE_RANGES_D[] = {
     0x0030,
     0x0039,
@@ -295,6 +340,7 @@ typedef struct {
      * classes); NULL entries match bytes through the bitmap */
     const uint32_t* ucls[RE_MAX_CLS];
     uint16_t ucls_n[RE_MAX_CLS];
+    uint8_t uneg[RE_MAX_CLS]; /* \P{...}: the range table is complemented */
     /* compile */
     re_inst inst[RE_MAX_INST];
     int inst_n;
@@ -331,6 +377,11 @@ static int cls_new(re_ctx* c) {
 
 static void cls_set(re_ctx* c, int id, unsigned b) {
     c->cls[id][(b >> 3) & 31] |= (uint8_t)(1u << (b & 7));
+}
+
+static void cls_clear(re_ctx* c, int id, unsigned b) {
+    unsigned mask = 1u << (b & 7);
+    c->cls[id][(b >> 3) & 31] &= (uint8_t)~mask;
 }
 
 /* Registers a class as a code-point range table (the named and
@@ -462,44 +513,42 @@ static int p_escape(re_ctx* c, int* out) {
         *out = v;
         return 0;
     }
-    case 'p': {
-        /* \p{Name}: the suite's two exercised properties (Letter,
-         * digit — case-insensitive) ride the generated range tables;
-         * every other name is the Annex B identity escape (the literal
-         * 'p'; the braced name re-parses as literals). */
+    case 'p':
+    case 'P': {
+        /* \p{Name} / \P{Name}: the generated general-category tables
+         * (Letter/digit and the RFC 9485 I-Regexp category codes); an
+         * unknown name stays the Annex B identity escape (the literal
+         * 'p' / 'P'; the braced name re-parses as literals). */
         if (c->pi < c->pn && c->pat[c->pi] == '{') {
             size_t close = c->pi;
             while (close < c->pn && c->pat[close] != '}') {
                 close++;
             }
             size_t nl = close - (size_t)(c->pi + 1);
-            if (close < c->pn && nl >= 4 && nl <= 8) {
+            if (close < c->pn && nl >= 1 && nl <= 8) {
                 char name[8];
                 for (size_t i = 0; i < nl; i++) {
                     name[i] = c->pat[c->pi + 1 + i];
                 }
                 name[nl] = '\0';
-                /* the exact canonical spellings only: any other name
-                 * (and any other casing) stays the Annex B identity
-                 * escape — the bounded kernel carries the suite's two
-                 * exercised properties, never a guess */
-                int prop = (nl == 6 && memcmp(name, "Letter", 6) == 0)
-                               ? 1
-                               : ((nl == 5 && memcmp(name, "digit", 5) == 0) ? 2 : 0);
-                if (prop != 0) {
+                uint16_t rn = 0;
+                const uint32_t* ranges = re_prop_lookup(name, nl, &rn);
+                if (ranges != NULL) {
                     c->pi = (uint32_t)close + 1;
                     int id = cls_new(c);
                     if (id < 0) {
                         return -1;
                     }
-                    cls_add_ranges(c, id, prop == 1 ? RE_PROP_L : RE_PROP_ND,
-                                   prop == 1 ? (uint16_t)RE_PROP_L_N : (uint16_t)RE_PROP_ND_N);
+                    cls_add_ranges(c, id, ranges, rn);
+                    if (e == 'P') {
+                        c->uneg[id] = 1;
+                    }
                     *out = id;
                     return 1;
                 }
             }
         }
-        *out = (unsigned char)'p';
+        *out = (unsigned char)e;
         return 0;
     }
     default:
@@ -573,14 +622,30 @@ static int p_class(re_ctx* c) {
                      * sub-0x100 ranges (the bracket stays byte-wise:
                      * the multi-byte whites and \p{...} letters beyond
                      * latin-1 are the documented bracket divergence) */
-                    for (uint16_t rr = 0; rr < c->ucls_n[v]; rr++) {
-                        uint32_t blo = c->ucls[v][rr * 2];
-                        uint32_t bhi = c->ucls[v][rr * 2 + 1];
-                        if (bhi > 0xFF) {
-                            bhi = 0xFF;
-                        }
-                        for (uint32_t b = blo; b <= bhi; b++) {
+                    if (c->uneg[v]) {
+                        for (uint32_t b = 0; b < 256; b++) {
                             cls_set(c, id, (unsigned)b);
+                        }
+                        for (uint16_t rr = 0; rr < c->ucls_n[v]; rr++) {
+                            uint32_t blo = c->ucls[v][rr * 2];
+                            uint32_t bhi = c->ucls[v][rr * 2 + 1];
+                            if (bhi > 0xFF) {
+                                bhi = 0xFF;
+                            }
+                            for (uint32_t b = blo; b <= bhi; b++) {
+                                cls_clear(c, id, (unsigned)b);
+                            }
+                        }
+                    } else {
+                        for (uint16_t rr = 0; rr < c->ucls_n[v]; rr++) {
+                            uint32_t blo = c->ucls[v][rr * 2];
+                            uint32_t bhi = c->ucls[v][rr * 2 + 1];
+                            if (bhi > 0xFF) {
+                                bhi = 0xFF;
+                            }
+                            for (uint32_t b = blo; b <= bhi; b++) {
+                                cls_set(c, id, (unsigned)b);
+                            }
                         }
                     }
                 } else {
@@ -1238,6 +1303,7 @@ typedef struct {
     const uint8_t (*cls)[32];
     const uint32_t* const* ucls;
     const uint16_t* ucls_n;
+    const uint8_t* uneg;
     const char* s;
     uint32_t s_len;
     uint8_t* mark_gen; /* the closure's dedup: (gen, pos, tag=2) per pc */
@@ -1324,12 +1390,45 @@ static void re_ring_push(re_mach* v, uint16_t pc, uint32_t pos) {
     v->ring[slot][v->ring_n[slot]++] = pc;
 }
 
+/* 1 when `at` is a code-point boundary of the subject (a continuation
+ * byte inside a valid UTF-8 sequence is not — an unanchored search
+ * must never start a match mid code point). Malformed tails stay
+ * byte-wise boundaries by construction. */
+static int re_is_boundary(const char* s, uint32_t s_len, uint32_t at) {
+    if (at == 0 || at >= s_len) {
+        return 1;
+    }
+    unsigned char b = (unsigned char)s[at];
+    if ((b & 0xC0) != 0x80) {
+        return 1;
+    }
+    for (uint32_t k = 1; k <= 3 && k <= at; k++) {
+        unsigned char lb = (unsigned char)s[at - k];
+        if ((lb & 0xC0) == 0x80) {
+            continue;
+        }
+        uint32_t need;
+        if (lb >= 0xC2 && lb <= 0xDF) {
+            need = 2;
+        } else if (lb >= 0xE0 && lb <= 0xEF) {
+            need = 3;
+        } else if (lb >= 0xF0 && lb <= 0xF4) {
+            need = 4;
+        } else {
+            return 1;
+        }
+        return k < need ? 0 : 1;
+    }
+    return 1;
+}
+
 /* Runs one compiled program over the subject: 1 match, 0 no match.
  * `entry` is the fragment entry pc (MATCH is emitted last, so the graph
  * is self-contained). Never fails: a program exists only when its
  * pattern compiled. */
 static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* const* ucls,
-                 const uint16_t* ucls_n, int entry, const char* s, uint32_t s_len) {
+                 const uint16_t* ucls_n, const uint8_t* uneg, int entry, const char* s,
+                 uint32_t s_len) {
     uint8_t mark_gen[RE_MAX_INST], mark_pos[RE_MAX_INST], mark_tag[RE_MAX_INST];
     uint8_t ring_gen[RE_MAX_INST], ring_pos[RE_MAX_INST], ring_tag[RE_MAX_INST];
     /* slot d holds the states positioned at the frontier sp+d; a code
@@ -1350,6 +1449,7 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
     v.cls = cls;
     v.ucls = ucls;
     v.ucls_n = ucls_n;
+    v.uneg = uneg;
     v.s = s;
     v.s_len = s_len;
     v.mark_gen = mark_gen;
@@ -1380,10 +1480,12 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
                 return 1;
             }
         }
-        /* the unanchored restart: the entry at every byte offset */
-        re_closure(&v, (uint16_t)entry, sp);
-        if (v.matched) {
-            return 1;
+        /* the unanchored restart: the entry at every code-point boundary */
+        if (re_is_boundary(s, s_len, sp)) {
+            re_closure(&v, (uint16_t)entry, sp);
+            if (v.matched) {
+                return 1;
+            }
         }
         /* the consumers live at sp: everything the closures marked
          * tag 2 at (gen, sp) */
@@ -1401,6 +1503,9 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
             } else if (in->op == RE_OP_CHAR) {
                 if (ucls != NULL && ucls[in->cls] != NULL) {
                     hit = re_ranges_has(ucls[in->cls], ucls_n[in->cls], cp);
+                    if (uneg != NULL && uneg[in->cls]) {
+                        hit = !hit;
+                    }
                     adv = len;
                 } else {
                     /* the byte bitmap covers the whole code point: the
@@ -1462,7 +1567,7 @@ int yep_re_search(const char* pat, uint32_t pat_len, const char* s, uint32_t s_l
     if (re_build(&c, pat, pat_len, &entry) != 0) {
         return -1;
     }
-    return re_vm(c.inst, c.cls, (const uint32_t* const*)c.ucls, c.ucls_n, entry, s, s_len);
+    return re_vm(c.inst, c.cls, (const uint32_t* const*)c.ucls, c.ucls_n, c.uneg, entry, s, s_len);
 }
 
 /* ---- the retained programs (the compiled schema's pattern cache) -------- */
@@ -1478,6 +1583,7 @@ typedef struct {
      * the reference rides the program (never freed per-program) */
     const uint32_t* ucls[RE_MAX_CLS];
     uint16_t ucls_n[RE_MAX_CLS];
+    uint8_t uneg[RE_MAX_CLS];
     int entry;
 } re_prog;
 
@@ -1531,6 +1637,7 @@ static int re_compile(const char* pat, uint32_t pat_len, re_prog* out) {
                                                                  * at the wrong level for
                                                                  * void* */
     memcpy(p.ucls_n, c.ucls_n, sizeof(p.ucls_n));
+    memcpy(p.uneg, c.uneg, sizeof(p.uneg));
     *out = p;
     return 0;
 }
@@ -1601,7 +1708,7 @@ int yep_re_cache_search(const yep_re_cache* t, const char* pat, uint32_t plen, c
             if (t->slot[i].plen == plen && memcmp(t->slot[i].pat, pat, plen) == 0) {
                 return re_vm(t->slot[i].prog.inst, t->slot[i].prog.cls,
                              (const uint32_t* const*)t->slot[i].prog.ucls, t->slot[i].prog.ucls_n,
-                             t->slot[i].prog.entry, s, s_len);
+                             t->slot[i].prog.uneg, t->slot[i].prog.entry, s, s_len);
             }
         }
     }

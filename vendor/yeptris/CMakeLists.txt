@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(yeptris
-    VERSION 0.6.122
+    VERSION 0.6.123
     DESCRIPTION "Ultra-fast YAML 1.2 parser, emitter and streamer in C"
     LANGUAGES C CXX
 )
@@ -55,6 +55,7 @@ option(YEPTRIS_BUILD_JSONC_COMPAT
     "Build libyeptris-jsonc: the json-c drop-in migration layer (TODO.impl/21)" ON)
 option(YEPTRIS_WITH_CBOR "Build the CBOR (RFC 8949) codec surface" ON)
 option(YEPTRIS_WITH_MSGPACK "Build the MessagePack codec surface" ON)
+option(YEPTRIS_WITH_TOML "Build the TOML 1.0 parse surface" ON)
 option(YEPTRIS_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(YEPTRIS_ENABLE_TSAN "Enable ThreadSanitizer (requires all-TSAN build)" OFF)
 option(YEPTRIS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)

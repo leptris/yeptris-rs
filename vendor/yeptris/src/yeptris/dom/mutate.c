@@ -38,10 +38,41 @@ static yep_view mut_copy(yep_dom* d, const char* s, size_t len) {
     return v;
 }
 
+/* #1952: make the attachment/depth side tables mirror the tree before the
+ * first mutation. Parsed trees (event, tape replay, JSON builders) link
+ * through dom_link alone, which never wrote them — on those the tables
+ * were all zeros, so the double-attach law could not see a parsed node
+ * already in a tree. One O(nodes) walk at the first mutation; every
+ * mutation primitive below keeps the tables incrementally afterwards. */
+static void mut_sync_walk(yep_dom* d, uint32_t id, uint16_t depth) {
+    dom_mut_set_att(d, id, 1);
+    dom_mut_set_depth(d, id, depth);
+    uint32_t c = d->nodes[id].first_child;
+    while (c != UINT32_MAX) {
+        uint32_t next = d->nodes[c].next_sibling;
+        mut_sync_walk(d, c, (uint16_t)(depth + 1));
+        c = next;
+    }
+}
+
+void yep_dom_mut_sync(yep_dom* d) {
+    if (d == NULL || d->mut_synced) {
+        return;
+    }
+    d->mut_synced = 1;
+    for (uint32_t i = 0; i < d->dcount; i++) {
+        uint32_t root = d->docs[i];
+        if (root < d->ncount) {
+            mut_sync_walk(d, root, 0);
+        }
+    }
+}
+
 uint32_t yep_mut_scalar(yep_dom* d, const char* value, size_t len, uint8_t style) {
     if (d == NULL || (value == NULL && len > 0)) {
         return UINT32_MAX;
     }
+    yep_dom_mut_sync(d);
     uint32_t id = dom_new_node(d, NULL, YEP_DOM_SCALAR);
     if (id == UINT32_MAX) {
         return UINT32_MAX;
@@ -63,6 +94,7 @@ uint32_t yep_mut_seq(yep_dom* d, uint8_t flow) {
     if (d == NULL) {
         return UINT32_MAX;
     }
+    yep_dom_mut_sync(d);
     uint32_t id = dom_new_node(d, NULL, YEP_DOM_SEQUENCE);
     if (id == UINT32_MAX) {
         return UINT32_MAX;
@@ -76,6 +108,7 @@ uint32_t yep_mut_map(yep_dom* d, uint8_t flow) {
     if (d == NULL) {
         return UINT32_MAX;
     }
+    yep_dom_mut_sync(d);
     uint32_t id = dom_new_node(d, NULL, YEP_DOM_MAPPING);
     if (id == UINT32_MAX) {
         return UINT32_MAX;
@@ -147,6 +180,7 @@ static int mut_attach_ok(yep_dom* d, uint32_t parent, uint32_t child) {
 }
 
 int yep_mut_seq_add(yep_dom* d, uint32_t seq, uint32_t child) {
+    yep_dom_mut_sync(d);
     if (d == NULL || seq >= d->ncount || d->nodes[seq].kind != YEP_DOM_SEQUENCE) {
         return MUT_ERR;
     }
@@ -204,6 +238,7 @@ static int map_place_pair(yep_dom* d, uint32_t map, const char* key, size_t klen
 }
 
 int yep_mut_map_add(yep_dom* d, uint32_t map, const char* key, size_t klen, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || key == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
     }
@@ -214,6 +249,7 @@ int yep_mut_map_add(yep_dom* d, uint32_t map, const char* key, size_t klen, uint
 }
 
 int yep_mut_map_set(yep_dom* d, uint32_t map, const char* key, size_t klen, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || key == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
     }
@@ -277,6 +313,7 @@ static int unlink_child(yep_dom* d, uint32_t parent, uint32_t child) {
 }
 
 int yep_mut_seq_del(yep_dom* d, uint32_t seq, uint32_t index) {
+    yep_dom_mut_sync(d);
     if (d == NULL || seq >= d->ncount || d->nodes[seq].kind != YEP_DOM_SEQUENCE) {
         return MUT_ERR;
     }
@@ -292,6 +329,7 @@ int yep_mut_seq_del(yep_dom* d, uint32_t seq, uint32_t index) {
 }
 
 int yep_mut_set_anchor(yep_dom* d, uint32_t node, const char* name, size_t len) {
+    yep_dom_mut_sync(d);
     if (d == NULL || node >= d->ncount || name == NULL) {
         return MUT_ERR;
     }
@@ -300,6 +338,7 @@ int yep_mut_set_anchor(yep_dom* d, uint32_t node, const char* name, size_t len) 
 }
 
 int yep_mut_set_tag(yep_dom* d, uint32_t node, const char* tag, size_t len) {
+    yep_dom_mut_sync(d);
     if (d == NULL || node >= d->ncount || tag == NULL) {
         return MUT_ERR;
     }
@@ -311,6 +350,7 @@ uint32_t yep_mut_new_alias(yep_dom* d, uint32_t target, const char* name, size_t
     if (d == NULL || name == NULL) {
         return UINT32_MAX;
     }
+    yep_dom_mut_sync(d);
     uint32_t id = dom_new_node(d, NULL, YEP_DOM_ALIAS);
     if (id == UINT32_MAX) {
         return UINT32_MAX;
@@ -321,6 +361,7 @@ uint32_t yep_mut_new_alias(yep_dom* d, uint32_t target, const char* name, size_t
 }
 
 int yep_mut_seq_set(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || seq >= d->ncount || d->nodes[seq].kind != YEP_DOM_SEQUENCE) {
         return MUT_ERR;
     }
@@ -363,6 +404,7 @@ int yep_mut_seq_set(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value) {
  * one slot right — the chain stays contiguous, so the #377 cache
  * invalidation and the depth walk match every other link. */
 int yep_mut_seq_insert(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || seq >= d->ncount || d->nodes[seq].kind != YEP_DOM_SEQUENCE) {
         return MUT_ERR;
     }
@@ -410,6 +452,7 @@ int yep_mut_seq_insert(yep_dom* d, uint32_t seq, uint32_t index, uint32_t value)
 }
 
 int yep_mut_map_add_node(yep_dom* d, uint32_t map, uint32_t key, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
     }
@@ -433,6 +476,7 @@ int yep_mut_map_add_node(yep_dom* d, uint32_t map, uint32_t key, uint32_t value)
  * on wide maps (187 ms of a 20k-node build). Last wins, as at
  * parse. Depths come from mut_link (top-down links, O(1) each). */
 int yep_mut_map_append(yep_dom* d, uint32_t map, uint32_t key, uint32_t value) {
+    yep_dom_mut_sync(d);
     if (d == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
     }
@@ -447,6 +491,7 @@ int yep_mut_map_append(yep_dom* d, uint32_t map, uint32_t key, uint32_t value) {
 }
 
 int yep_mut_map_del(yep_dom* d, uint32_t map, const char* key, size_t klen) {
+    yep_dom_mut_sync(d);
     if (d == NULL || key == NULL || map >= d->ncount || d->nodes[map].kind != YEP_DOM_MAPPING) {
         return MUT_ERR;
     }
@@ -464,6 +509,7 @@ int yep_mut_map_del(yep_dom* d, uint32_t map, const char* key, size_t klen) {
 }
 
 int yep_mut_add_root(yep_dom* d, uint32_t node) {
+    yep_dom_mut_sync(d);
     if (d == NULL || node >= d->ncount || dom_mut_att(d, node)) {
         return MUT_ATTACHED;
     }
@@ -485,6 +531,7 @@ int yep_mut_add_root(yep_dom* d, uint32_t node) {
  * root is unlinked (its arena lifetime is unchanged — handles stay valid
  * until document_free, the deletion law). */
 int yep_mut_doc_set_root(yep_dom* d, uint32_t index, uint32_t node) {
+    yep_dom_mut_sync(d);
     if (d == NULL || index >= d->dcount || node >= d->ncount) {
         return MUT_ERR;
     }
@@ -500,4 +547,97 @@ int yep_mut_doc_set_root(yep_dom* d, uint32_t index, uint32_t node) {
     yep_mut_set_depths(d, node, 0);
     d->docs[index] = node;
     return 0;
+}
+
+/* #1952: replace a scalar node's content and style in place. The node
+ * keeps its id (anchors, alias targets and handles stay valid) and its
+ * position in the parent chain; the plain-style copy is typed through
+ * the document's resolver exactly like yep_mut_scalar, quoted/block
+ * styles force string. The emit fact bits clear — the bytes changed,
+ * so the next emit derives them again (the unknown state is always
+ * safe: 0 = scan). The old value's arena bytes stay (the arena never
+ * shrinks; the document owns them until free). */
+int yep_mut_set_scalar(yep_dom* d, uint32_t node, const char* value, size_t len, uint8_t style) {
+    if (d == NULL) {
+        return MUT_ERR;
+    }
+    yep_dom_mut_sync(d);
+    if (node >= d->ncount || d->nodes[node].kind != YEP_DOM_SCALAR || (value == NULL && len > 0) ||
+        len > UINT32_MAX || style < YEP_STYLE_PLAIN || style > YEP_STYLE_FOLDED) {
+        return MUT_ERR;
+    }
+    const char* src = value != NULL ? value : "";
+    int prev_oom = d->oom;
+    d->oom = 0;
+    yep_sview sv = yep_dom_str_put(d, src, (uint32_t)len);
+    int failed = d->oom;
+    d->oom = prev_oom;
+    if (failed) {
+        return MUT_ERR;
+    }
+    yep_dnode* n = &d->nodes[node];
+    n->value = sv;
+    n->style = style;
+    n->no_exotic = 0;
+    n->plain_ok = 0;
+    n->json_clean = 0;
+    yep_view v = yep_dom_view(d, sv);
+    n->tag_id = style == YEP_STYLE_PLAIN
+                    ? yep_dom_resolver(d)->resolve(NULL, (const char*)v.p, v.len)
+                    : YEPTRIS_TAG_STR;
+    return 0;
+}
+
+/* #1952: detach `node` from its parent (the pair is the mapping unit).
+ * The tables are synced first, then the scan: each node's child chain
+ * is visited at most once, so the search is O(nodes) — every container
+ * scans its own children only, and the total of those chains is the
+ * tree's edge count. A root has no parent (refused); an already
+ * detached node is refused too (nothing to unlink). */
+int yep_mut_detach(yep_dom* d, uint32_t node) {
+    if (d == NULL) {
+        return MUT_ERR;
+    }
+    yep_dom_mut_sync(d);
+    if (node >= d->ncount) {
+        return MUT_ERR;
+    }
+    for (uint32_t i = 0; i < d->dcount; i++) {
+        if (d->docs[i] == node) {
+            return MUT_ERR; /* a document root has no parent */
+        }
+    }
+    for (uint32_t p = 0; p < d->ncount; p++) {
+        const yep_dnode* pn = &d->nodes[p];
+        if (pn->kind == YEP_DOM_SEQUENCE) {
+            uint32_t c = pn->first_child;
+            while (c != UINT32_MAX) {
+                if (c == node) {
+                    return unlink_child(d, p, node);
+                }
+                c = d->nodes[c].next_sibling;
+            }
+        } else if (pn->kind == YEP_DOM_MAPPING) {
+            uint32_t k = pn->first_child;
+            while (k != UINT32_MAX) {
+                uint32_t v = d->nodes[k].next_sibling;
+                if (v == UINT32_MAX) {
+                    break; /* defensive: a mapping is always balanced */
+                }
+                if (k == node || v == node) {
+                    if (unlink_child(d, p, k) != 0) {
+                        return MUT_ERR;
+                    }
+                    int rc = unlink_child(d, p, v);
+                    if (rc != 0) {
+                        return MUT_ERR;
+                    }
+                    yep_midx_invalidate(d, p);
+                    return 0;
+                }
+                k = d->nodes[v].next_sibling;
+            }
+        }
+    }
+    return MUT_ERR; /* not attached */
 }

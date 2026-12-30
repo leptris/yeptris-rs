@@ -25,6 +25,15 @@ static yeptris_node* node_of(YeptrisNode handle) {
     return (yeptris_node*)handle;
 }
 
+/* #1952 materialize-on-edit: a document parsed through the lazy record
+ * tape (YAML) or the strict-JSON tape carries no tree until first tree
+ * access; every mutation entry point materializes it here, so editing a
+ * parsed document works exactly like editing a built one. NULL when the
+ * document is NULL or materialization failed. */
+static yep_dom* edit_dom(yeptris_document* doc) {
+    return doc == NULL ? NULL : yep_doc_dom(doc);
+}
+
 /* ---- the encoding gate (issue #1882) ------------------------------------
  *
  * The builder is the system boundary: the bytes handed to it are host
@@ -243,7 +252,11 @@ YEPTRIS_API int yeptris_document_set_root(YeptrisDocument handle, YeptrisNode ro
     if (doc == NULL || n == NULL || n->doc != doc) {
         return YEPTRIS_ERROR_PARSE;
     }
-    int rc = yep_mut_add_root(doc->dom, n->id);
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    int rc = yep_mut_add_root(dom, n->id);
     return rc == 0 ? YEPTRIS_OK
                    : (rc == -1 ? YEPTRIS_ERROR_MEMORY
                                : (rc == -3 ? YEPTRIS_ERROR_DEPTH : YEPTRIS_ERROR_ARG));
@@ -251,19 +264,21 @@ YEPTRIS_API int yeptris_document_set_root(YeptrisDocument handle, YeptrisNode ro
 
 YEPTRIS_API YeptrisNode yeptris_node_new_mapping(YeptrisDocument handle) {
     yeptris_document* doc = doc_of(handle);
-    if (doc == NULL) {
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
         return NULL;
     }
-    uint32_t id = yep_mut_map(doc->dom, 0);
+    uint32_t id = yep_mut_map(dom, 0);
     return id == UINT32_MAX ? NULL : (YeptrisNode)yep_handle_new(doc, id);
 }
 
 YEPTRIS_API YeptrisNode yeptris_node_new_sequence(YeptrisDocument handle) {
     yeptris_document* doc = doc_of(handle);
-    if (doc == NULL) {
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
         return NULL;
     }
-    uint32_t id = yep_mut_seq(doc->dom, 0);
+    uint32_t id = yep_mut_seq(dom, 0);
     return id == UINT32_MAX ? NULL : (YeptrisNode)yep_handle_new(doc, id);
 }
 
@@ -291,7 +306,11 @@ YEPTRIS_API YeptrisNode yeptris_node_new_scalar(YeptrisDocument handle, const ch
     if (style < YEPTRIS_STYLE_PLAIN || style > YEPTRIS_STYLE_FOLDED) {
         return NULL;
     }
-    uint32_t id = yep_mut_scalar(doc->dom, value, len, (uint8_t)style);
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
+        return NULL;
+    }
+    uint32_t id = yep_mut_scalar(dom, value, len, (uint8_t)style);
     return id == UINT32_MAX ? NULL : (YeptrisNode)yep_handle_new(doc, id);
 }
 
@@ -312,7 +331,7 @@ static int mut_status(int rc) {
 static int same_doc(YeptrisNode parent, YeptrisNode child) {
     yeptris_node* p = node_of(parent);
     yeptris_node* c = node_of(child);
-    return p != NULL && c != NULL && p->doc == c->doc;
+    return p != NULL && c != NULL && p->doc != NULL && p->doc == c->doc;
 }
 
 YEPTRIS_API int yeptris_node_map_add(YeptrisNode handle, const char* key, size_t key_len,
@@ -326,7 +345,11 @@ YEPTRIS_API int yeptris_node_map_add(YeptrisNode handle, const char* key, size_t
     if (!build_utf8_ok((const unsigned char*)key, key_len, 0)) {
         return YEPTRIS_ERROR_ARG;
     }
-    return mut_status(yep_mut_map_add(m->doc->dom, m->id, key, key_len, node_of(value)->id));
+    yep_dom* dom = edit_dom(m->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_map_add(dom, m->id, key, key_len, node_of(value)->id));
 }
 
 /* Replace-or-add (json-c semantics): an existing key keeps its
@@ -340,7 +363,11 @@ YEPTRIS_API int yeptris_node_map_set(YeptrisNode handle, const char* key, size_t
     if (!build_utf8_ok((const unsigned char*)key, key_len, 0)) {
         return YEPTRIS_ERROR_ARG; /* #1882: the same gate as map_add */
     }
-    return mut_status(yep_mut_map_set(m->doc->dom, m->id, key, key_len, node_of(value)->id));
+    yep_dom* dom = edit_dom(m->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_map_set(dom, m->id, key, key_len, node_of(value)->id));
 }
 
 YEPTRIS_API int yeptris_node_seq_add(YeptrisNode handle, YeptrisNode value) {
@@ -348,7 +375,11 @@ YEPTRIS_API int yeptris_node_seq_add(YeptrisNode handle, YeptrisNode value) {
     if (s == NULL || !same_doc(handle, value)) {
         return YEPTRIS_ERROR_ARG;
     }
-    return mut_status(yep_mut_seq_add(s->doc->dom, s->id, node_of(value)->id));
+    yep_dom* dom = edit_dom(s->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_seq_add(dom, s->id, node_of(value)->id));
 }
 
 YEPTRIS_API int yeptris_node_seq_set(YeptrisNode handle, size_t index, YeptrisNode value) {
@@ -356,16 +387,23 @@ YEPTRIS_API int yeptris_node_seq_set(YeptrisNode handle, size_t index, YeptrisNo
     if (s == NULL || !same_doc(handle, value)) {
         return YEPTRIS_ERROR_ARG;
     }
-    return mut_status(yep_mut_seq_set(s->doc->dom, s->id, (uint32_t)index, node_of(value)->id));
+    yep_dom* dom = edit_dom(s->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_seq_set(dom, s->id, (uint32_t)index, node_of(value)->id));
 }
 
 YEPTRIS_API int yeptris_node_seq_del(YeptrisNode handle, size_t index) {
     yeptris_node* s = node_of(handle);
-    if (s == NULL) {
+    if (s == NULL || s->doc == NULL) {
         return YEPTRIS_ERROR_ARG;
     }
-    return yep_mut_seq_del(s->doc->dom, s->id, (uint32_t)index) == 0 ? YEPTRIS_OK
-                                                                     : YEPTRIS_ERROR_PARSE;
+    yep_dom* dom = edit_dom(s->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_seq_del(dom, s->id, (uint32_t)index) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_PARSE;
 }
 
 /* #1888: the name is gated BEFORE the copy — a rejected name returns
@@ -381,15 +419,23 @@ YEPTRIS_API int yeptris_node_set_anchor(YeptrisNode handle, const char* name, si
     if (!build_name_ok((const unsigned char*)name, len, "anchor")) {
         return YEPTRIS_ERROR_ARG;
     }
-    return yep_mut_set_anchor(n->doc->dom, n->id, name, len) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
+    yep_dom* dom = edit_dom(n->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_set_anchor(dom, n->id, name, len) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
 }
 
 YEPTRIS_API int yeptris_node_set_tag(YeptrisNode handle, const char* tag, size_t len) {
     yeptris_node* n = node_of(handle);
-    if (n == NULL || tag == NULL) {
+    if (n == NULL || n->doc == NULL || tag == NULL) {
         return YEPTRIS_ERROR_ARG;
     }
-    return yep_mut_set_tag(n->doc->dom, n->id, tag, len) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
+    yep_dom* dom = edit_dom(n->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_set_tag(dom, n->id, tag, len) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
 }
 
 /* #1888: the alias NAME is gated before the node exists — a rejected name
@@ -412,7 +458,11 @@ YEPTRIS_API YeptrisNode yeptris_node_new_alias(YeptrisDocument handle, YeptrisNo
     if (!build_name_ok((const unsigned char*)name, len, "alias")) {
         return NULL;
     }
-    uint32_t id = yep_mut_new_alias(doc->dom, t->id, name, len);
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
+        return NULL;
+    }
+    uint32_t id = yep_mut_new_alias(dom, t->id, name, len);
     return id == UINT32_MAX ? NULL : (YeptrisNode)yep_handle_new(doc, id);
 }
 
@@ -421,17 +471,23 @@ YEPTRIS_API int yeptris_node_map_add_node(YeptrisNode handle, YeptrisNode key, Y
     if (m == NULL || !same_doc(handle, key) || !same_doc(handle, value)) {
         return YEPTRIS_ERROR_ARG;
     }
-    return mut_status(
-        yep_mut_map_add_node(m->doc->dom, m->id, node_of(key)->id, node_of(value)->id));
+    yep_dom* dom = edit_dom(m->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_map_add_node(dom, m->id, node_of(key)->id, node_of(value)->id));
 }
 
 YEPTRIS_API int yeptris_node_map_del(YeptrisNode handle, const char* key, size_t key_len) {
     yeptris_node* m = node_of(handle);
-    if (m == NULL || key == NULL) {
+    if (m == NULL || m->doc == NULL || key == NULL) {
         return YEPTRIS_ERROR_ARG;
     }
-    return yep_mut_map_del(m->doc->dom, m->id, key, key_len) == 0 ? YEPTRIS_OK
-                                                                  : YEPTRIS_ERROR_PARSE;
+    yep_dom* dom = edit_dom(m->doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_map_del(dom, m->id, key, key_len) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_PARSE;
 }
 
 /* ---- bulk build --------------------------------------------------------
@@ -447,6 +503,10 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
     if (doc == NULL || (entries == NULL && count != 0) || (blob == NULL && blob_len != 0)) {
         return YEPTRIS_ERROR_ARG;
     }
+    yep_dom* dom = edit_dom(doc);
+    if (dom == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
     struct frame {
         uint32_t id;
         uint8_t is_map;
@@ -455,7 +515,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
     if (count > (SIZE_MAX / 2) / sizeof(struct frame)) {
         return YEPTRIS_ERROR_ARG;
     }
-    struct frame* st = yep_alloc(doc->dom->sys, (count + 1) * sizeof(*st));
+    struct frame* st = yep_alloc(dom->sys, (count + 1) * sizeof(*st));
     if (st == NULL) {
         return YEPTRIS_ERROR_MEMORY;
     }
@@ -499,7 +559,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
                 rc = YEPTRIS_ERROR_ENCODING;
                 break;
             }
-            id = yep_mut_scalar(doc->dom, blob + e->off, e->len, e->style);
+            id = yep_mut_scalar(dom, blob + e->off, e->len, e->style);
             if (id == UINT32_MAX) {
                 rc = YEPTRIS_ERROR_MEMORY;
                 break;
@@ -507,14 +567,14 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
             break;
         }
         case YEPTRIS_BUILD_SEQ:
-            id = yep_mut_seq(doc->dom, 0);
+            id = yep_mut_seq(dom, 0);
             if (id == UINT32_MAX) {
                 rc = YEPTRIS_ERROR_MEMORY;
                 break;
             }
             break;
         case YEPTRIS_BUILD_MAP:
-            id = yep_mut_map(doc->dom, 0);
+            id = yep_mut_map(dom, 0);
             if (id == UINT32_MAX) {
                 rc = YEPTRIS_ERROR_MEMORY;
                 break;
@@ -541,7 +601,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
                 rc = YEPTRIS_ERROR_PARSE; /* TAG with nothing placed */
                 break;
             }
-            if (yep_mut_set_tag(doc->dom, last_id, blob + e->off, e->len) != 0) {
+            if (yep_mut_set_tag(dom, last_id, blob + e->off, e->len) != 0) {
                 rc = YEPTRIS_ERROR_MEMORY;
                 break;
             }
@@ -581,7 +641,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
             /* the check-free pairing twin: document-order entries
              * from a host mapping cannot duplicate, and map_add's
              * linear dup scan is O(n^2) on wide maps */
-            int mrc = yep_mut_map_append(doc->dom, top->id, pending_key, id);
+            int mrc = yep_mut_map_append(dom, top->id, pending_key, id);
             if (mrc == 0) {
                 top->key_pending = 0;
                 pending_key = UINT32_MAX;
@@ -590,7 +650,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
                                  : (mrc == -1 ? YEPTRIS_ERROR_ARG : YEPTRIS_ERROR_MEMORY);
             }
         } else {
-            int src_ = yep_mut_seq_add(doc->dom, top->id, id);
+            int src_ = yep_mut_seq_add(dom, top->id, id);
             if (src_ != 0) {
                 rc = (src_ == -3) ? YEPTRIS_ERROR_DEPTH
                                   : (src_ == -1 ? YEPTRIS_ERROR_ARG : YEPTRIS_ERROR_MEMORY);
@@ -615,7 +675,7 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
         } else if (pending_key != UINT32_MAX) {
             rc = YEPTRIS_ERROR_PARSE; /* a key without its value */
         } else {
-            int arc = yep_mut_add_root(doc->dom, root);
+            int arc = yep_mut_add_root(dom, root);
             if (arc == 0) {
                 rc = YEPTRIS_OK;
             } else if (arc == -4) {
@@ -629,6 +689,112 @@ YEPTRIS_API YeptrisStatus yeptris_document_build(YeptrisDocument handle,
             }
         }
     }
-    yep_free(doc->dom->sys, st);
+    yep_free(dom->sys, st);
     return rc;
+}
+
+/* ---- #1952: in-place editing (materialize-on-edit) ------------------
+ *
+ * The construction primitives above already mutate a document's tree;
+ * these four entries complete the editing matrix for a PARSED document
+ * (whose tree may still sit on the lazy record tape — edit_dom
+ * materializes it first, so the document behaves exactly like a built
+ * one) and for a built one alike. Ownership is unchanged: every value
+ * is copied into the document arena and nothing is ever individually
+ * freed (yeptris_document_free reclaims it all). */
+
+/* Replace a scalar node's content and style in place. The node keeps
+ * its id and position, so anchors and aliases pointing at it stay
+ * valid and follow the new value. Memory: the value is copied (the
+ * document owns it; the old bytes stay in the arena). The value gate
+ * is yeptris_node_new_scalar's (#1882): ill-formed UTF-8 is refused in
+ * every style, with the reason and the byte on yeptris_last_error();
+ * the node is untouched then. Plain style types the copy through the
+ * document's schema resolver; quoted/block styles force string.
+ * Returns YEPTRIS_OK; YEPTRIS_ERROR_ARG for a NULL handle, a non-scalar
+ * node (collection or alias), an out-of-range style or ill-formed bytes;
+ * YEPTRIS_ERROR_MEMORY when the arena write failed (node untouched). */
+YEPTRIS_API int yeptris_node_set_scalar(YeptrisNode handle, const char* value, size_t len,
+                                        YeptrisScalarStyle style) {
+    yeptris_node* n = node_of(handle);
+    if (n == NULL || n->doc == NULL || (value == NULL && len > 0) || len > UINT32_MAX) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (!build_utf8_ok((const unsigned char*)value, len, 0)) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (style < YEPTRIS_STYLE_PLAIN || style > YEPTRIS_STYLE_FOLDED) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    yep_dom* dom = edit_dom(n->doc);
+    const yep_dnode* dn = dom != NULL ? yep_dom_node(dom, n->id) : NULL;
+    if (dn == NULL || dn->kind != YEP_DOM_SCALAR) {
+        return YEPTRIS_ERROR_ARG; /* collections and aliases are not scalars */
+    }
+    int rc = yep_mut_set_scalar(dom, n->id, value, len, (uint8_t)style);
+    if (rc == 0) {
+        return YEPTRIS_OK;
+    }
+    /* the prechecks above removed every argument error: the remaining
+     * refusal is the arena write (the node is untouched) */
+    return YEPTRIS_ERROR_MEMORY;
+}
+
+/* Insert `value` into sequence `seq` BEFORE entry `index` (RFC 6902's
+ * array add): the entries at and after index shift one slot right;
+ * index == count appends. Statuses as yeptris_node_seq_add: OK,
+ * ERROR_ARG (NULL handle, wrong kind, index out of range, cross-document
+ * value), ERROR_PARSE (a value already attached to a parent), ERROR_DEPTH
+ * (the link would exceed the nesting cap), ERROR_MEMORY. */
+YEPTRIS_API int yeptris_node_seq_insert(YeptrisNode handle, size_t index, YeptrisNode value) {
+    yeptris_node* s = node_of(handle);
+    if (s == NULL || s->doc == NULL || !same_doc(handle, value)) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    yep_dom* dom = edit_dom(s->doc);
+    const yep_dnode* sn = dom != NULL ? yep_dom_node(dom, s->id) : NULL;
+    if (sn == NULL || sn->kind != YEP_DOM_SEQUENCE || index > (size_t)sn->count) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return mut_status(yep_mut_seq_insert(dom, s->id, (uint32_t)index, node_of(value)->id));
+}
+
+/* Remove the entry at `index` from sequence `seq`. The removed node is
+ * unlinked (its subtree is untouched and every handle stays valid until
+ * yeptris_document_free — the deletion law). Returns YEPTRIS_OK; or
+ * YEPTRIS_ERROR_ARG for a NULL handle, a non-sequence node or an
+ * out-of-range index. (yeptris_node_seq_del is the earlier spelling:
+ * same unlink, its out-of-range status is YEPTRIS_ERROR_PARSE.) */
+YEPTRIS_API int yeptris_node_seq_remove(YeptrisNode handle, size_t index) {
+    yeptris_node* s = node_of(handle);
+    if (s == NULL || s->doc == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    yep_dom* dom = edit_dom(s->doc);
+    const yep_dnode* sn = dom != NULL ? yep_dom_node(dom, s->id) : NULL;
+    if (sn == NULL || sn->kind != YEP_DOM_SEQUENCE || index >= (size_t)sn->count) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_seq_del(dom, s->id, (uint32_t)index) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
+}
+
+/* Detach `node` from its parent so it can be attached elsewhere (a
+ * parsed or built node alike). A sequence entry unlinks alone; a
+ * mapping member (key OR value) detaches its whole pair — a mapping's
+ * children always alternate key/value, so a side can never leave alone.
+ * A document root has no parent and is refused. Detached nodes are
+ * simply unattached: map_add/map_set/seq_add/seq_insert/set_root accept
+ * them again; they are never freed before yeptris_document_free.
+ * Returns YEPTRIS_OK, or YEPTRIS_ERROR_ARG for a NULL handle, a root,
+ * or a node that is not attached to any parent. */
+YEPTRIS_API int yeptris_node_detach(YeptrisNode handle) {
+    yeptris_node* n = node_of(handle);
+    if (n == NULL || n->doc == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    yep_dom* dom = edit_dom(n->doc);
+    if (dom == NULL || yep_dom_node(dom, n->id) == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    return yep_mut_detach(dom, n->id) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_ARG;
 }

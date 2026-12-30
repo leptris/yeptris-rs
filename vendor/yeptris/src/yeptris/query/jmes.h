@@ -217,6 +217,7 @@ yeptris_jmes_result* yq_result_new(const yeptris_jmespath* q, const yeptris_json
                                    const yep_dom* d);
 void yq_result_dispose(yeptris_jmes_result* r);
 void yq_fail(yeptris_jmes_result* r, YeptrisStatus st, const char* fmt, ...);
+int yq_fill_value(const yeptris_jmes_result* r, uint32_t h, YeptrisJmesValue* out);
 uint32_t yq_alloc_val(yeptris_jmes_result* r);
 const char* yq_str(const yeptris_jmes_result* r, uint32_t h, size_t* len);
 int yq_sbuf_put(yeptris_jmes_result* r, const char* p, size_t len, uint32_t* off);

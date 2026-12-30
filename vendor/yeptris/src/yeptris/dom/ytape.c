@@ -1763,6 +1763,23 @@ static int yt_f_run(yt_fused* F) {
                     while (vend > vt && (p[vend - 1] == ' ' || p[vend - 1] == '\t')) {
                         vend--;
                     }
+                    /* a trailing comment bounds the plain item (a '#'
+                     * preceded by a blank starts a comment) — the pair
+                     * arm's law; without it "list:\n- x # c" read the
+                     * comment into the scalar's content */
+                    {
+                        const char* h = (const char*)memchr(p + vt, '#', line_end - vt);
+                        while (h != NULL) {
+                            if (h > p + vt && (h[-1] == ' ' || h[-1] == '\t')) {
+                                vend = (uint32_t)(h - p);
+                                break;
+                            }
+                            h = (const char*)memchr(h + 1, '#', line_end - (size_t)(h + 1 - p));
+                        }
+                    }
+                    while (vend > vt && (p[vend - 1] == ' ' || p[vend - 1] == '\t')) {
+                        vend--;
+                    }
                     if (vend == vt) {
                         return 1; /* empty item */
                     }

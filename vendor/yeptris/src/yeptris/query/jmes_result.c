@@ -13,7 +13,7 @@
 
 #include "query/jmes.h"
 
-static int yq_fill_value(const yeptris_jmes_result* r, uint32_t h, YeptrisJmesValue* out) {
+int yq_fill_value(const yeptris_jmes_result* r, uint32_t h, YeptrisJmesValue* out) {
     memset(out, 0, sizeof(*out));
     const yq_val* v = &r->vals[h];
     switch (v->kind) {

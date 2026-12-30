@@ -238,6 +238,60 @@ YEPTRIS_API int yeptris_node_set_tag(YeptrisNode node, const char* tag, size_t l
 YEPTRIS_API YeptrisNode yeptris_node_new_alias(YeptrisDocument doc, YeptrisNode target,
                                                const char* name, size_t len);
 
+/* ---- In-place editing (issue #1952) ----
+ *
+ * The construction primitives above already mutate a built document's
+ * tree; these entries complete the editing matrix for a PARSED
+ * document — whose tree may still live on the lazy record tape (YAML)
+ * or the strict-JSON tape. Every mutation entry point materializes the
+ * tree first (materialize-on-edit): a parsed document edits exactly
+ * like a built one, then re-emits through the same emitter keeping its
+ * recorded styles. Ownership is unchanged — values are copied into the
+ * document arena, nothing is ever individually freed, and every handle
+ * stays valid until yeptris_document_free. Editing also re-syncs the
+ * attachment/depth facts of a parsed tree, so the one-parent law now
+ * holds across parse→edit (a parsed node already in a tree is refused
+ * as a second link, exactly like a built one).
+ */
+
+/* Replace a scalar node's content and style in place: the node keeps
+ * its id and position, so anchors and aliases pointing at it follow
+ * the new value. Memory: the value is copied (document lifetime). The
+ * value gate is yeptris_node_new_scalar's (#1882): ill-formed UTF-8 is
+ * refused in every style (the reason and the byte ride
+ * yeptris_last_error(), the node is untouched). Plain style types the
+ * copy through the document's schema resolver; quoted/block styles
+ * force string. Returns YEPTRIS_OK, YEPTRIS_ERROR_ARG (NULL handle, a
+ * non-scalar node, an out-of-range style, ill-formed bytes), or
+ * YEPTRIS_ERROR_MEMORY (arena write failed; node untouched). */
+YEPTRIS_API int yeptris_node_set_scalar(YeptrisNode node, const char* value, size_t len,
+                                        YeptrisScalarStyle style);
+
+/* Insert `value` into sequence `seq` BEFORE entry `index`: the entries
+ * at and after index shift one slot right; index == count appends.
+ * Statuses as yeptris_node_seq_add: OK, ERROR_ARG (NULL handle, wrong
+ * kind, index out of range, cross-document value), ERROR_PARSE (value
+ * already attached), ERROR_DEPTH, ERROR_MEMORY. */
+YEPTRIS_API int yeptris_node_seq_insert(YeptrisNode seq, size_t index, YeptrisNode value);
+
+/* Remove the entry at `index` from sequence `seq`. The node unlinks
+ * (its subtree is untouched; handles stay valid until
+ * yeptris_document_free — the deletion law). Returns YEPTRIS_OK, or
+ * YEPTRIS_ERROR_ARG for a NULL handle, a non-sequence node or an
+ * out-of-range index. (yeptris_node_seq_del is the earlier spelling of
+ * the same unlink; it answers YEPTRIS_ERROR_PARSE on failure.) */
+YEPTRIS_API int yeptris_node_seq_remove(YeptrisNode seq, size_t index);
+
+/* Detach `node` from its parent so it can be attached elsewhere. A
+ * sequence entry unlinks alone; a mapping member (key OR value)
+ * detaches its whole pair (the pair is the unit — a mapping's children
+ * always alternate key/value). A document root has no parent and is
+ * refused, as is a node that is not attached. A detached node is
+ * accepted again by map_add/map_set/seq_add/seq_insert/set_root; it is
+ * never freed before yeptris_document_free. Returns YEPTRIS_OK or
+ * YEPTRIS_ERROR_ARG. */
+YEPTRIS_API int yeptris_node_detach(YeptrisNode node);
+
 #ifdef __cplusplus
 }
 #endif
