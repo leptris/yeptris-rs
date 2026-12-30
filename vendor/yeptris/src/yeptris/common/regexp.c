@@ -1716,3 +1716,16 @@ int yep_re_cache_search(const yep_re_cache* t, const char* pat, uint32_t plen, c
      * verdicts either way, and the handle stays untouched */
     return yep_re_search(pat, plen, s, s_len);
 }
+
+/* Category membership for a consumer outside the kernel (the JSON5
+ * face's ECMAScript IdentifierName classes and the Zs whitespace set):
+ * the same generated tables and the same binary range walk as the
+ * kernel's \p{...} class arm. */
+int yep_unicode_prop_has(const char* name, size_t nl, uint32_t cp) {
+    uint16_t rn = 0;
+    const uint32_t* ranges = re_prop_lookup(name, nl, &rn);
+    if (ranges == NULL) {
+        return -1;
+    }
+    return re_ranges_has(ranges, rn, cp);
+}

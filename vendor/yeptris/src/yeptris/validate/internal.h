@@ -178,19 +178,74 @@ int yep_validate_node_equal(const yep_dom* da, uint32_t a, const yep_dom* db, ui
  * the length cap) is not registered — the reference then fails to
  * resolve at validation (DIAG_REF), exactly like any other unknown
  * target. Nothing loops, nothing guesses. */
-#define YEP_JS_MAX_RESOURCES 1024
-#define YEP_JS_MAX_ANCHORS 1024
-#define YEP_JS_MAX_REFSITES 8192
+#define YEP_JS_MAX_RESOURCES 4096
+#define YEP_JS_MAX_ANCHORS 4096
+#define YEP_JS_MAX_REFSITES 16384
 #define YEP_JS_URI_MAX 512
 #define YEP_JS_MAX_SCOPE 256 /* the runtime dynamic-scope stack */
+
+/* ---- schema compilation units (#1996) ------------------------------------
+ *
+ * A compiled schema is a set of UNITS: the root schema document
+ * (unit 0) plus every caller-supplied external document. Node ids are
+ * GLOBAL across the units: (unit << 22) | local node id — up to 1024
+ * units of 4M nodes each (a document past the bound is refused at
+ * compile). The walk's every schema-side node id is a global id; child
+ * links read from a DOM are local and re-qualify through GID with the
+ * parent's unit. A unit whose index is >= YEP_JS_UNIT_MAX is rejected
+ * (the public compile caps resource_count well below it). */
+#define YEP_JS_UNIT_SHIFT 22u
+#define YEP_JS_NODE_MASK 0x3FFFFFu
+#define YEP_JS_MAX_UNITS 1024u
+#define YEP_JS_GID(unit, node) (((uint32_t)(unit) << YEP_JS_UNIT_SHIFT) | (uint32_t)(node))
+#define YEP_JS_GID_UNIT(gid) ((uint32_t)(gid) >> YEP_JS_UNIT_SHIFT)
+#define YEP_JS_GID_NODE(gid) ((uint32_t)(gid) & YEP_JS_NODE_MASK)
+
+/* One unit: a parsed schema document (borrowed — the handle owns the
+ * document). `root` is the document-0 root's LOCAL node id. `uri` is
+ * the retrieval URI the caller supplied (unit 0's is ""), the base an
+ * external document's relative references resolve against when the
+ * document carries no "$id". */
+typedef struct {
+    const yep_dom* dom;
+    uint32_t root;
+    const char* uri;
+    size_t uri_len;
+} js_unit;
+
+typedef struct {
+    const js_unit* u;
+    uint32_t n;
+} js_units;
+
+/* Vocabulary mask (2020-12 core spec section 8.1): one bit per
+ * vocabulary an implementation recognizes. The standard 2020-12
+ * metaschema selects YEP_JS_VOC_STANDARD; a custom metaschema's
+ * "$vocabulary" map selects its subset; format-assertion is the
+ * separate assertion switch (validation spec section 7.2.2). */
+#define YEP_JS_VOC_CORE (1u << 0)
+#define YEP_JS_VOC_APPLICATOR (1u << 1)
+#define YEP_JS_VOC_UNEVALUATED (1u << 2)
+#define YEP_JS_VOC_VALIDATION (1u << 3)
+#define YEP_JS_VOC_META_DATA (1u << 4)
+#define YEP_JS_VOC_FORMAT_ANNOTATION (1u << 5)
+#define YEP_JS_VOC_FORMAT_ASSERTION (1u << 6)
+#define YEP_JS_VOC_CONTENT (1u << 7)
+#define YEP_JS_VOC_STANDARD                                                                        \
+    (YEP_JS_VOC_CORE | YEP_JS_VOC_APPLICATOR | YEP_JS_VOC_UNEVALUATED | YEP_JS_VOC_VALIDATION |    \
+     YEP_JS_VOC_META_DATA | YEP_JS_VOC_FORMAT_ANNOTATION | YEP_JS_VOC_CONTENT)
 
 /* One schema RESOURCE: a canonical (fragment-free) URI naming the
  * schema object that established it with "$id" — pointer fragments
  * walk from that node. The document root is resource 0 (the empty
- * base "" when the schema has no "$id"). */
+ * base "" when the schema has no "$id"); an external document's
+ * retrieval URI names an additional resource at its root. */
 typedef struct {
     char* uri;
-    uint32_t root;
+    uint32_t root;    /* GLOBAL node id */
+    uint32_t parent;  /* enclosing resource index, UINT32_MAX at a unit root */
+    char* schema_uri; /* its "$schema" value (owned) or NULL */
+    uint32_t vocab;   /* resolved vocabulary mask (YEP_JS_VOC_*) */
 } js_resource;
 
 /* A plain-name fragment: canonical URI + '#' + name -> the node.
@@ -199,7 +254,7 @@ typedef struct {
  * index (anchors belong to the resource of their nearest "$id"). */
 typedef struct {
     char* key;
-    uint32_t node;
+    uint32_t node; /* GLOBAL node id */
     uint32_t res;
     uint8_t dynamic;
 } js_anchor;
@@ -208,30 +263,45 @@ typedef struct {
  * against, and that base resource's root (where fragment-only
  * pointers start walking). */
 typedef struct {
-    uint32_t site;
+    uint32_t site; /* GLOBAL node id */
     char* base;
-    uint32_t base_root;
+    uint32_t base_root; /* GLOBAL node id */
 } js_refsite;
 
 /* The compiled schema's identifier map (built once by the crawl at
  * compile time, read-only afterwards — the document law). Everything
- * it owns dies with yep_js_resources_free. */
+ * it owns dies with yep_js_resources_free. `units` is BORROWED: the
+ * handle owns both and frees the map first. rindex is per unit: node
+ * local id -> owning resource index (UINT32_MAX unvisited). */
 typedef struct {
+    js_units units; /* the units array it was crawled over (owned by the handle) */
     js_resource* res;
     uint32_t res_n;
     js_anchor* anc;
     uint32_t anc_n;
     js_refsite* site;
     uint32_t site_n;
-    uint32_t* rindex; /* node id -> owning resource index (UINT32_MAX unvisited) */
-    uint32_t rindex_n;
+    uint32_t** rindex;  /* per unit: local node id -> resource index */
+    uint32_t* rindex_n; /* per unit: the array's length */
+    int refused;        /* a required vocabulary this implementation does not recognize */
 } js_resources;
 
-/* The constructor: one bounded DFS over the schema DOM collecting
- * every $id/$anchor/$dynamicAnchor and $ref/$dynamicRef site. NULL on
- * allocation failure. */
-js_resources* yep_js_resources_crawl(const yep_dom* d, uint32_t root);
+/* The constructor: one bounded DFS over every unit's schema DOM
+ * collecting every $id/$anchor/$dynamicAnchor and $ref/$dynamicRef
+ * site, then the dialect pass (each resource's "$schema" -> the
+ * metaschema's "$vocabulary" -> its mask; a child resource inherits).
+ * NULL on allocation failure or a refused vocabulary (the caller
+ * checks `refused` only through the NULL: the message rides the error
+ * channel). */
+js_resources* yep_js_resources_crawl(const js_units* units, int* refused);
 void yep_js_resources_free(js_resources* r);
+
+/* The owning resource index of a GLOBAL schema node id; UINT32_MAX
+ * when the node was never crawled. */
+uint32_t js_res_of_node(const js_resources* r, uint32_t gid);
+/* The vocabulary mask of a GLOBAL schema node id's resource (the
+ * standard mask when the map is NULL or the node is unknown). */
+uint32_t js_res_vocab(const js_resources* r, uint32_t gid);
 
 /* Lookups (linear over the bounded tables): resource by canonical
  * URI; anchor by key (URI + '#' + name); a resource's DYNAMIC anchor
@@ -251,16 +321,27 @@ int js_refsite_find(const js_resources* r, uint32_t site_node, const char** base
  * overlong (out holds ""). */
 int js_uri_resolve(const char* base, const char* ref, size_t ref_len, char* out, size_t cap);
 
-/* jsonschema.c's driver: applies the schema tree (its own DOM) to
+/* ---- the format assertion vocabulary (format.c, #1996) ------------------
+ *
+ * The published 2020-12 format attributes, each a syntactic check of
+ * the instance string: 1 valid, 0 invalid, -1 not a recognized format
+ * (the caller decides the unknown-format verdict from the vocabulary:
+ * ignored under a forced assertion in the annotation dialect, a
+ * diagnostic under the format-assertion vocabulary). */
+int yep_js_format_check(const char* name, size_t nlen, const char* s, size_t len);
+
+/* jsonschema.c's driver: applies the schema units' root (unit 0's) to
  * every instance document root, emitting into `rep`. `cache` is the
  * compiled schema's retained pattern programs (NULL: none — the
  * one-shot face). `res` is the compiled schema's identifier map (the
  * resources/anchors/ref-site bases the reference machinery resolves
  * through; NULL: none — every reference beyond a bare "#/..." pointer
- * stays unresolvable). Returns 0, -1 on OOM. */
-int yep_jsonschema_run(const yep_dom* schema_dom, uint32_t schema_root, const yep_dom* instance_dom,
+ * stays unresolvable). `force_format` is the compile option forcing
+ * format assertion in every dialect (0: vocabulary-driven). Returns 0,
+ * -1 on OOM. */
+int yep_jsonschema_run(const js_units* units, const yep_dom* instance_dom,
                        const uint32_t* doc_roots, uint32_t doc_count, yeptris_validate_report* rep,
-                       const yep_re_cache* cache, const js_resources* res);
+                       const yep_re_cache* cache, const js_resources* res, int force_format);
 
 /* The report constructor (validate.c owns the report machinery): a
  * fresh empty report, NULL on allocation failure. */
@@ -274,6 +355,8 @@ yeptris_validate_report* yep_validate_report_new(void);
  * YEPTRIS_ERROR_MEMORY. */
 struct yeptris_schema;
 yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus* st);
+yeptris_schema* yep_schema_compile_ex(const char* bytes, size_t n,
+                                      const yeptris_schema_options* opts, YeptrisStatus* st);
 
 /* The validation-family selector shared by both routes (#902): CORE_12
  * and JSON_12 resolve to their resolvers (json_family set for the
@@ -289,10 +372,10 @@ int yep_validate_schema_family(YeptrisSchema schema, const struct yep_resolver**
  * keyword walk reads, borrowed from the handle (the REGISTRY LAW
  * applies — the handle must outlive every view taken from it). */
 typedef struct {
-    const yep_dom* dom;        /* the schema's retained tree */
-    uint32_t sroot;            /* its document-0 root */
+    const js_units* units;     /* the schema units (unit 0 = the root schema) */
     const yep_re_cache* cache; /* retained pattern programs */
     const js_resources* res;   /* the identifier map */
+    int force_format;          /* compile option: format assertion in every dialect */
 } yep_schema_view;
 
 /* compile.c: fills *out from the handle. NULL handle fills zeros. */
@@ -307,9 +390,9 @@ void yep_schema_view_of(const yeptris_schema* s, yep_schema_view* out);
  * context's scratch pointers (path buffer, line index) may have been
  * reallocated on return — the caller frees them as before. Returns 0,
  * -1 on OOM (ctx.oom set; the walk unwinds). */
-int yep_jsonschema_apply_subtree(const yep_dom* schema_dom, uint32_t schema_root, yep_vctx* inst,
-                                 uint32_t inst_root, const yep_re_cache* cache,
-                                 const js_resources* res);
+int yep_jsonschema_apply_subtree(const js_units* units, yep_vctx* inst, uint32_t inst_root,
+                                 const yep_re_cache* cache, const js_resources* res,
+                                 int force_format);
 
 /* ---- the structured output face (#906 slice 5) ---------------------------
  *

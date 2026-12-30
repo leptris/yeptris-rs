@@ -36,14 +36,19 @@
 #include "internal.h"
 
 /* The compiled schema. Opaque at the face (validate.h); everything it
- * reads dies with it. */
+ * reads dies with it. One unit per schema document: unit 0 is the root
+ * schema, units 1.. are the caller-supplied external documents (#1996). */
 struct yeptris_schema {
-    char* bytes;           /* owned: the schema bytes (the DOM's input views borrow them) */
-    yeptris_document* doc; /* owned: the parsed schema document */
-    const yep_dom* dom;    /* borrowed from doc (yep_doc_dom) */
-    uint32_t sroot;        /* the schema document's root (docs[0]) */
-    yep_re_cache* cache;   /* owned: pattern source -> compiled NFA; immutable after compile */
-    js_resources* res;     /* owned: $id/$anchor/$dynamicAnchor map + ref-site bases */
+    char** bytes;            /* owned: the schema bytes (the DOMs' views borrow them) */
+    yeptris_document** docs; /* owned: the parsed documents */
+    js_unit* units;          /* owned: unit_n entries */
+    uint32_t unit_n;
+    js_units junits;     /* the view over `units` handed to the walk */
+    const yep_dom* dom;  /* unit 0's DOM (yep_doc_dom) */
+    uint32_t sroot;      /* unit 0's root (local node id) */
+    yep_re_cache* cache; /* owned: pattern source -> compiled NFA; immutable after compile */
+    js_resources* res;   /* owned: $id/$anchor/$dynamicAnchor map + ref-site bases + dialects */
+    int force_format;    /* compile option: format assertion in every dialect */
 };
 
 /* ---- the pattern collection (compile-time, eager) ----------------------- */
@@ -130,16 +135,53 @@ static int collect_patterns(yep_re_cache* t, const yep_dom* d, uint32_t id, int 
 
 /* ---- the seam with the explicit status (internal.h) --------------------- */
 
-yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus* st) {
-    *st = YEPTRIS_OK;
-    if (bytes == NULL && n != 0) {
-        *st = YEPTRIS_ERROR_ARG;
+/* The size-versioned options reads (#1996): every field gates on its
+ * own offsetof, never sizeof(*opts). */
+static const yeptris_schema_resource* opts_resources(const yeptris_schema_options* o,
+                                                     uint32_t* count) {
+    *count = 0;
+    if (o == NULL) {
         return NULL;
     }
-    const yep_allocator* sys = yep_system_allocator();
+    if (o->size < (uint32_t)(offsetof(yeptris_schema_options, resources) + sizeof(o->resources))) {
+        return NULL;
+    }
+    if (o->size >=
+        (uint32_t)(offsetof(yeptris_schema_options, resource_count) + sizeof(o->resource_count))) {
+        *count = o->resource_count;
+    }
+    return o->resources;
+}
 
-    /* the schema bytes are COPIED: the DOM's scalar views borrow its
-     * input, and the handle outlives this call */
+static int opts_force_format(const yeptris_schema_options* o) {
+    if (o == NULL) {
+        return 0;
+    }
+    if (o->size < (uint32_t)(offsetof(yeptris_schema_options, format_assertion) +
+                             sizeof(o->format_assertion))) {
+        return 0;
+    }
+    return o->format_assertion != 0;
+}
+
+/* Releases every unit document and byte copy the handle owns. */
+static void schema_release_units(char** bytes, yeptris_document** docs, uint32_t n) {
+    const yep_allocator* sys = yep_system_allocator();
+    for (uint32_t i = 0; i < n; i++) {
+        yeptris_document_free(docs[i]);
+        yep_free(sys, bytes[i]);
+    }
+}
+
+/* Parses one schema document (the root or an external resource):
+ * copies the bytes first (the DOM's scalar views borrow them), parses
+ * with the core12 model (the YAML->JSON data model), and demands a
+ * document. NULL on failure with *st set (ARG: no document; PARSE:
+ * the parse's status; MEMORY). */
+static yeptris_document* unit_parse(const char* bytes, size_t n, YeptrisStatus* st,
+                                    char** copy_out) {
+    *copy_out = NULL;
+    const yep_allocator* sys = yep_system_allocator();
     char* copy = NULL;
     if (n > 0) {
         copy = yep_alloc(sys, n);
@@ -149,8 +191,6 @@ yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus
         }
         memcpy(copy, bytes, n);
     }
-
-    /* document 0 of the stream is the schema (the one-shot's exact rule) */
     YeptrisParseOptions opts;
     memset(&opts, 0, sizeof(opts)); /* core12: the YAML->JSON data model */
     YeptrisStatus ps = YEPTRIS_OK;
@@ -175,30 +215,137 @@ yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus
         *st = YEPTRIS_ERROR_ARG;
         return NULL;
     }
+    *copy_out = copy;
+    return doc;
+}
+
+yeptris_schema* yep_schema_compile_ex(const char* bytes, size_t n,
+                                      const yeptris_schema_options* opts, YeptrisStatus* st) {
+    *st = YEPTRIS_OK;
+    if (bytes == NULL && n != 0) {
+        *st = YEPTRIS_ERROR_ARG;
+        return NULL;
+    }
+    const yep_allocator* sys = yep_system_allocator();
+    uint32_t res_count = 0;
+    const yeptris_schema_resource* resources = opts_resources(opts, &res_count);
+    if (res_count > YEP_JS_MAX_UNITS - 1 || (res_count > 0 && resources == NULL)) {
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
+                      "too many external schema documents (max %u)", YEP_JS_MAX_UNITS - 1);
+        *st = YEPTRIS_ERROR_ARG;
+        return NULL;
+    }
+    uint32_t unit_n = 1 + res_count;
+    char** ubytes = yep_alloc(sys, (size_t)unit_n * sizeof(*ubytes));
+    yeptris_document** udocs = yep_alloc(sys, (size_t)unit_n * sizeof(*udocs));
+    js_unit* units = yep_alloc(sys, (size_t)unit_n * sizeof(*units));
+    if (ubytes == NULL || udocs == NULL || units == NULL) {
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
+        *st = YEPTRIS_ERROR_MEMORY;
+        return NULL;
+    }
+    memset(ubytes, 0, (size_t)unit_n * sizeof(*ubytes));
+    memset(udocs, 0, (size_t)unit_n * sizeof(*udocs));
+    memset(units, 0, (size_t)unit_n * sizeof(*units));
+    uint32_t parsed = 0;
+
+    /* unit 0: document 0 of the root schema stream (the one-shot's rule) */
+    udocs[0] = unit_parse(bytes, n, st, &ubytes[0]);
+    if (udocs[0] == NULL) {
+        schema_release_units(ubytes, udocs, parsed);
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
+        return NULL;
+    }
+    parsed = 1;
+    const yep_dom* dom0 = yep_doc_dom(udocs[0]);
+    units[0].dom = dom0;
+    units[0].root = dom0->docs[0];
+    units[0].uri = "";
+    units[0].uri_len = 0;
+
+    /* the caller's external documents, one unit each */
+    for (uint32_t r = 0; r < res_count; r++) {
+        const yeptris_schema_resource* re = &resources[r];
+        /* every external document is addressed by its retrieval URI
+         * (non-empty, within the URI cap — the identifier map's bound) */
+        if ((re->schema == NULL && re->schema_len != 0) || re->uri == NULL || re->uri_len == 0 ||
+            re->uri_len >= YEP_JS_URI_MAX) {
+            yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
+                          "external schema document %u has no usable retrieval URI", r);
+            *st = YEPTRIS_ERROR_ARG;
+            schema_release_units(ubytes, udocs, parsed);
+            yep_free(sys, ubytes);
+            yep_free(sys, udocs);
+            yep_free(sys, units);
+            return NULL;
+        }
+        uint32_t u = 1 + r;
+        udocs[u] = unit_parse(re->schema, re->schema_len, st, &ubytes[u]);
+        if (udocs[u] == NULL) {
+            schema_release_units(ubytes, udocs, parsed);
+            yep_free(sys, ubytes);
+            yep_free(sys, udocs);
+            yep_free(sys, units);
+            return NULL;
+        }
+        parsed++;
+        const yep_dom* d = yep_doc_dom(udocs[u]);
+        units[u].dom = d;
+        units[u].root = d->docs[0];
+        units[u].uri = re->uri;
+        units[u].uri_len = re->uri_len;
+    }
+
+    js_units js;
+    js.u = units;
+    js.n = unit_n;
 
     /* the pattern programs: compiled once, here (a failure to retain is
      * an allocation failure — loud, like every constructor's OOM) */
     yep_re_cache* cache = yep_re_cache_new();
-    if (cache == NULL || collect_patterns(cache, dom, dom->docs[0], 0) != 0) {
+    int pat_ok = cache != NULL;
+    for (uint32_t u = 0; pat_ok && u < unit_n; u++) {
+        if (collect_patterns(cache, units[u].dom, units[u].root, 0) != 0) {
+            pat_ok = 0;
+        }
+    }
+    if (!pat_ok) {
         yep_re_cache_free(cache);
-        yeptris_document_free(doc);
-        yep_free(sys, copy);
+        schema_release_units(ubytes, udocs, parsed);
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
         yep_error_set(yep_error_tls(), YEP_ERR_MEMORY, 0, 0, 0,
                       "the schema's pattern programs failed to compile");
         *st = YEPTRIS_ERROR_MEMORY;
         return NULL;
     }
 
-    /* the identifier map: $id resources, anchors, ref-site bases —
-     * built once by the crawl, read-only afterwards (OOM is loud) */
-    js_resources* res = yep_js_resources_crawl(dom, dom->docs[0]);
+    /* the identifier map: $id resources, anchors, ref-site bases, the
+     * dialect vocabularies — built once by the crawl, read-only
+     * afterwards (OOM and a refused required vocabulary are loud) */
+    int refused = 0;
+    js_resources* res = yep_js_resources_crawl(&js, &refused);
     if (res == NULL) {
         yep_re_cache_free(cache);
-        yeptris_document_free(doc);
-        yep_free(sys, copy);
-        yep_error_set(yep_error_tls(), YEP_ERR_MEMORY, 0, 0, 0,
-                      "the schema's identifier map failed to build");
-        *st = YEPTRIS_ERROR_MEMORY;
+        schema_release_units(ubytes, udocs, parsed);
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
+        if (refused) {
+            yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
+                          "the schema requires a vocabulary this implementation does not "
+                          "recognize");
+            *st = YEPTRIS_ERROR_ARG;
+        } else {
+            yep_error_set(yep_error_tls(), YEP_ERR_MEMORY, 0, 0, 0,
+                          "the schema's identifier map failed to build");
+            *st = YEPTRIS_ERROR_MEMORY;
+        }
         return NULL;
     }
 
@@ -206,25 +353,42 @@ yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus
     if (s == NULL) {
         yep_js_resources_free(res);
         yep_re_cache_free(cache);
-        yeptris_document_free(doc);
-        yep_free(sys, copy);
+        schema_release_units(ubytes, udocs, parsed);
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
         *st = YEPTRIS_ERROR_MEMORY;
         return NULL;
     }
-    s->bytes = copy;
-    s->doc = doc;
-    s->dom = dom;
-    s->sroot = dom->docs[0];
+    s->bytes = ubytes;
+    s->docs = udocs;
+    s->units = units;
+    s->unit_n = unit_n;
+    s->dom = units[0].dom;
+    s->sroot = units[0].root;
     s->cache = cache;
     s->res = res;
+    s->junits.u = s->units;
+    s->junits.n = unit_n;
+    s->force_format = opts_force_format(opts);
     return s;
+}
+
+yeptris_schema* yep_schema_compile_st(const char* bytes, size_t n, YeptrisStatus* st) {
+    return yep_schema_compile_ex(bytes, n, NULL, st);
 }
 
 /* ---- the public face (validate.h) --------------------------------------- */
 
 YEPTRIS_API yeptris_schema* yeptris_schema_compile(const char* bytes, size_t n) {
     YeptrisStatus st = YEPTRIS_OK;
-    return yep_schema_compile_st(bytes, n, &st); /* the error channel carries the why */
+    return yep_schema_compile_ex(bytes, n, NULL, &st); /* the error channel carries the why */
+}
+
+YEPTRIS_API yeptris_schema* yeptris_schema_compile_ex(const char* bytes, size_t n,
+                                                      const yeptris_schema_options* opts) {
+    YeptrisStatus st = YEPTRIS_OK;
+    return yep_schema_compile_ex(bytes, n, opts, &st);
 }
 
 /* The tag-driven hook's read-only view (internal.h, #906 slice 4):
@@ -238,10 +402,10 @@ void yep_schema_view_of(const yeptris_schema* s, yep_schema_view* out) {
         memset(out, 0, sizeof(*out));
         return;
     }
-    out->dom = s->dom;
-    out->sroot = s->sroot;
+    out->units = &s->junits;
     out->cache = s->cache;
     out->res = s->res;
+    out->force_format = s->force_format;
 }
 
 YEPTRIS_API void yeptris_schema_free(yeptris_schema* s) {
@@ -251,8 +415,10 @@ YEPTRIS_API void yeptris_schema_free(yeptris_schema* s) {
     const yep_allocator* sys = yep_system_allocator();
     yep_js_resources_free(s->res);
     yep_re_cache_free(s->cache);
-    yeptris_document_free(s->doc); /* the DOM and every pool under it */
-    yep_free(sys, s->bytes);       /* the views' home: freed after its readers */
+    schema_release_units(s->bytes, s->docs, s->unit_n); /* DOMs and every pool under them */
+    yep_free(sys, s->bytes);                            /* the views' homes */
+    yep_free(sys, s->docs);
+    yep_free(sys, s->units);
     yep_free(sys, s);
 }
 
@@ -294,8 +460,8 @@ YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char*
     /* the handle is a pure reader here (its cache and identifier map
      * are immutable): the same walk, the same report shape, the
      * one-shot's verdicts */
-    int rc =
-        yep_jsonschema_run(s->dom, s->sroot, idom, idom->docs, idom->dcount, r, s->cache, s->res);
+    int rc = yep_jsonschema_run(&s->junits, idom, idom->docs, idom->dcount, r, s->cache, s->res,
+                                s->force_format);
     yeptris_document_free(idoc);
     if (rc != 0) {
         yeptris_validate_report_free(r);

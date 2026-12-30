@@ -65,7 +65,7 @@ void yep_cbor_put_head(uint8_t* out, size_t* pos, uint8_t mt, uint64_t arg) {
 
 /* ---- half floats, both directions ----------------------------------- */
 
-static double cbor_h2d(uint16_t h) {
+double yep_cbor_half_to_double(uint16_t h) {
     unsigned exp = (h >> 10) & 0x1fu;
     unsigned mant = h & 0x3ffu;
     double val;
@@ -148,7 +148,7 @@ uint8_t yep_cbor_float_width(double d) {
     if (d != d) {
         return 2; /* NaN: the canonical f9 7e00 (s4.2.2) */
     }
-    if (cbor_h2d(cbor_d2h(d)) == d) {
+    if (yep_cbor_half_to_double(cbor_d2h(d)) == d) {
         return 2;
     }
     float f = (float)d;

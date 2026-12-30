@@ -75,11 +75,12 @@ static const char* const keyword_names[] = {
     "/dependentRequired",     /* DEPENDENT_REQUIRED */
     "/unevaluatedProperties", /* UNEVALUATED_PROPERTY */
     "/unevaluatedItems",      /* UNEVALUATED_ITEM */
+    "/format",                /* FORMAT */
 };
 /* Appending a diag code without its keyword row is a build break (the
  * output SSOT stays in step with the enum). */
 YEPTRIS_CT_ASSERT(sizeof(keyword_names) / sizeof(keyword_names[0]) ==
-                  (size_t)YEPTRIS_DIAG_UNEVALUATED_ITEM + 1);
+                  (size_t)YEPTRIS_DIAG_FORMAT + 1);
 
 const char* yep_validate_output_keyword(uint32_t code) {
     if (code >= sizeof(keyword_names) / sizeof(keyword_names[0])) {

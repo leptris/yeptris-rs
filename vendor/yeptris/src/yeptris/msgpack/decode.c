@@ -17,8 +17,12 @@
  *   zero-copy spans); encode emits str for valid UTF-8, bin otherwise
  * - ext items map to the node's tag field as "ext:N" (N the signed
  *   8-bit type in decimal, outermost first) and the payload to the
- *   scalar bytes; the standard timestamp ext (-1) stays tag+bytes and
- *   is never interpreted
+ *   scalar bytes; the standard timestamp ext (-1) stays tag+bytes
+ *   (never a typed node — code its payload with the public timestamp
+ *   helpers). STRICT rejects a well-formed timestamp payload that is
+ *   not in its shortest form (a 64-bit payload that fits 32, a 96-bit
+ *   payload that fits 64); a malformed ext:-1 payload stays opaque
+ *   bytes in both modes (the DOM contract)
  * - non-string map keys: STRICT rejects (string key required); lenient
  *   materializes diagnostic text for SCALAR keys — decimal integers,
  *   shortest floats, true/false/null, h'hex' for bin,
@@ -28,7 +32,8 @@
  * - STRICT additionally rejects non-minimal widths: every integer,
  *   str, bin, array, map, and ext must use its shortest encoding
  *   (positive integers unsigned, negatives signed; fix* forms where
- *   they exist)
+ *   they exist), and a well-formed timestamp ext payload must use its
+ *   shortest timestamp form (#1999)
  *
  * The SAX sink is the public yeptris_msgpack_sax (struct layout shared
  * with the DOM sink); the DOM sink below is the default.
@@ -279,6 +284,11 @@ static int mp_ext_item(yep_mdec* c, size_t n, int is_key) {
     int8_t type = (int8_t)c->p[c->i++];
     if (n > c->len - c->i) {
         MP_REJECT("truncated ext payload");
+    }
+    /* the timestamp extension (#1999): a well-formed payload must be in
+     * its shortest form under STRICT; malformed payloads stay opaque */
+    if (c->strict && type == -1 && !yep_msgpack_timestamp_minimal(c->p + c->i, (size_t)n)) {
+        MP_REJECT("non-minimal timestamp ext");
     }
     if (is_key) {
         int ok = mp_key_diag_ext(c, type, c->p + c->i, (uint64_t)n);
