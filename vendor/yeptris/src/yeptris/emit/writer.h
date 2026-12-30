@@ -128,6 +128,11 @@ typedef struct yep_writer {
      * default routing double-quotes rides single-quoted where libyaml's
      * single_quoted_allowed law permits (sc_route's style-1 arm law). */
     int prefer_single_quotes;
+    /* #1948: yeptris_emit_options.preserve_comments — re-emit the DOM's
+     * recorded comment spans at their recorded places. Appended after the
+     * hot fields; 0 = today's bytes exactly (the comment table is never
+     * read, and the fused fast paths stay on). */
+    int preserve_comments;
 } yep_writer;
 
 typedef struct yep_emitter {

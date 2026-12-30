@@ -17,8 +17,12 @@
 #ifdef YEPTRIS_WITH_MSGPACK
 #include <yeptris/msgpack.h>
 #endif
+#ifdef YEPTRIS_WITH_TOML
+#include <yeptris/toml.h>
+#endif
 #include <yeptris/events.h>
 #include <yeptris/jmespath.h>
+#include <yeptris/jsonpath.h>
 #include <yeptris/parse.h>
 #include <yeptris/resolve.h>
 #include <yeptris/types.h>

@@ -97,6 +97,16 @@ static int opts_prefer_single_quotes(const yeptris_emit_options* opts) {
     return opts->prefer_single_quotes != 0;
 }
 
+static int opts_preserve_comments(const yeptris_emit_options* opts) {
+    /* size-versioned (#1948): appended after encoding; OFF by default so
+     * every older caller keeps today's bytes exactly. */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, preserve_comments) + sizeof(int))) {
+        return 0;
+    }
+    return opts->preserve_comments != 0;
+}
+
 static yep_encoding opts_encoding(const yeptris_emit_options* opts) {
     /* size-versioned (#1951): the encoding field is the LAST appended
      * one — a caller compiled against the smaller struct keeps UTF-8,
@@ -177,6 +187,7 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
+    em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -343,6 +354,7 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
+    em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.col = 0;
     em.w.sv_input = ((const yeptris_document*)handle)->dom->input_base;
     em.w.sv_arena = ((const yeptris_document*)handle)->dom->str;
@@ -415,6 +427,7 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
+    em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -605,6 +618,7 @@ static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, 
     em->w.indent = 2;
     em->w.block_fold = 0;
     em->w.prefer_single_quotes = 0;
+    em->w.preserve_comments = 0;
     em->w.col = 0;
     em->w.sv_input = NULL;
     em->w.sv_arena = NULL;
@@ -740,6 +754,7 @@ char* yep_serialize_json_pretty_ex(const yeptris_document* doc, size_t* len, con
     em.w.indent = 2;
     em.w.block_fold = 0;
     em.w.prefer_single_quotes = 0;
+    em.w.preserve_comments = 0;
     em.w.col = 0;
     em.w.sv_input = doc->dom->input_base;
     em.w.sv_arena = doc->dom->str;
@@ -852,6 +867,7 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
     em.w.indent = opts_indent(opts);
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
+    em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;

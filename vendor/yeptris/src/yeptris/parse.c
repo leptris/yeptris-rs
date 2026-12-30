@@ -85,6 +85,7 @@ yep_dom* yep_doc_dom(yeptris_document* doc) {
                 dom->input_ascii = doc->lazy_input_ascii; /* #1490 */
             }
             if (dom != NULL && dom_from_ytape(dom, t) == 0) {
+                (void)yep_dom_capture_comments(dom); /* #1948: record the input's comments */
                 doc->dom = dom;
                 ytap_free(t);
                 yep_free(doc->sys, t);
@@ -665,6 +666,9 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
     yep_pool* finish = yep_engine_detach_pool(eng);
     nbuf = yep_engine_detach_norm_buf(eng, &nblen);
     yep_engine_destroy(eng);
+    if (!have_tape && !json_mode) {
+        (void)yep_dom_capture_comments(dom); /* #1948: eager route records comments here */
+    }
 
     /* Empty stream (no documents): NULL document with YEPTRIS_OK. */
     if (have_tape ? (yt.docs == 0) : (dom->dcount == 0)) {

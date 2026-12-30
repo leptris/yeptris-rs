@@ -107,6 +107,27 @@ static inline int yep_scan_prop_char(unsigned char c) {
 /* First offset at/after pos that cannot continue an anchor/alias name. */
 size_t yep_scan_prop_end(const char* p, size_t len, size_t pos);
 
+/* A YAML comment span (issue #1948: the CST-lite comment record). */
+typedef struct yep_comment_span {
+    uint32_t off;     /* byte offset of the '#' in the scanned buffer */
+    uint32_t len;     /* bytes from '#' through the last non-blank of the line */
+    uint32_t line;    /* 1-based line of the comment */
+    uint32_t col;     /* 1-based byte column of the '#' */
+    uint32_t indent;  /* leading blank count of the comment's line */
+    uint8_t own_line; /* 1 = only blanks precede '#' on its line (else trailing) */
+    uint8_t pad[3];
+} yep_comment_span;
+
+/* Finds the comment spans of a YAML buffer (bytes -> facts; the grammar's
+ * '#' rule: a '#' starts a comment at line start or after a blank, outside
+ * quoted scalars and block scalars). Writes at most cap spans into out in
+ * source order and returns the total count (out == NULL or cap == 0
+ * counts without writing). The scan is lexical: it tracks the quote state
+ * of single/double-quoted scalars across lines and the indentation
+ * extent of block scalars (| and >), so a '#' inside a scalar's content is
+ * not a comment. */
+size_t yep_scan_comments(const char* p, size_t len, yep_comment_span* out, size_t cap);
+
 /* The dq-forced byte set (issue #352 lane 2): NEL, LS/PS, the BOM, the
  * noncharacters — (#1877) every code point OUTSIDE c-printable: the
  * C0 controls save TAB/LF/CR, DEL, and the C1 controls — and (#1881) the

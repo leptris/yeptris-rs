@@ -2277,6 +2277,124 @@ static inline void seg_flush(yep_writer* w) {
     }
 }
 
+/* ---- #1948: comment re-emission (preserve_comments) -------------------
+ *
+ * The DOM carries the comment spans the parse recorded (dom/comments.c);
+ * emit with preserve_comments=true re-emits each at its recorded place:
+ * LEADING before its node (own line at the recorded indentation, never
+ * deeper than the node's block column), TRAILING at the end of its
+ * node's line, FOOTER after the document. The default (0) never reaches
+ * these helpers and the fused fast paths stay untouched. The spans read
+ * bytes from the DOM's input region (input_base), which the parse
+ * contract keeps alive for the document's lifetime. */
+static const char* cmt_span_text(const yep_emitter* em, const yep_comment* c, uint32_t* len) {
+    const yep_dom* d = em->doc->dom;
+    if (d->input_base == NULL || c->off > d->input_len || c->len > d->input_len - c->off) {
+        *len = 0;
+        return NULL;
+    }
+    *len = c->len;
+    return d->input_base + c->off;
+}
+
+static int wr_cmt_leading(yep_emitter* em, uint32_t node, int col) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    if (!w->preserve_comments || d->comments == NULL) {
+        return 0;
+    }
+    int wrote = 0;
+    for (uint32_t i = 0; i < d->ncomments; i++) {
+        const yep_comment* c = &d->comments[i];
+        if (c->place != YEP_CMT_LEADING || c->node != node) {
+            continue;
+        }
+        uint32_t len = 0;
+        const char* t = cmt_span_text(em, c, &len);
+        if (t == NULL || len == 0) {
+            continue;
+        }
+        seg_flush(w);
+        int ind = (int)c->indent;
+        if (col >= 0 && ind > col) {
+            ind = col; /* never deeper than the node's own block column */
+        }
+        if (w->last != '\n' && w->last != 0) {
+            if (w->last == ' ') {
+                /* the caller pre-indented the node's line: ride those
+                 * spaces (no blank line) and top up to the comment column */
+                int have = w->col;
+                if (ind > have) {
+                    wr_indent(w, ind - have);
+                }
+            } else {
+                wr_byte(w, '\n');
+                if (ind > 0) {
+                    wr_indent(w, ind);
+                }
+            }
+        } else if (ind > 0) {
+            wr_indent(w, ind);
+        }
+        wr_put(w, t, len);
+        wr_byte(w, '\n');
+        wrote = 1;
+    }
+    return wrote;
+}
+
+static void wr_cmt_trailing(yep_emitter* em, uint32_t node) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    if (!w->preserve_comments || d->comments == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < d->ncomments; i++) {
+        const yep_comment* c = &d->comments[i];
+        if (c->place != YEP_CMT_TRAILING || c->node != node) {
+            continue;
+        }
+        uint32_t len = 0;
+        const char* t = cmt_span_text(em, c, &len);
+        if (t == NULL || len == 0) {
+            continue;
+        }
+        seg_flush(w);
+        if (w->last != '\n' && w->last != 0) {
+            wr_byte(w, ' ');
+        }
+        wr_put(w, t, len);
+    }
+}
+
+static void wr_cmt_footer(yep_emitter* em) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    if (!w->preserve_comments || d->comments == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < d->ncomments; i++) {
+        const yep_comment* c = &d->comments[i];
+        if (c->place != YEP_CMT_FOOTER) {
+            continue;
+        }
+        uint32_t len = 0;
+        const char* t = cmt_span_text(em, c, &len);
+        if (t == NULL || len == 0) {
+            continue;
+        }
+        seg_flush(w);
+        if (w->last != '\n' && w->last != 0) {
+            wr_byte(w, '\n');
+        }
+        if (c->indent > 0) {
+            wr_indent(w, (int)c->indent);
+        }
+        wr_put(w, t, len);
+        wr_byte(w, '\n');
+    }
+}
+
 static inline void seg_byte(yep_writer* w, char c) {
     if (w->seg_len == YEP_FLOW_SEG_CAP) {
         seg_flush(w);
@@ -2692,9 +2810,9 @@ static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int c
     const int doc_clean = w->doc_ascii == 1;
     const yep_dnode* kn0 = yep_dom_node(d, child);
     const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
-    if (!w->canonical && !w->json && !w->force_flow && vn0 != NULL && kn0->kind == 0 &&
-        kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 && kn0->count == 0 &&
-        kn0->plain_ok) {
+    if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments && vn0 != NULL &&
+        kn0->kind == 0 && kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
+        kn0->count == 0 && kn0->plain_ok) {
         /* The member's OTHER arms — the general body's remaining simple
          * shapes, each proven by the exact predicates its own path
          * consults. They sit in their own branch ON PURPOSE: the plain
@@ -2968,6 +3086,10 @@ static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int c
                 wr_byte(w, ' ');
             }
             emit_node_p(em, vn, content_col, 0);
+            if (w->preserve_comments) {
+                wr_cmt_trailing(em, kn->next_sibling);
+                wr_cmt_trailing(em, child);
+            }
         } else {
             /* nested block collection: next line. libyaml parity:
              * a SEQUENCE value sits at the key's column (zero
@@ -2976,6 +3098,9 @@ static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int c
             int seq_val = (vn->kind == 1 && !vn->flow);
             int val_col = seq_val ? content_col : content_col + w->indent;
             emit_props_tail(w, vn);
+            if (w->preserve_comments) {
+                wr_cmt_trailing(em, child); /* k: # note */
+            }
             wr_byte(w, '\n');
             wr_indent(w, val_col);
             /* emit_block_seq dashes at parent_col+indent: pass
@@ -3021,7 +3146,7 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
      * route flags, the width and fold options, the document's purity) are
      * read once; oom and force_flow are re-read after every member. */
     int fast = doc_clean && !w->dry && w->sink == NULL && w->grow && !w->bounded && !w->oom &&
-               !w->canonical && !w->json && !w->force_flow;
+               !w->canonical && !w->json && !w->force_flow && !w->preserve_comments;
     while (fast) {
         const char* sv_input = w->sv_input;
         const char* sv_arena = w->sv_arena;
@@ -3332,12 +3457,24 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
          * value carries no space at all, or the member line ends
          * within the width. Fold-possible members fall through to
          * the general body, which folds. */
+        if (w->preserve_comments) {
+            /* #1948: own-line comments before the pair's key (and the value
+             * node when a flow body hoisted its inner comments onto it) */
+            int wrote = wr_cmt_leading(em, child, content_col);
+            const yep_dnode* knv = yep_dom_node(d, child);
+            if (knv != NULL && knv->next_sibling != UINT32_MAX) {
+                wrote |= wr_cmt_leading(em, knv->next_sibling, content_col);
+            }
+            if (wrote && pair == 0) {
+                wr_indent(w, content_col); /* the comment lines reset the cursor */
+            }
+        }
         const yep_dnode* kn0 = yep_dom_node(d, child);
         const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
-        if (!w->canonical && !w->json && !w->force_flow && vn0 != NULL && kn0->kind == 0 &&
-            kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 && kn0->count == 0 &&
-            vn0->kind == 0 && vn0->style == 1 && vn0->anchor.len == 0 && vn0->tag.len == 0 &&
-            vn0->count == 0) {
+        if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments && vn0 != NULL &&
+            kn0->kind == 0 && kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
+            kn0->count == 0 && vn0->kind == 0 && vn0->style == 1 && vn0->anchor.len == 0 &&
+            vn0->tag.len == 0 && vn0->count == 0) {
             yep_view kv = wv(w, kn0->value);
             yep_view vv = wv(w, vn0->value);
             /* the member's start column: after a written newline the
@@ -3459,8 +3596,14 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
     const int col0 = content_col > 0 ? content_col : 0;
     while (child != UINT32_MAX) {
         const yep_dnode* cn = yep_dom_node(d, child);
-        if (!w->canonical && !w->json && cn->kind == 0 && cn->style == 1 && cn->anchor.len == 0 &&
-            cn->tag.len == 0 && cn->count == 0) {
+        if (w->preserve_comments) {
+            int wrote = wr_cmt_leading(em, child, content_col);
+            if (wrote && idx == 0) {
+                wr_indent(w, content_col); /* the comment lines reset the cursor */
+            }
+        }
+        if (!w->canonical && !w->json && !w->preserve_comments && cn->kind == 0 && cn->style == 1 &&
+            cn->anchor.len == 0 && cn->tag.len == 0 && cn->count == 0) {
             /* the SCALAR item line in one write: the break, the indent, the
              * dash — and the value when its route is the general path's
              * PLAIN (the block member's plain arm's law: plain_ok, and
@@ -3559,6 +3702,9 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
             wr_byte(w, '\n');
             wr_indent(w, content_col + w->indent);
             emit_node_p(em, cn, content_col, 0);
+            if (w->preserve_comments) {
+                wr_cmt_trailing(em, child);
+            }
         } else {
             /* compact: a block collection starts right after "- " */
             wr_put(w, "- ", 2);
@@ -3571,6 +3717,9 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
                 wr_indent(w, w->indent - 2);
             }
             emit_node_p(em, cn, content_col, 0);
+            if (w->preserve_comments) {
+                wr_cmt_trailing(em, child);
+            }
         }
         idx++;
         child = cn->next_sibling;
@@ -4089,6 +4238,9 @@ size_t yep_emit_run(yep_emitter* em, int dry) {
     int multi = (d->dcount > 1) || w->canonical;
     for (uint32_t i = 0; i < d->dcount; i++) {
         const yep_dnode* root = yep_dom_node(d, d->docs[i]);
+        if (w->preserve_comments) {
+            (void)wr_cmt_leading(em, d->docs[i], 0);
+        }
         if (multi || w->explicit_doc_start) {
             /* libyaml parity: a scalar root rides the marker line
              * ("--- 42"); collections take the marker alone */
@@ -4134,9 +4286,15 @@ size_t yep_emit_run(yep_emitter* em, int dry) {
         emit_node(em, d->docs[i], -2, 0); /* root content at column 0 */
         seg_flush(w);                     /* belt and braces: the outermost flow collection
                                              already handed its line over */
+        if (w->preserve_comments) {
+            wr_cmt_trailing(em, d->docs[i]);
+        }
         if (w->last != '\n') {
             wr_byte(w, '\n');
         }
+    }
+    if (w->preserve_comments) {
+        wr_cmt_footer(em);
     }
     return w->flushed + w->len;
 }

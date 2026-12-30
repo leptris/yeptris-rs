@@ -579,35 +579,41 @@ static void yep_neon_line_facts(const char* s, size_t len, size_t pos, yep_line_
         }
     }
     uint32_t stop_set = 0;
-    if (!have_end || !have_indent || !have_stop) {
-        /* continuation from the chunk cursor (a 17-31 byte line runs
-         * one vector chunk then at most 15 scalar bytes; a stop in
-         * [indent, i) cannot exist when have_stop is still 0 — that
-         * chunk's set-probe was zero) */
+    if (!have_end) {
+        /* the line continues past the vector chunks: one scalar sweep
+         * from the cursor settles every still-missing fact. The sweep's
+         * stop2 is its own second stop: the line's second stop when the
+         * sweep also found the first, else the sweep's FIRST (the vector
+         * loop already settled a stop left of the cursor), never the
+         * sweep's second. */
         yep_line_facts t;
         yep_text_line_facts_scalar(s, len, i, &t);
-        if (!have_end) {
-            end = t.end;
-        }
+        end = t.end;
         if (!have_indent) {
             indent = t.indent;
         }
         if (!have_stop) {
-            if (have_end) {
-                stop = end; /* end settled: no stop existed before it */
-                stop_set = 0;
-            } else {
-                stop = t.stop;
-                stop_set = t.stop_set;
-            }
-        }
-        if (!have_stop2) {
-            if (!have_end && (t.flags & YEP_FACTS_STOP2)) {
+            stop = t.stop;
+            stop_set = t.stop_set;
+            if (!have_stop2 && (t.flags & YEP_FACTS_STOP2)) {
                 stop2 = t.stop2;
                 have_stop2 = 1;
             }
+        } else if (!have_stop2 && t.stop_set) {
+            stop2 = t.stop;
+            have_stop2 = 1;
         }
         has_high |= (t.flags & YEP_FACTS_HIGH) != 0;
+    } else if (!have_stop) {
+        /* end settled: no stop existed before it. A scalar sweep from
+         * the cursor would read the NEXT line (the cursor is past end)
+         * and pollute the HIGH flag — the vector chunks already covered
+         * [pos, end), so only the defaults remain. */
+        stop = end;
+        stop_set = 0;
+        if (!have_indent) {
+            indent = end;
+        }
     }
     if (!have_stop2) {
         stop2 = end; /* no second stop before the break */

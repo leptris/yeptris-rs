@@ -154,30 +154,10 @@ void yep_validate_path_pop(yep_vctx* c, size_t mark);
  * after it; OOM sets ctx.oom and the walk unwinds. */
 size_t yep_validate_doc_prefix(yep_vctx* c, int qualified, uint32_t index);
 
-/* The bounded ECMA-regex subset behind `pattern` (jsonschema.c):
- * literals, '.', classes, groups, alternation, the greedy/lazy
- * quantifiers, anchors, \d\w\s\D\W\S\b\B, \xHH, \cX and the
- * \p{Letter}/\p{digit} property escapes. Classes match WHOLE UTF-8
- * code points (the named classes carry range tables: ASCII \d/\w,
- * Unicode \s, code-point complements, generated Unicode properties);
- * literals match byte-wise. A Thompson NFA over per-thread positions —
- * O(len * m), no backtracking blowup, no recursion over the subject.
- * Patterns over the program budget are invalid. 1 match, 0 no match,
- * -1 invalid pattern. */
-int yep_re_search(const char* pat, uint32_t pat_len, const char* s, uint32_t s_len);
-
-/* The retained-program cache behind the compiled schema (#885 item 3):
- * pattern source -> compiled NFA, populated at compile time, immutable
- * afterwards (read-only sharing, the document law). A miss — a NULL
- * cache included — compiles fresh with yep_re_search's exact verdicts;
- * cache_add returns 1 stored, 0 not retained (invalid pattern, empty,
- * table full — misses recompile), -1 allocation failure (loud). */
-typedef struct yep_re_cache yep_re_cache;
-yep_re_cache* yep_re_cache_new(void);
-void yep_re_cache_free(yep_re_cache* t);
-int yep_re_cache_add(yep_re_cache* t, const char* pat, uint32_t plen);
-int yep_re_cache_search(const yep_re_cache* t, const char* pat, uint32_t plen, const char* s,
-                        uint32_t s_len);
+/* The bounded regex kernel lives in common/regexp.c (shared with the
+ * JSONPath face): `pattern` uses yep_re_cache_*, match()/search() use
+ * yep_re_search. */
+#include "../common/regexp.h"
 
 /* Canonical scalar tag of a DOM node (explicit tag, then the parse
  * resolver's plain verdict, then str): the value model both walks

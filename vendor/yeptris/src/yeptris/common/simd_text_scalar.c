@@ -239,7 +239,7 @@ int yep_text_line_facts_capped(const char* s, size_t len, size_t pos, size_t cap
                     stop_set = 1;
                     /* the value-side stop (TODO.max-perf/03): the next
                      * stop byte in the same chunk, over the same load */
-                    uint64_t bit = (uint64_t)1 << ((cand - i) * 8);
+                    uint64_t bit = (uint64_t)0x80 << ((cand - i) * 8);
                     uint64_t rest = stm & ~(bit | (bit - 1));
                     if (rest) {
                         stop2 = i + (size_t)(yep_ctz64(rest) >> 3);

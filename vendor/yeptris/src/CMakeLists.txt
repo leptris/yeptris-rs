@@ -11,6 +11,7 @@ set(YEPTRIS_SOURCES
     yeptris/common/string_view.c
     yeptris/common/error.c
     yeptris/common/nametab.c
+    yeptris/common/regexp.c
     yeptris/common/simd_text.c
     yeptris/common/simd_text_scalar.c
     yeptris/memory/allocator.c
@@ -22,6 +23,7 @@ set(YEPTRIS_SOURCES
     yeptris/encoding/utf8_validate.c
     yeptris/scan/json.c
     yeptris/scan/scan.c
+    yeptris/scan/comment.c
     yeptris/parse/scalars.c
     yeptris/parse/engine.c
     yeptris/dom/dom.c
@@ -29,6 +31,7 @@ set(YEPTRIS_SOURCES
     yeptris/dom/hpool.c
     yeptris/dom/mapindex.c
     yeptris/dom/mutate.c
+    yeptris/dom/comments.c
     yeptris/parse.c
     yeptris/batch.c
     yeptris/parse/stream_iter.c
@@ -48,7 +51,6 @@ set(YEPTRIS_SOURCES
     yeptris/parse/numbers.c
     yeptris/events/values.c
     yeptris/schema.c
-    yeptris/validate/regexp.c
     yeptris/validate/validate.c
     yeptris/validate/compile.c
     yeptris/validate/resources.c
@@ -77,6 +79,10 @@ set(YEPTRIS_SOURCES
     yeptris/query/jmes_value.c
     yeptris/query/jmes_eval.c
     yeptris/query/jmes_result.c
+    yeptris/query/jsonpath_compile.c
+    yeptris/query/jsonpath_eval.c
+    yeptris/query/jsonpath_regex.c
+    yeptris/query/jsonpath_result.c
 )
 
 if(YEPTRIS_WITH_CBOR)
@@ -86,6 +92,10 @@ endif()
 
 if(YEPTRIS_WITH_MSGPACK)
     list(APPEND YEPTRIS_SOURCES yeptris/msgpack/decode.c yeptris/msgpack/encode.c)
+endif()
+
+if(YEPTRIS_WITH_TOML)
+    list(APPEND YEPTRIS_SOURCES yeptris/toml/parse.c)
 endif()
 
 # batch.c carries the GLIBC .symver compat pins (the 2.34
@@ -144,6 +154,7 @@ set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/query.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/jmespath.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/jsonpath.h
 )
 
 set(YEPTRIS_INCLUDE_DIRS
@@ -195,6 +206,9 @@ add_library(yeptris_static STATIC ${YEPTRIS_SOURCES})
     if(YEPTRIS_WITH_MSGPACK)
         target_compile_definitions(yeptris_static PUBLIC YEPTRIS_WITH_MSGPACK)
     endif()
+    if(YEPTRIS_WITH_TOML)
+        target_compile_definitions(yeptris_static PUBLIC YEPTRIS_WITH_TOML)
+    endif()
     target_link_libraries(yeptris_static PRIVATE Threads::Threads)
     # jmes_eval.c calls floor/ceil/fabs - the only libm calls in the
     # library. Link libm explicitly: at -O0 (ASan/UBSan builds) the
@@ -222,6 +236,9 @@ if(YEPTRIS_BUILD_SHARED)
     endif()
     if(YEPTRIS_WITH_MSGPACK)
         target_compile_definitions(yeptris_shared PUBLIC YEPTRIS_WITH_MSGPACK)
+    endif()
+    if(YEPTRIS_WITH_TOML)
+        target_compile_definitions(yeptris_shared PUBLIC YEPTRIS_WITH_TOML)
     endif()
     target_link_libraries(yeptris_shared PRIVATE Threads::Threads)
     if(NOT MSVC)
