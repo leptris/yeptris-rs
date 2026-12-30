@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The AVX-512 TU builds in its own archive with its ISA flags by @[object]
+
+### Other
+
+- The engine at v0.6.124 by @[object]
+
 ### Other
 
 - The engine at v0.6.123 by @[object]
