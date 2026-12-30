@@ -120,13 +120,20 @@ endif()
 # x86_64 image).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$" OR
     CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
-    list(APPEND YEPTRIS_SOURCES yeptris/common/simd_text_avx2.c)
+    list(APPEND YEPTRIS_SOURCES yeptris/common/simd_text_avx2.c
+        yeptris/common/simd_text_avx512.c)
     if(MSVC)
+        # MSVC exposes the AVX-512 intrinsics unconditionally (no /arch
+        # switch is needed; /arch:AVX512 only exists in VS 2022 17.7+ and
+        # gates auto-vectorization). The TU is ISA-pinned by its
+        # intrinsic use, and runtime dispatch gates on CPUID + XCR0.
         set_source_files_properties(yeptris/common/simd_text_avx2.c
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
         set_source_files_properties(yeptris/common/simd_text_avx2.c
             PROPERTIES COMPILE_OPTIONS "-mavx2;-mpopcnt")
+        set_source_files_properties(yeptris/common/simd_text_avx512.c
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mpopcnt")
     endif()
 elseif((CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
     CMAKE_OSX_ARCHITECTURES MATCHES "arm64") AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")

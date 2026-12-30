@@ -29,7 +29,7 @@ static inline uint32_t yep_avx2_eq_mask(const char* p, char c) {
     return (uint32_t)_mm256_movemask_epi8(eq);
 }
 
-static int yep_avx2_contains(const char* s, size_t len, char c) {
+int yep_avx2_contains(const char* s, size_t len, char c) {
     size_t i = 0;
     for (; i + YEP_AVX2_CHUNK <= len; i += YEP_AVX2_CHUNK) {
         if (yep_avx2_eq_mask(s + i, c)) {
@@ -39,7 +39,7 @@ static int yep_avx2_contains(const char* s, size_t len, char c) {
     return yep_text_contains_scalar(s + i, len - i, c);
 }
 
-static ptrdiff_t yep_avx2_find(const char* s, size_t len, char c) {
+ptrdiff_t yep_avx2_find(const char* s, size_t len, char c) {
     size_t i = 0;
     for (; i + YEP_AVX2_CHUNK <= len; i += YEP_AVX2_CHUNK) {
         uint32_t m = yep_avx2_eq_mask(s + i, c);
@@ -342,7 +342,7 @@ static ptrdiff_t yep_avx2_stopset_find(const yep_stopset* ss, const char* s, siz
 /* The fused line-facts sweep (TODO.restructure/76), AVX2 flavor:
  * movemask + ctz extract the hit lanes with no spill. Gated to >=64B
  * remaining spans like NEON (short lines keep the scalar walk). */
-static void yep_avx2_line_facts(const char* s, size_t len, size_t pos, yep_line_facts* out) {
+void yep_avx2_line_facts(const char* s, size_t len, size_t pos, yep_line_facts* out) {
     /* the capped SWAR walk settles short lines in one pass — it is
      * BOTH the test and the answer (TODO 84's probe-then-rescan paid
      * the line content twice) */

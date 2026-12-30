@@ -13,6 +13,7 @@ extern const yep_text_kernels yep_text_kernels_scalar;
 
 #if defined(YEP_ARCH_X86)
 extern const yep_text_kernels yep_text_kernels_avx2;
+extern const yep_text_kernels yep_text_kernels_avx512;
 #endif
 #if defined(YEP_ARCH_AARCH64)
 extern const yep_text_kernels yep_text_kernels_neon;
@@ -24,6 +25,9 @@ static const yep_text_kernels* yep_text_pick(void) {
      * GCC/clang NEON TUs, so it dispatches straight to scalar */
     (void)cpu;
 #if defined(YEP_ARCH_X86)
+    if (cpu.avx512) {
+        return &yep_text_kernels_avx512;
+    }
     if (cpu.avx2) {
         return &yep_text_kernels_avx2;
     }
