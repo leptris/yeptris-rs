@@ -155,6 +155,7 @@ fn build_vendored() {
     // (mirroring src/CMakeLists.txt's CMAKE_SYSTEM_PROCESSOR branches).
     sources.retain(|s| {
         s != Path::new("yeptris/common/simd_text_avx2.c")
+            && s != Path::new("yeptris/common/simd_text_avx512.c")
             && s != Path::new("yeptris/common/simd_text_neon.c")
     });
     // Parser regression gates: losing one of these must fail loudly
@@ -209,6 +210,22 @@ fn build_vendored() {
         }
         avx.file(snap.join("src/yeptris/common/simd_text_avx2.c"));
         avx.compile("yeptris_avx2");
+
+        // AVX-512BW/VL TU: same reason as AVX2 — its own archive with
+        // the ISA flags (MSVC exposes the intrinsics with no /arch
+        // switch; src/CMakeLists.txt sets no MSVC option either). The
+        // runtime dispatch gates on CPUID + XCR0, so pre-AVX-512
+        // machines stay on the AVX2/scalar tables.
+        let mut avx512 = base_build(&snap, &generated, msvc);
+        if !msvc {
+            avx512
+                .flag("-mavx512f")
+                .flag("-mavx512bw")
+                .flag("-mavx512vl")
+                .flag("-mpopcnt");
+        }
+        avx512.file(snap.join("src/yeptris/common/simd_text_avx512.c"));
+        avx512.compile("yeptris_avx512");
     }
 }
 
