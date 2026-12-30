@@ -60,6 +60,18 @@ static yep_cpu_features yep_cpu_compute(void) {
             f.bmi1 = (b7 & (1u << 3)) != 0;
             f.bmi2 = (b7 & (1u << 8)) != 0;
             f.avx2 = f.avx && (b7 & (1u << 5)) != 0;
+            /* AVX-512BW/VL (#1981): F (leaf 7 EBX bit 16), BW (bit 30)
+             * and VL (bit 31) all present, and the OS saves the opmask +
+             * ZMM state (XCR0 bits 5-7: 0xE6 includes the AVX 0x6 bits).
+             * Never select on a partial feature set — the table's
+             * kernels use 512-bit VPCMP, VPSHUFB and VPTESTMB plus the VL
+             * 256-bit mask compares. */
+            int avx512f = (b7 & (1u << 16)) != 0;
+            int avx512bw = (b7 & (1u << 30)) != 0;
+            int avx512vl = (b7 & (1u << 31)) != 0;
+            if (f.avx && avx512f && avx512bw && avx512vl && (yep_xgetbv0() & 0xE6u) == 0xE6u) {
+                f.avx512 = 1;
+            }
         }
     }
 #endif

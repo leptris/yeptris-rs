@@ -55,6 +55,21 @@ static inline unsigned yep_ctz32(uint32_t v) {
     return (unsigned)__builtin_ctz(v);
 }
 #endif
+/* Count-set bits of a u64 (the AVX-512 kernel masks' popcount). MSVC's
+ * 32-bit x86 has no __popcnt64 — split words like yep_ctz64. */
+static inline unsigned yep_popcount64(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64)
+    return (unsigned)__popcnt64(v);
+#else
+    return (unsigned)(__popcnt((unsigned long)(uint32_t)v) +
+                      __popcnt((unsigned long)(uint32_t)(v >> 32)));
+#endif
+#else
+    return (unsigned)__builtin_popcountll(v);
+#endif
+}
+
 /* Count-trailing-zeros of a nonzero u64. clang/gcc have the builtin;
  * MSVC spells it _BitScanForward64 (the windows leg pinned this) —
  * 64-bit targets only: 32-bit x86 MSVC has no 64-bit scan intrinsic

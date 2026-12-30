@@ -27,6 +27,7 @@ typedef struct yep_cpu_features {
     uint16_t bmi2 : 1;
     uint16_t neon : 1;
     uint16_t crc32 : 1;
+    uint16_t avx512 : 1;   /* AVX-512F + BW + VL + OS opmask/ZMM state (#1981) */
     uint16_t detected : 1; /* internal: set once computed */
 } yep_cpu_features;
 
