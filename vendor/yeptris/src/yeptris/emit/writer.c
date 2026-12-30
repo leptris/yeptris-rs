@@ -1202,6 +1202,51 @@ static int json_int_token(const char* p, uint32_t n) {
     return 1;
 }
 
+/* The strict JSON number token: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?.
+ * The float arm's source-text rule for a token whose double is non-finite
+ * (a decimal that overflows: JSON has no infinity, and the token itself is
+ * the only value-true strict-JSON image — JSON.parse reads it as Infinity). */
+static int json_number_token(const char* p, uint32_t n) {
+    uint32_t i = 0;
+    if (i < n && p[i] == '-') {
+        i++;
+    }
+    if (i >= n) {
+        return 0;
+    }
+    if (p[i] == '0') {
+        i++;
+    } else if (p[i] >= '1' && p[i] <= '9') {
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            i++;
+        }
+    } else {
+        return 0;
+    }
+    if (i < n && p[i] == '.') {
+        i++;
+        if (i >= n || p[i] < '0' || p[i] > '9') {
+            return 0;
+        }
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            i++;
+        }
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if (i < n && (p[i] == '+' || p[i] == '-')) {
+            i++;
+        }
+        if (i >= n || p[i] < '0' || p[i] > '9') {
+            return 0;
+        }
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            i++;
+        }
+    }
+    return i == n;
+}
+
 static void emit_canonical_scalar(yep_writer* w, const yep_dnode* n) {
     yep_view vdec = wv(w, n->value);
     const char* p = (const char*)vdec.p;
@@ -1247,17 +1292,22 @@ static void emit_canonical_scalar(yep_writer* w, const yep_dnode* n) {
             if (end != NULL && *end == '\0' && end != tmp) {
                 int nf = yep_d2s_nonfinite(d, buf);
                 if (nf > 0) {
-                    /* a decimal token that overflows to a non-finite
-                     * double ("2e999"): the finite printers refuse it —
-                     * JSON carries the word quoted (no JSON infinity,
-                     * the same spelling a parsed .inf word takes, #937),
-                     * canonical YAML the word plain (value-true) */
-                    if (w->json) {
-                        emit_dq_json_raw(w, buf, (uint32_t)nf);
-                    } else {
+                    /* the finite printers refuse a non-finite value:
+                     * canonical YAML writes the word plain (value-true);
+                     * JSON keeps a JSON-number token's source text
+                     * ("2e999" — JSON.parse reads it as Infinity, and
+                     * the image stays strict JSON and a fixed point),
+                     * while any other text (a decoder's "Infinity")
+                     * falls through to quoting */
+                    if (!w->json) {
                         wr_put(w, buf, (uint32_t)nf);
+                        return;
                     }
-                    return;
+                    if (json_number_token(p, len)) {
+                        wr_put(w, p, len);
+                        return;
+                    }
+                    break; /* not a JSON number: quoted */
                 }
                 /* JSON floats carry the json-gem byte shape so
                  * JSON.generate round trips stay byte-identical
@@ -3938,13 +3988,16 @@ int json_typed_token(yep_writer* w, uint8_t tag, const char* p, uint32_t len, ch
         int nf = yep_d2s_nonfinite(d, numbuf);
         if (nf > 0) {
             /* a decimal token that overflows to a non-finite double
-             * ("2e999"): yep_d2s_json would print the bare word (not
-             * JSON). Spell it QUOTED — the parsed .inf word's spelling
-             * (#937) — so the JSON image re-parses as strict JSON (the
-             * fuzz_json_patch fixed-point invariant). */
-            *tp = numbuf;
-            *tl = (uint32_t)nf;
-            *quoted = 1;
+             * ("2e999"): the JSON-number source token is the only
+             * value-true strict-JSON image (the general arm's rule);
+             * non-number text like a decoder's "Infinity" declines to
+             * the general arm's quoting path */
+            if (!json_number_token(p, len)) {
+                return 0;
+            }
+            *tp = p;
+            *tl = len;
+            *quoted = 0;
             return 1;
         }
         *tl = (uint32_t)yep_d2s_json(d, numbuf);
