@@ -73,11 +73,19 @@ set(YEPTRIS_SOURCES
     yeptris/emit/float/fpconv.c
     yeptris/query/ptr.c
     yeptris/query/patch.c
+    yeptris/query/jmes_compile.c
+    yeptris/query/jmes_value.c
+    yeptris/query/jmes_eval.c
+    yeptris/query/jmes_result.c
 )
 
 if(YEPTRIS_WITH_CBOR)
     list(APPEND YEPTRIS_SOURCES yeptris/cbor/decode.c yeptris/cbor/encode.c
         yeptris/cbor/from_marshal.c)
+endif()
+
+if(YEPTRIS_WITH_MSGPACK)
+    list(APPEND YEPTRIS_SOURCES yeptris/msgpack/decode.c yeptris/msgpack/encode.c)
 endif()
 
 # batch.c carries the GLIBC .symver compat pins (the 2.34
@@ -135,6 +143,7 @@ set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/json.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/query.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/jmespath.h
 )
 
 set(YEPTRIS_INCLUDE_DIRS
@@ -183,7 +192,17 @@ add_library(yeptris_static STATIC ${YEPTRIS_SOURCES})
     if(YEPTRIS_WITH_CBOR)
         target_compile_definitions(yeptris_static PUBLIC YEPTRIS_WITH_CBOR)
     endif()
+    if(YEPTRIS_WITH_MSGPACK)
+        target_compile_definitions(yeptris_static PUBLIC YEPTRIS_WITH_MSGPACK)
+    endif()
     target_link_libraries(yeptris_static PRIVATE Threads::Threads)
+    # jmes_eval.c calls floor/ceil/fabs - the only libm calls in the
+    # library. Link libm explicitly: at -O0 (ASan/UBSan builds) the
+    # compiler leaves them as libm symbols, so a target linking only
+    # libyeptris.a would fail to link (MSVC has them in the CRT).
+    if(NOT MSVC)
+        target_link_libraries(yeptris_static PUBLIC m)
+    endif()
     yeptris_set_warnings(yeptris_static)
 endif()
 
@@ -201,6 +220,12 @@ if(YEPTRIS_BUILD_SHARED)
     if(YEPTRIS_WITH_CBOR)
         target_compile_definitions(yeptris_shared PUBLIC YEPTRIS_WITH_CBOR)
     endif()
+    if(YEPTRIS_WITH_MSGPACK)
+        target_compile_definitions(yeptris_shared PUBLIC YEPTRIS_WITH_MSGPACK)
+    endif()
     target_link_libraries(yeptris_shared PRIVATE Threads::Threads)
+    if(NOT MSVC)
+        target_link_libraries(yeptris_shared PRIVATE m)
+    endif()
     yeptris_set_warnings(yeptris_shared)
 endif()

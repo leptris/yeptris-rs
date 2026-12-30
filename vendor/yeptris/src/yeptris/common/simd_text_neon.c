@@ -31,6 +31,27 @@ static inline uint8x16_t yep_neon_eq(const char* p, uint8_t c) {
     return vceqq_u8(yep_neon_load(p), vdupq_n_u8(c));
 }
 
+/* Horizontal u16 sum. GCC 4.8's aarch64 backend lowers vaddvq_u16 to
+ * hand-written inline asm ("addv"), and that constraint cannot be
+ * reloaded at -O3 under yep_neon_scan_stats's ten live accumulators
+ * ('asm' operand requires impossible reload — the manylinux2014
+ * aarch64 cross, 4.8.5). The 4.8 spelling folds with three addp
+ * (vpaddq_u16; lane 0 of the self-folded vector is the whole sum) —
+ * the same mod-2^16 result GCC 4.9+ and clang get from the builtin. */
+#if defined(__GNUC__) && !defined(__clang__) &&                                                    \
+    (__GNUC__ < 4 || (__GNUC__ == 4 && __GNUC_MINOR__ < 9))
+static inline uint16_t yep_neon_hsum_u16(uint16x8_t v) {
+    uint16x8_t t = vpaddq_u16(v, v);
+    t = vpaddq_u16(t, t);
+    t = vpaddq_u16(t, t);
+    return vgetq_lane_u16(t, 0);
+}
+#else
+static inline uint16_t yep_neon_hsum_u16(uint16x8_t v) {
+    return vaddvq_u16(v);
+}
+#endif
+
 /* 0x00/0xFF lanes -> per-lane bitmask. LE: widening form — the two
  * mask bits of each byte pair land in one u16 lane, a shift vector
  * spreads them to their final positions, ONE u16 reduce (the leptris
@@ -56,7 +77,7 @@ static inline uint16_t yep_neon_bits(uint8x16_t m) {
      * (bit 7 shifted out), &3 drops b1's >>7 residue at bit 8 */
     uint16x8_t p = vreinterpretq_u16_u8(vandq_u8(m, vdupq_n_u8(0x80)));
     uint16x8_t r = vandq_u16(vorrq_u16(vshrq_n_u16(p, 7), vshrq_n_u16(p, 14)), vdupq_n_u16(3));
-    return (uint16_t)vaddvq_u16(vshlq_u16(r, spread));
+    return yep_neon_hsum_u16(vshlq_u16(r, spread));
 }
 #endif
 
@@ -282,25 +303,25 @@ static void yep_neon_scan_stats(const char* s, size_t len, yep_text_stats* out) 
     size_t i = 0;
 #define YEP_STATS_DRAIN()                                                                          \
     do {                                                                                           \
-        c_nl += (size_t)vaddvq_u16(a_nl);                                                          \
+        c_nl += (size_t)yep_neon_hsum_u16(a_nl);                                                   \
         a_nl = vdupq_n_u16(0);                                                                     \
-        c_co += (size_t)vaddvq_u16(a_co);                                                          \
+        c_co += (size_t)yep_neon_hsum_u16(a_co);                                                   \
         a_co = vdupq_n_u16(0);                                                                     \
-        c_da += (size_t)vaddvq_u16(a_da);                                                          \
+        c_da += (size_t)yep_neon_hsum_u16(a_da);                                                   \
         a_da = vdupq_n_u16(0);                                                                     \
-        c_cl += (size_t)vaddvq_u16(a_cl);                                                          \
+        c_cl += (size_t)yep_neon_hsum_u16(a_cl);                                                   \
         a_cl = vdupq_n_u16(0);                                                                     \
-        c_br += (size_t)vaddvq_u16(a_br);                                                          \
+        c_br += (size_t)yep_neon_hsum_u16(a_br);                                                   \
         a_br = vdupq_n_u16(0);                                                                     \
-        c_bc += (size_t)vaddvq_u16(a_bc);                                                          \
+        c_bc += (size_t)yep_neon_hsum_u16(a_bc);                                                   \
         a_bc = vdupq_n_u16(0);                                                                     \
-        c_dq += (size_t)vaddvq_u16(a_dq);                                                          \
+        c_dq += (size_t)yep_neon_hsum_u16(a_dq);                                                   \
         a_dq = vdupq_n_u16(0);                                                                     \
-        c_sq += (size_t)vaddvq_u16(a_sq);                                                          \
+        c_sq += (size_t)yep_neon_hsum_u16(a_sq);                                                   \
         a_sq = vdupq_n_u16(0);                                                                     \
-        c_pi += (size_t)vaddvq_u16(a_pi);                                                          \
+        c_pi += (size_t)yep_neon_hsum_u16(a_pi);                                                   \
         a_pi = vdupq_n_u16(0);                                                                     \
-        c_am += (size_t)vaddvq_u16(a_am);                                                          \
+        c_am += (size_t)yep_neon_hsum_u16(a_am);                                                   \
         a_am = vdupq_n_u16(0);                                                                     \
     } while (0)
     while (i + 16 <= len) {

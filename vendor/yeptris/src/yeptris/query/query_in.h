@@ -76,6 +76,12 @@ void yep_ptr_dom_view(const yep_dom* d, uint32_t node, YeptrisPointerView* out);
  * face's node comparisons. */
 uint32_t yep_ptr_dom_final(const yep_dom* d, uint32_t id);
 
+/* Compares a raw tape STR span (inner bytes, escapes intact) with a
+ * decoded token: 1 match, 0 no match, -1 allocation failure. The tape
+ * half's key-match rule, shared with the JMESPath face. */
+int yep_ptr_tape_key_eq(const char* src, uint32_t off, uint32_t len, const char* tok,
+                        size_t tok_len);
+
 #ifdef __cplusplus
 }
 #endif
