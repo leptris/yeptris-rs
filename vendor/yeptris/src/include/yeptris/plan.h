@@ -1,15 +1,53 @@
-/* plan.h — the compiled plan walk (TODO.restructure/87 slice one,
- * yeptris#293): a Descriptor-shaped plan compiled from a JSON spec,
- * applied to a parsed JSON tape in ONE C pass producing typed
- * COLUMNAR output — no Ruby/Python tree, no per-node host dispatch.
+/* plan.h — the compiled plan walk (TODO.restructure/87, yeptris#293,
+ * yeptris#1947): a Descriptor-shaped plan compiled from a JSON spec,
+ * applied to a parsed JSON tape or a parsed document in ONE C pass
+ * producing typed COLUMNAR output — no Ruby/Python tree, no per-node
+ * host dispatch.
  *
- * Slice one covers the lutaml-model shape: a root collection (seq or
- * map-of-rows) whose rows are mappings of scalar leaves (int, float,
- * str, bool). Nested paths, the YAML leg, and partial descriptors
- * compose later per the board item.
+ * Slice one covered a root collection (seq, or map-of-rows) whose rows
+ * are mappings of scalar leaves (int, float, str, bool). Slice two
+ * (#1947) generalizes the spec:
+ *
+ *   - NESTED LEAF PATHS. A leaf may carry "path" (a dotted path string
+ *     like "address.city" or an array of segments like
+ *     ["address","city"]); with no "path" the leaf's "name" is used.
+ *     A key step walks a mapping, a bracket index ("m[0]", negative
+ *     from the end) walks a sequence, and a "[]" projection step
+ *     iterates a sequence of values.
+ *
+ *   - SEQUENCE COLUMNS ("row sequences inside values"). When a leaf
+ *     path contains a "[]" step (e.g. "a.b[].c" or "tags[]"), the
+ *     column is a LIST column: one row slot holding zero or more
+ *     values of the leaf's kind. The typed lane is flat; per row,
+ *     yeptris_plan_result_seq_offs / _seq_lens give the slice
+ *     (offs[row] .. offs[row]+lens[row]) into the flat typed arrays.
+ *     A row whose first "[]" does not resolve to a sequence is null
+ *     (nulls[row] = 1, lens 0); a present empty sequence is not null.
+ *     Non-matching elements inside a sequence are skipped.
+ *
+ *   - OPTIONAL / DEFAULT SLOTS. A leaf may carry "optional": true
+ *     (metadata, yeptris_plan_column_optional) and "default": a JSON
+ *     scalar compatible with the leaf kind, applied when the leaf is
+ *     missing or explicit null (a mistyped value still stays null).
+ *     Defaults are supported for int/float/bool/bytes leaves; a str
+ *     default is refused at compile (the tape leg's zero-copy spans
+ *     live in the source buffer, and a plan-owned default has no span
+ *     there).
+ *
+ *   - BYTES LEAVES (kind "bytes"). The lane holds result-owned byte
+ *     strings: on the DOM/YAML leg a !!binary-tagged scalar is
+ *     base64-decoded, any other string scalar contributes its content
+ *     bytes; on the tape leg a string span's JSON escapes are decoded.
+ *     yeptris_plan_result_bytes returns (ptr,len) views into result-
+ *     owned storage, valid until the result is freed.
+ *
+ *   - The root "path" accepts the same dotted/bracket string form
+ *     ("a.b[]" requires the row container at a.b to be a sequence) and
+ *     array segments may carry a trailing "[]".
  *
  * The plan borrows nothing; the result borrows the tape's source
- * buffer for string spans (free the result before the tape/source).
+ * buffer for string spans (free the result before the tape/source) or
+ * the document for DOM string views.
  */
 #ifndef YEPTRIS_PLAN_H
 #define YEPTRIS_PLAN_H
@@ -25,12 +63,14 @@
 extern "C" {
 #endif
 
-/* Column kinds (mirrors the spec's leaf "kind"). */
+/* Column kinds (mirrors the spec's leaf "kind"). Appending only:
+ * bindings hard-code these values. */
 enum {
     YEP_PLAN_INT = 0,
     YEP_PLAN_FLOAT,
     YEP_PLAN_STR,
     YEP_PLAN_BOOL,
+    YEP_PLAN_BYTES, /* #1947: result-owned byte strings */
 };
 
 typedef struct yeptris_plan yeptris_plan;
@@ -52,6 +92,10 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
 YEPTRIS_API void yeptris_plan_free(yeptris_plan* plan);
 
 YEPTRIS_API size_t yeptris_plan_column_count(const yeptris_plan* plan);
+/* #1947: leaf metadata — 1/0 for an optional flag / a list column,
+ * -1 for a NULL plan or an out-of-range column. */
+YEPTRIS_API int yeptris_plan_column_optional(const yeptris_plan* plan, size_t col);
+YEPTRIS_API int yeptris_plan_column_list(const yeptris_plan* plan, size_t col);
 
 /* Applies the plan to a tape (from yeptris_parse_json_tape; the
  * LENIENT tape also works — NUM records convert at extraction).
@@ -100,6 +144,20 @@ typedef struct yeptris_plan_str {
 YEPTRIS_API const yeptris_plan_str* yeptris_plan_result_strs(const yeptris_plan_result* r,
                                                              size_t col);
 YEPTRIS_API const uint8_t* yeptris_plan_result_nulls(const yeptris_plan_result* r, size_t col);
+
+/* #1947 list columns: for a list column the flat typed lanes above
+ * hold sum(seq_lens) entries; per row, offs[row] is the first flat
+ * entry and lens[row] the count. NULL for a scalar column, a NULL
+ * result, or an out-of-range column. */
+YEPTRIS_API const uint32_t* yeptris_plan_result_seq_offs(const yeptris_plan_result* r, size_t col);
+YEPTRIS_API const uint32_t* yeptris_plan_result_seq_lens(const yeptris_plan_result* r, size_t col);
+
+/* #1947 bytes columns: entries values as (ptr,len) views into storage
+ * the RESULT owns — valid until yeptris_plan_result_free (both legs
+ * answer the same bytes: decoded/unescaped content, !!binary decoded
+ * on the DOM/YAML leg). NULL for a non-bytes column or out-of-range. */
+YEPTRIS_API const yeptris_plan_str* yeptris_plan_result_bytes(const yeptris_plan_result* r,
+                                                              size_t col);
 
 #ifdef __cplusplus
 }

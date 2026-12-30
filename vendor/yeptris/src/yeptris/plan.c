@@ -1,9 +1,11 @@
-/* plan.c — the compiled plan walk (TODO.restructure/87 slice one,
- * yeptris#293). Compile: the spec parses through the strict JSON DOM,
- * then lands as a flat column array + the collection path. Walk: one
- * linear pass over the tape's records — find the rows container,
- * count rows, then fill the typed columns per row by comparing key
- * spans against the planned leaf names (no host dispatch, no tree). */
+/* plan.c — the compiled plan walk (TODO.restructure/87, yeptris#293
+ * slice one + yeptris#1947 slice two). Compile: the spec parses through
+ * the strict JSON DOM, then lands as a column array (each column a
+ * compiled path of key / index / iterate steps) plus the collection
+ * path. Walk: over a strict/lenient tape's records (no tree) or over a
+ * parsed document's DOM — nested leaf paths, list columns ([] steps),
+ * optional/default slots and bytes leaves (the spec grammar lives in
+ * plan.h). Both legs answer the same values (the route law). */
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 #include "doc.h"
 #include "dom/dom.h"
 #include "parse/numbers.h"
+#include "parse/scalars.h" /* yep_finish_double_into: tape string unescape */
 #include "scan/json.h"
 
 /* sview decode (the writer's wv, over the document's two regions) */
@@ -28,30 +31,273 @@ static yep_view sv_view(const yep_dom* d, yep_sview sv) {
     return v;
 }
 
+/* ---- compiled paths (#1947) ------------------------------------------- */
+
+enum {
+    YEP_STEP_KEY = 0,
+    YEP_STEP_INDEX = 1,
+    YEP_STEP_ITER = 2, /* [] projection: iterate a sequence */
+};
+
+typedef struct {
+    uint8_t kind;
+    uint32_t off;  /* KEY: offset into the path's byte arena */
+    uint32_t len;  /* KEY: key length */
+    int64_t index; /* INDEX: signed index (negative counts from the end) */
+} yep_step;
+
+typedef struct {
+    yep_step* steps;
+    size_t n;
+    size_t niter;
+    size_t first_iter; /* index of the first ITER step, or SIZE_MAX */
+    char* bytes;
+    size_t bytes_len;
+} yep_path;
+
+static void path_release(yep_path* p) {
+    free(p->steps);
+    free(p->bytes);
+    memset(p, 0, sizeof(*p));
+    p->first_iter = SIZE_MAX;
+}
+
+static int path_reserve_bytes(yep_path* p, size_t add, uint32_t* off) {
+    if (add > UINT32_MAX || p->bytes_len > UINT32_MAX - add) {
+        return -1;
+    }
+    char* nb = (char*)realloc(p->bytes, p->bytes_len + add + 1);
+    if (nb == NULL) {
+        return -1;
+    }
+    p->bytes = nb;
+    *off = (uint32_t)p->bytes_len;
+    p->bytes_len += add;
+    p->bytes[p->bytes_len] = 0;
+    return 0;
+}
+
+static int path_push(yep_path* p, uint8_t kind, uint32_t off, uint32_t len, int64_t idx) {
+    yep_step* ns = (yep_step*)realloc(p->steps, (p->n + 1) * sizeof(*ns));
+    if (ns == NULL) {
+        return -1;
+    }
+    p->steps = ns;
+    ns[p->n].kind = kind;
+    ns[p->n].off = off;
+    ns[p->n].len = len;
+    ns[p->n].index = idx;
+    if (kind == YEP_STEP_ITER) {
+        if (p->niter == 0) {
+            p->first_iter = p->n;
+        }
+        p->niter++;
+    }
+    p->n++;
+    return 0;
+}
+
+static int path_add_key(yep_path* p, const char* s, size_t len) {
+    if (len == 0 || len > UINT32_MAX) {
+        return -1;
+    }
+    uint32_t off = 0;
+    if (path_reserve_bytes(p, len, &off) != 0) {
+        return -1;
+    }
+    memcpy(p->bytes + off, s, len);
+    return path_push(p, YEP_STEP_KEY, off, (uint32_t)len, 0);
+}
+
+static int path_add_index(yep_path* p, int64_t idx) {
+    return path_push(p, YEP_STEP_INDEX, 0, 0, idx);
+}
+
+static int path_add_iter(yep_path* p) {
+    return path_push(p, YEP_STEP_ITER, 0, 0, 0);
+}
+
+/* Dotted/bracket path string: `a.b[].c`, `m[0]`, `tags[]`, `[-1]`.
+ * Segments are mapping keys; `[N]` indexes a sequence (negative from
+ * the end); `[]` iterates a sequence. 0 ok, -1 malformed/allocation. */
+static int path_parse_dotted(yep_path* p, const char* s, size_t len) {
+    size_t i = 0;
+    if (len == 0) {
+        return 0;
+    }
+    while (i < len) {
+        size_t kstart = i;
+        while (i < len && s[i] != '.' && s[i] != '[' && s[i] != ']') {
+            i++;
+        }
+        size_t klen = i - kstart;
+        if (klen > 0 && path_add_key(p, s + kstart, klen) != 0) {
+            return -1;
+        }
+        int had_bracket = 0;
+        while (i < len && s[i] == '[') {
+            had_bracket = 1;
+            size_t j = i + 1;
+            while (j < len && s[j] != ']' && s[j] != '[' && s[j] != '.') {
+                j++;
+            }
+            if (j >= len || s[j] != ']') {
+                return -1;
+            }
+            size_t ilen = j - (i + 1);
+            if (ilen == 0) {
+                if (path_add_iter(p) != 0) {
+                    return -1;
+                }
+            } else {
+                const char* q = s + i + 1;
+                size_t qi = 0;
+                int neg = 0;
+                if (q[0] == '-') {
+                    neg = 1;
+                    qi = 1;
+                }
+                if (qi >= ilen) {
+                    return -1;
+                }
+                int64_t v = 0;
+                for (; qi < ilen; qi++) {
+                    if (q[qi] < '0' || q[qi] > '9') {
+                        return -1;
+                    }
+                    if (v > (INT64_MAX - 9) / 10) {
+                        return -1;
+                    }
+                    v = v * 10 + (q[qi] - '0');
+                }
+                if (path_add_index(p, neg ? -v : v) != 0) {
+                    return -1;
+                }
+            }
+            i = j + 1;
+        }
+        if (klen == 0 && !had_bracket) {
+            return -1;
+        }
+        if (i < len) {
+            if (s[i] != '.') {
+                return -1;
+            }
+            i++;
+            if (i >= len) {
+                return -1; /* trailing dot */
+            }
+        }
+    }
+    return 0;
+}
+
+/* The array form: each segment is one literal key, except the exact
+ * segment "[]" (iterate) and a key segment ending in "[]" (key then
+ * iterate). Backwards-compatible with slice one's segmented paths. */
+static int path_parse_array(yep_path* p, const yep_dom* d, const yep_dnode* seq) {
+    for (uint32_t cn = seq->first_child; cn != UINT32_MAX;) {
+        const yep_dnode* seg = yep_dom_node(d, cn);
+        if (seg == NULL || seg->kind != 0 || seg->tag_id != YEPTRIS_TAG_STR) {
+            return -1;
+        }
+        yep_view sv = sv_view(d, seg->value);
+        if (sv.len == 0) {
+            return -1;
+        }
+        if (sv.len == 2 && memcmp(sv.p, "[]", 2) == 0) {
+            if (path_add_iter(p) != 0) {
+                return -1;
+            }
+        } else if (sv.len > 2 && sv.p[sv.len - 2] == '[' && sv.p[sv.len - 1] == ']') {
+            if (path_add_key(p, sv.p, sv.len - 2) != 0 || path_add_iter(p) != 0) {
+                return -1;
+            }
+        } else {
+            if (path_add_key(p, sv.p, sv.len) != 0) {
+                return -1;
+            }
+        }
+        cn = seg->next_sibling;
+    }
+    return 0;
+}
+
+/* Compiles a DOM path node (string or string-array). `root` allows the
+ * empty string / empty array (the root itself). */
+static int path_from_node(yep_path* out, const yep_dom* d, const yep_dnode* n, int root) {
+    if (n->kind == 0) {
+        if (n->tag_id != YEPTRIS_TAG_STR) {
+            return -1;
+        }
+        yep_view v = sv_view(d, n->value);
+        if (v.len == 0) {
+            return root ? 0 : -1;
+        }
+        return path_parse_dotted(out, v.p, v.len);
+    }
+    if (n->kind == 1) {
+        if (n->count == 0 && !root) {
+            return -1;
+        }
+        return path_parse_array(out, d, n);
+    }
+    return -1;
+}
+
+/* The root path's ITER marker is terminal only (a nested flattening
+ * path would need a rows merge the walk does not do). */
+static int path_validate_root(const yep_path* p) {
+    for (size_t i = 0; i < p->n; i++) {
+        if (p->steps[i].kind == YEP_STEP_ITER && i + 1 != p->n) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---- the compiled plan ------------------------------------------------- */
+
 typedef struct {
     char* name;
     uint32_t name_len;
     int kind;
+    int list;     /* path has an ITER step: a sequence-valued column */
+    int optional; /* metadata (the result's null bitmap carries absence) */
+    int has_default;
+    int64_t def_int;
+    double def_float;
+    char* def_bytes;
+    uint32_t def_len;
+    yep_path path;
 } yep_plan_col;
 
 struct yeptris_plan {
     yep_plan_col* cols;
     size_t ncols;
-    char* path; /* the path segments' bytes, concatenated */
-    size_t path_len;
-    uint32_t* seg_off; /* nsegs entries: segment start inside path */
-    uint32_t* seg_len;
-    size_t nsegs; /* 0 = the root itself is the rows container */
+    yep_path path; /* the rows container path */
 };
 
 typedef struct {
     int kind;
+    int list;
+    size_t entries;  /* flat lane entries (rows for scalar, sum for list) */
+    size_t fill_pos; /* the fill cursor (list columns) */
     int64_t* ints;
     double* floats;
     uint32_t* offs;
     uint32_t* lens;
-    yeptris_plan_str* views; /* the DOM leg's str lane: (ptr,len) into the doc */
-    uint8_t* nulls;
+    yeptris_plan_str* views; /* the DOM leg's str lane */
+    uint8_t* nulls;          /* rows bytes: 1 = null/missing */
+    uint32_t* seq_offs;      /* list columns: rows entries */
+    uint32_t* seq_lens;
+    /* bytes lane (result-owned storage) */
+    uint32_t* boffs;
+    uint32_t* blens;
+    yeptris_plan_str* bviews;
+    unsigned char* bdata;
+    size_t bdata_len;
+    size_t bdata_cap;
 } yep_result_col;
 
 struct yeptris_plan_result {
@@ -60,6 +306,76 @@ struct yeptris_plan_result {
     yep_result_col* cols;
     void* block; /* one carved allocation backs every array */
 };
+
+/* Copies `len` bytes from the spec view into a NUL-terminated alloc. */
+static char* dup_span(const char* p, size_t len) {
+    char* s = (char*)malloc(len + 1);
+    if (s == NULL) {
+        return NULL;
+    }
+    memcpy(s, p, len);
+    s[len] = 0;
+    return s;
+}
+
+/* Parses a leaf's "default" scalar (the kind's compatible shape). */
+static int leaf_parse_default(const yep_dom* d, const yep_dnode* vn, yep_plan_col* col) {
+    if (col->list) {
+        return -1; /* a sequence column has no scalar default */
+    }
+    if (vn->kind != 0) {
+        return -1;
+    }
+    yep_view v = sv_view(d, vn->value);
+    switch (col->kind) {
+    case YEP_PLAN_INT:
+        if (vn->tag_id != YEPTRIS_TAG_INT || yep_num_i64(v.p, v.len, &col->def_int) != 0) {
+            return -1;
+        }
+        col->has_default = 1;
+        return 0;
+    case YEP_PLAN_FLOAT: {
+        if (vn->tag_id == YEPTRIS_TAG_FLOAT) {
+            if (yep_num_f64(v.p, v.len, &col->def_float) != 0) {
+                return -1;
+            }
+        } else if (vn->tag_id == YEPTRIS_TAG_INT) {
+            int64_t iv = 0;
+            if (yep_num_i64(v.p, v.len, &iv) != 0) {
+                return -1;
+            }
+            col->def_float = (double)iv;
+        } else {
+            return -1;
+        }
+        col->has_default = 1;
+        return 0;
+    }
+    case YEP_PLAN_BOOL:
+        if (vn->tag_id != YEPTRIS_TAG_BOOL) {
+            return -1;
+        }
+        col->def_int = yep_num_bool(v.p, v.len);
+        col->has_default = 1;
+        return 0;
+    case YEP_PLAN_BYTES: {
+        if (vn->tag_id != YEPTRIS_TAG_STR) {
+            return -1;
+        }
+        col->def_bytes = dup_span(v.p, v.len);
+        if (col->def_bytes == NULL && v.len != 0) {
+            return -2;
+        }
+        col->def_len = (uint32_t)v.len;
+        col->has_default = 1;
+        return 0;
+    }
+    default:
+        /* str defaults are refused: the tape leg's zero-copy spans live
+         * in the source buffer, and a plan-owned default has no span */
+        return -1;
+    }
+}
 
 YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, YeptrisStatus* st) {
     if (st != NULL) {
@@ -80,10 +396,12 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
         return NULL;
     }
     yeptris_document* d = (yeptris_document*)doc;
-    yeptris_plan* plan = calloc(1, sizeof(*plan)); /* before any goto: out frees it */
+    yeptris_plan* plan =
+        (yeptris_plan*)calloc(1, sizeof(*plan)); /* before any goto: out frees it */
     if (plan == NULL) {
         goto mem;
     }
+    plan->path.first_iter = SIZE_MAX;
     yep_dom* dd = yep_doc_dom(d); /* #342 lazy: the spec parse may defer */
     if (dd == NULL) {
         goto mem;
@@ -126,70 +444,17 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
     if (!saw_kind || children == NULL) {
         goto bad;
     }
-    plan->path = calloc(1, 1);
-    if (plan->path == NULL) {
-        goto mem;
-    }
-    if (path_node != NULL && path_node->kind == 0) {
-        if (path_node->tag_id != YEPTRIS_TAG_STR) {
-            goto bad; /* the path is a string, not a number */
+    if (path_node != NULL) {
+        if (path_from_node(&plan->path, dd, path_node, 1) != 0 ||
+            path_validate_root(&plan->path) != 0) {
+            goto bad;
         }
-        yep_view vv = sv_view(dd, path_node->value);
-        if (vv.len != 0) { /* "" rides the seq root like no path */
-            plan->seg_off = malloc(sizeof(uint32_t));
-            plan->seg_len = malloc(sizeof(uint32_t));
-            if (plan->seg_off == NULL || plan->seg_len == NULL) {
-                goto mem;
-            }
-            free(plan->path);
-            plan->path = malloc(vv.len + 1);
-            if (plan->path == NULL) {
-                goto mem;
-            }
-            memcpy(plan->path, vv.p, vv.len);
-            plan->path[vv.len] = 0;
-            plan->path_len = vv.len;
-            plan->seg_off[0] = 0;
-            plan->seg_len[0] = vv.len;
-            plan->nsegs = 1;
-        }
-    } else if (path_node != NULL) {
-        size_t n = path_node->count;
-        plan->seg_off = calloc(n, sizeof(uint32_t));
-        plan->seg_len = calloc(n, sizeof(uint32_t));
-        if (n != 0 && (plan->seg_off == NULL || plan->seg_len == NULL)) {
-            goto mem;
-        }
-        size_t off = 0;
-        uint32_t cn = path_node->first_child;
-        for (size_t i = 0; i < n; i++) {
-            const yep_dnode* seg = yep_dom_node(dd, cn);
-            if (seg == NULL || seg->kind != 0 || seg->tag_id != YEPTRIS_TAG_STR) {
-                goto bad; /* every segment is a string */
-            }
-            yep_view sv = sv_view(dd, seg->value);
-            if (sv.len == 0) {
-                goto bad;
-            }
-            char* grown = realloc(plan->path, off + sv.len + 1);
-            if (grown == NULL) {
-                goto mem;
-            }
-            plan->path = grown;
-            memcpy(plan->path + off, sv.p, sv.len);
-            plan->seg_off[i] = (uint32_t)off;
-            plan->seg_len[i] = sv.len;
-            off += sv.len;
-            cn = seg->next_sibling;
-        }
-        plan->path_len = off;
-        plan->nsegs = n;
     }
     plan->ncols = children->count;
     if (plan->ncols == 0) {
         goto bad;
     }
-    plan->cols = calloc(plan->ncols, sizeof(*plan->cols));
+    plan->cols = (yep_plan_col*)calloc(plan->ncols, sizeof(*plan->cols));
     if (plan->cols == NULL) {
         goto mem;
     }
@@ -199,9 +464,13 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
         if (leaf == NULL || leaf->kind != 2) {
             goto bad;
         }
+        plan->cols[i].path.first_iter = SIZE_MAX;
+        const yep_dnode* lpath = NULL;
+        const yep_dnode* ldefault = NULL;
         const char* name = NULL;
         uint32_t name_len = 0;
         int kind = -1;
+        int optional = 0;
         uint32_t lp = leaf->first_child;
         while (lp != UINT32_MAX) {
             const yep_dnode* lk = yep_dom_node(dd, lp);
@@ -223,9 +492,23 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
                     kind = YEP_PLAN_STR;
                 } else if (lvv.len == 4 && memcmp(lvv.p, "bool", 4) == 0) {
                     kind = YEP_PLAN_BOOL;
+                } else if (lvv.len == 5 && memcmp(lvv.p, "bytes", 5) == 0) {
+                    kind = YEP_PLAN_BYTES;
                 } else {
                     goto bad;
                 }
+            } else if (lkv.len == 4 && memcmp(lkv.p, "path", 4) == 0) {
+                if (lv->kind != 0 && lv->kind != 1) {
+                    goto bad;
+                }
+                lpath = lv;
+            } else if (lkv.len == 8 && memcmp(lkv.p, "optional", 8) == 0) {
+                if (lv->kind != 0 || lv->tag_id != YEPTRIS_TAG_BOOL) {
+                    goto bad;
+                }
+                optional = yep_num_bool(lvv.p, lvv.len);
+            } else if (lkv.len == 7 && memcmp(lkv.p, "default", 7) == 0) {
+                ldefault = lv;
             } else {
                 goto bad;
             }
@@ -234,14 +517,41 @@ YEPTRIS_API yeptris_plan* yeptris_plan_compile(const char* spec, size_t len, Yep
         if (name == NULL || kind < 0) {
             goto bad;
         }
-        plan->cols[i].name = malloc(name_len + 1);
+        plan->cols[i].name = dup_span(name, name_len);
         if (plan->cols[i].name == NULL) {
             goto mem;
         }
-        memcpy(plan->cols[i].name, name, name_len);
-        plan->cols[i].name[name_len] = 0;
         plan->cols[i].name_len = name_len;
         plan->cols[i].kind = kind;
+        plan->cols[i].optional = optional;
+        /* the leaf path: explicit "path", or the name itself (dotted /
+         * bracket syntax when it carries one; a bare key otherwise) */
+        if (lpath != NULL) {
+            if (path_from_node(&plan->cols[i].path, dd, lpath, 0) != 0) {
+                goto bad;
+            }
+        } else if (memchr(name, '.', name_len) != NULL || memchr(name, '[', name_len) != NULL) {
+            if (path_parse_dotted(&plan->cols[i].path, name, name_len) != 0) {
+                goto bad;
+            }
+        } else {
+            if (path_add_key(&plan->cols[i].path, name, name_len) != 0) {
+                goto mem;
+            }
+        }
+        if (plan->cols[i].path.n == 0) {
+            goto bad;
+        }
+        plan->cols[i].list = plan->cols[i].path.niter > 0;
+        if (ldefault != NULL) {
+            int rc = leaf_parse_default(dd, ldefault, &plan->cols[i]);
+            if (rc == -2) {
+                goto mem;
+            }
+            if (rc != 0) {
+                goto bad;
+            }
+        }
         cn = leaf->next_sibling;
     }
     if (cn != UINT32_MAX) {
@@ -273,11 +583,11 @@ YEPTRIS_API void yeptris_plan_free(yeptris_plan* plan) {
     }
     for (size_t i = 0; i < plan->ncols; i++) {
         free(plan->cols[i].name);
+        free(plan->cols[i].def_bytes);
+        path_release(&plan->cols[i].path);
     }
     free(plan->cols);
-    free(plan->path);
-    free(plan->seg_off);
-    free(plan->seg_len);
+    path_release(&plan->path);
     free(plan);
 }
 
@@ -285,20 +595,390 @@ YEPTRIS_API size_t yeptris_plan_column_count(const yeptris_plan* plan) {
     return plan == NULL ? 0 : plan->ncols;
 }
 
-/* The planned column the tape STR record at +i+ names, or -1. */
-static int tape_leaf_index(const yeptris_json_tape* t, const yeptris_plan* plan, size_t i) {
-    const char* src = (const char*)t->_src;
-    for (size_t c = 0; c < plan->ncols; c++) {
-        if (t->lens[i] == plan->cols[c].name_len &&
-            memcmp(src + t->offs[i], plan->cols[c].name, plan->cols[c].name_len) == 0) {
-            return (int)c;
+YEPTRIS_API int yeptris_plan_column_optional(const yeptris_plan* plan, size_t col) {
+    if (plan == NULL || col >= plan->ncols) {
+        return -1;
+    }
+    return plan->cols[col].optional;
+}
+
+YEPTRIS_API int yeptris_plan_column_list(const yeptris_plan* plan, size_t col) {
+    if (plan == NULL || col >= plan->ncols) {
+        return -1;
+    }
+    return plan->cols[col].list;
+}
+
+/* ---- the carved result ------------------------------------------------- */
+
+static size_t align8(size_t n) {
+    return (n + 7u) & ~(size_t)7u;
+}
+
+static int mul_ok(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+static int need_add(size_t* need, size_t n) {
+    if (n > SIZE_MAX - *need) {
+        return 0;
+    }
+    *need += n;
+    return 1;
+}
+
+/* Carves the result: cols array, then each column's typed lanes (8-
+ * aligned — an odd-row uint32 lane would otherwise misalign the next
+ * double lane), then the null bitmaps last. `entries` carries the flat
+ * lane size per column (NULL = rows for every column). dom_views
+ * selects the str lane's shape EXPLICITLY (the ILP32 lesson: #2414). */
+static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t rows,
+                                              const size_t* entries, int dom_views,
+                                              YeptrisStatus* st) {
+    size_t ncols = plan->ncols;
+    size_t need = 0;
+    size_t col_bytes = 0;
+    if (!mul_ok(ncols, sizeof(yep_result_col), &col_bytes) || !need_add(&need, align8(col_bytes))) {
+        goto mem;
+    }
+    for (size_t c = 0; c < ncols; c++) {
+        const yep_plan_col* pc = &plan->cols[c];
+        size_t e = entries != NULL ? entries[c] : rows;
+        size_t sz = 0;
+        switch (pc->kind) {
+        case YEP_PLAN_FLOAT:
+            if (!mul_ok(e, sizeof(double), &sz) || !need_add(&need, align8(sz))) {
+                goto mem;
+            }
+            break;
+        case YEP_PLAN_STR:
+            if (dom_views) {
+                if (!mul_ok(e, sizeof(yeptris_plan_str), &sz) || !need_add(&need, align8(sz))) {
+                    goto mem;
+                }
+            } else {
+                if (!mul_ok(e, sizeof(uint32_t), &sz) || !need_add(&need, align8(sz)) ||
+                    !need_add(&need, align8(sz))) {
+                    goto mem;
+                }
+            }
+            break;
+        case YEP_PLAN_BYTES:
+            if (!mul_ok(e, sizeof(uint32_t), &sz) || !need_add(&need, align8(sz)) ||
+                !need_add(&need, align8(sz)) || !mul_ok(e, sizeof(yeptris_plan_str), &sz) ||
+                !need_add(&need, align8(sz))) {
+                goto mem;
+            }
+            break;
+        default: /* INT and BOOL share the 8-byte lane */
+            if (!mul_ok(e, sizeof(int64_t), &sz) || !need_add(&need, align8(sz))) {
+                goto mem;
+            }
+            break;
         }
+        if (pc->list) {
+            if (!mul_ok(rows, sizeof(uint32_t), &sz) || !need_add(&need, align8(sz)) ||
+                !need_add(&need, align8(sz))) {
+                goto mem;
+            }
+        }
+    }
+    for (size_t c = 0; c < ncols; c++) {
+        if (!need_add(&need, align8(rows))) {
+            goto mem;
+        }
+    }
+    char* block = (char*)malloc(need == 0 ? 1 : need);
+    if (block == NULL) {
+        goto mem;
+    }
+    yeptris_plan_result* r = (yeptris_plan_result*)calloc(1, sizeof(*r));
+    if (r == NULL) {
+        free(block);
+        goto mem;
+    }
+    r->rows = rows;
+    r->ncols = ncols;
+    r->block = block;
+    r->cols = (yep_result_col*)block;
+    memset(r->cols, 0, col_bytes);
+    char* p = block + align8(col_bytes);
+    for (size_t c = 0; c < ncols; c++) {
+        const yep_plan_col* pc = &plan->cols[c];
+        yep_result_col* col = &r->cols[c];
+        size_t e = entries != NULL ? entries[c] : rows;
+        col->kind = pc->kind;
+        col->list = pc->list;
+        col->entries = e;
+        switch (pc->kind) {
+        case YEP_PLAN_FLOAT:
+            col->floats = (double*)p;
+            p += align8(e * sizeof(double));
+            break;
+        case YEP_PLAN_STR:
+            if (dom_views) {
+                col->views = (yeptris_plan_str*)p;
+                p += align8(e * sizeof(yeptris_plan_str));
+            } else {
+                col->offs = (uint32_t*)p;
+                p += align8(e * sizeof(uint32_t));
+                col->lens = (uint32_t*)p;
+                p += align8(e * sizeof(uint32_t));
+            }
+            break;
+        case YEP_PLAN_BYTES:
+            col->boffs = (uint32_t*)p;
+            memset(col->boffs, 0, e * sizeof(uint32_t));
+            p += align8(e * sizeof(uint32_t));
+            col->blens = (uint32_t*)p;
+            memset(col->blens, 0, e * sizeof(uint32_t));
+            p += align8(e * sizeof(uint32_t));
+            col->bviews = (yeptris_plan_str*)p;
+            memset(col->bviews, 0, e * sizeof(yeptris_plan_str));
+            p += align8(e * sizeof(yeptris_plan_str));
+            break;
+        default: /* int and bool share the lane */
+            col->ints = (int64_t*)p;
+            p += align8(e * sizeof(int64_t));
+            break;
+        }
+        if (pc->list) {
+            col->seq_offs = (uint32_t*)p;
+            p += align8(rows * sizeof(uint32_t));
+            col->seq_lens = (uint32_t*)p;
+            p += align8(rows * sizeof(uint32_t));
+        }
+    }
+    for (size_t c = 0; c < ncols; c++) {
+        r->cols[c].nulls = (uint8_t*)p;
+        memset(r->cols[c].nulls, 1, rows); /* missing until matched */
+        p += align8(rows);
+    }
+    return r;
+mem:
+    if (st != NULL) {
+        *st = YEPTRIS_ERROR_MEMORY;
+    }
+    return NULL;
+}
+
+/* ---- small shared helpers --------------------------------------------- */
+
+static int64_t path_index_resolve(int64_t idx, size_t len) {
+    if (idx < 0) {
+        int64_t v = (int64_t)len + idx;
+        return v < 0 ? -1 : v;
+    }
+    return (size_t)idx >= len ? -1 : idx;
+}
+
+/* Decodes a tape STR span (inner bytes, escapes intact) and compares it
+ * with a key. 1 match, 0 no match, -1 allocation failure. */
+static int tape_key_eq(const char* src, uint32_t off, uint32_t len, const char* key,
+                       uint32_t klen) {
+    const char* p = src + off;
+    if (memchr(p, '\\', len) == NULL) {
+        return len == klen && (len == 0 || memcmp(p, key, len) == 0);
+    }
+    char inl[128];
+    char* heap = NULL;
+    char* dst;
+    if (len <= sizeof(inl)) {
+        dst = inl;
+    } else {
+        dst = (char*)malloc(len);
+        if (dst == NULL) {
+            return -1;
+        }
+        heap = dst;
+    }
+    uint32_t n = yep_finish_double_into(src, off, off + len, dst, len);
+    int eq = n == klen && (n == 0 || memcmp(dst, key, n) == 0);
+    free(heap);
+    return eq;
+}
+
+/* Base64 decode (the DOM/YAML !!binary construction step): standard
+ * alphabet, ASCII whitespace ignored, '=' padding at the tail only.
+ * Returns 1 decoded (*out malloc'd, *out_len bytes), 0 invalid. */
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+        return c - 'a' + 26;
+    }
+    if (c >= '0' && c <= '9') {
+        return c - '0' + 52;
+    }
+    if (c == '+') {
+        return 62;
+    }
+    if (c == '/') {
+        return 63;
     }
     return -1;
 }
 
+static int b64_decode(const char* p, size_t n, unsigned char** out, size_t* out_len) {
+    unsigned char* o = (unsigned char*)malloc(n / 4 * 3 + 3);
+    if (o == NULL) {
+        return -1;
+    }
+    size_t on = 0;
+    int q[4];
+    int qi = 0;
+    int pad = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            continue;
+        }
+        if (c == '=') {
+            q[qi++] = -2;
+            pad++;
+        } else {
+            if (pad > 0) {
+                free(o);
+                return 0;
+            }
+            int v = b64_val(c);
+            if (v < 0) {
+                free(o);
+                return 0;
+            }
+            q[qi++] = v;
+        }
+        if (qi == 4) {
+            if (q[0] < 0 || q[1] < 0 || pad > 2 || (q[2] == -2 && q[3] != -2)) {
+                free(o);
+                return 0;
+            }
+            o[on++] = (unsigned char)((q[0] << 2) | (q[1] >> 4));
+            if (q[2] != -2) {
+                o[on++] = (unsigned char)(((q[1] & 15) << 4) | (q[2] >> 2));
+                if (q[3] != -2) {
+                    o[on++] = (unsigned char)(((q[2] & 3) << 6) | q[3]);
+                }
+            }
+            qi = 0;
+        }
+    }
+    if (qi != 0) {
+        free(o);
+        return 0;
+    }
+    *out = o;
+    *out_len = on;
+    return 1;
+}
+
+/* Appends bytes to a result column's owned byte lane and records the
+ * entry's (off,len). Returns 1 ok, 0 allocation failure. */
+static int col_bytes_put(yep_result_col* col, size_t entry, const char* p, size_t len) {
+    if (len > UINT32_MAX || col->bdata_len > UINT32_MAX - len) {
+        return 0;
+    }
+    if (col->bdata_len + len > col->bdata_cap) {
+        size_t nc = col->bdata_cap == 0 ? 256 : col->bdata_cap;
+        while (nc < col->bdata_len + len) {
+            if (nc > SIZE_MAX / 2) {
+                return 0;
+            }
+            nc *= 2;
+        }
+        unsigned char* nb = (unsigned char*)realloc(col->bdata, nc);
+        if (nb == NULL) {
+            return 0;
+        }
+        col->bdata = nb;
+        col->bdata_cap = nc;
+    }
+    if (len != 0) {
+        memcpy(col->bdata + col->bdata_len, p, len);
+    }
+    col->boffs[entry] = (uint32_t)col->bdata_len;
+    col->blens[entry] = (uint32_t)len;
+    col->bdata_len += len;
+    return 1;
+}
+
+/* The result's bytes views: built after the fill so the owned buffer
+ * never reallocs under a view. Returns 1 ok, 0 allocation/memory. */
+static int plan_result_finish_bytes(yeptris_plan_result* r) {
+    for (size_t c = 0; c < r->ncols; c++) {
+        yep_result_col* col = &r->cols[c];
+        if (col->kind != YEP_PLAN_BYTES) {
+            continue;
+        }
+        for (size_t i = 0; i < col->entries; i++) {
+            uint32_t off = col->boffs[i];
+            uint32_t len = col->blens[i];
+            col->bviews[i].p = len == 0 ? NULL : (const char*)col->bdata + off;
+            col->bviews[i].len = len;
+        }
+    }
+    return 1;
+}
+
+/* Applies a leaf's default into a scalar slot (entry index). Only
+ * int/float/bool/bytes defaults exist (compile refuses the rest). */
+static int col_apply_default(const yep_plan_col* pc, yep_result_col* col, size_t entry) {
+    switch (pc->kind) {
+    case YEP_PLAN_INT:
+    case YEP_PLAN_BOOL:
+        col->ints[entry] = pc->def_int;
+        return 1;
+    case YEP_PLAN_FLOAT:
+        col->floats[entry] = pc->def_float;
+        return 1;
+    case YEP_PLAN_BYTES:
+        return col_bytes_put(col, entry, pc->def_bytes, pc->def_len);
+    default:
+        return 0;
+    }
+}
+
+/* ---- the tape leg ------------------------------------------------------ */
+
+/* One record's kind/off/len from the materialized columns. */
+typedef struct {
+    uint8_t k;
+    uint32_t off;
+    uint32_t len;
+} plan_trec;
+
+static plan_trec tape_rec(const yeptris_json_tape* t, size_t i) {
+    plan_trec r;
+    r.k = t->kinds[i];
+    r.off = t->offs[i];
+    r.len = t->lens[i];
+    return r;
+}
+
+static size_t tape_rec_next(size_t i, plan_trec r) {
+    if (r.k == YEP_T_SEQ_OPEN || r.k == YEP_T_MAP_OPEN) {
+        return r.off + 1;
+    }
+    return i + 1;
+}
+
+/* The first key of a column path when it is a key step (for the map
+ * container's single-record detection), NULL otherwise. */
+static const char* col_first_key(const yep_plan_col* pc, uint32_t* key_len) {
+    if (pc->path.n == 0 || pc->path.steps[0].kind != YEP_STEP_KEY) {
+        return NULL;
+    }
+    *key_len = pc->path.steps[0].len;
+    return pc->path.bytes + pc->path.steps[0].off;
+}
+
 /* Finds the rows container's OPEN record: the root OPEN's child
- * matching each path segment in turn (a map root), or the root OPEN
+ * matching each path step in turn (a map root), or the root OPEN
  * itself (a seq root). Returns the record index of the container
  * OPEN, or 0 (the DOC record) when the shape disagrees. */
 static size_t find_rows_open(const yeptris_json_tape* t, const yeptris_plan* plan) {
@@ -309,131 +989,398 @@ static size_t find_rows_open(const yeptris_json_tape* t, const yeptris_plan* pla
     if (t->kinds[root] != YEP_T_SEQ_OPEN && t->kinds[root] != YEP_T_MAP_OPEN) {
         return 0;
     }
-    if (plan->nsegs == 0) {
+    if (plan->path.n == 0) {
         return t->kinds[root] == YEP_T_SEQ_OPEN ? root : 0;
     }
-    /* map root: walk the segments. Pairs are (STR key, value record);
-     * a container value spans to its CLOSE (offs link) */
+    const char* src = (const char*)t->_src;
     size_t cur = root;
-    for (size_t s = 0; s < plan->nsegs; s++) {
-        if (t->kinds[cur] != YEP_T_MAP_OPEN) {
+    for (size_t s = 0; s < plan->path.n; s++) {
+        const yep_step* st = &plan->path.steps[s];
+        plan_trec cr = tape_rec(t, cur);
+        if (st->kind == YEP_STEP_ITER) {
+            return cr.k == YEP_T_SEQ_OPEN ? cur : 0;
+        }
+        if (st->kind == YEP_STEP_INDEX) {
+            if (cr.k != YEP_T_SEQ_OPEN) {
+                return 0;
+            }
+            size_t n = 0;
+            size_t close = cr.off;
+            size_t i = cur + 1;
+            while (i < close) {
+                plan_trec er = tape_rec(t, i);
+                i = tape_rec_next(i, er);
+                n++;
+            }
+            int64_t idx = path_index_resolve(st->index, n);
+            if (idx < 0) {
+                return 0;
+            }
+            size_t at = cur + 1;
+            for (int64_t k = 0; k < idx; k++) {
+                plan_trec er = tape_rec(t, at);
+                at = tape_rec_next(at, er);
+            }
+            cur = at;
+            continue;
+        }
+        /* KEY step: a mapping lookup */
+        if (cr.k != YEP_T_MAP_OPEN) {
             return 0;
         }
-        const char* seg = plan->path + plan->seg_off[s];
-        uint32_t seg_len = plan->seg_len[s];
+        const char* seg = plan->path.bytes + st->off;
         size_t i = cur + 1;
+        size_t close = cr.off;
         int found = 0;
-        while (i < t->count && i < t->offs[cur]) {
-            if (t->kinds[i] != YEP_T_STR) {
-                return 0; /* not a key position */
-            }
-            if (t->lens[i] == seg_len &&
-                memcmp((const char*)t->_src + t->offs[i], seg, seg_len) == 0) {
-                size_t v = i + 1;
-                if (v >= t->count) {
-                    return 0;
+        while (i + 1 < close) {
+            plan_trec kr = tape_rec(t, i);
+            plan_trec vr = tape_rec(t, i + 1);
+            if (kr.k == YEP_T_STR) {
+                int eq = tape_key_eq(src, kr.off, kr.len, seg, st->len);
+                if (eq < 0) {
+                    return 0; /* treated as a shape miss; OOM surfaces below */
                 }
-                if (s + 1 < plan->nsegs) {
-                    if (t->kinds[v] != YEP_T_MAP_OPEN) {
-                        return 0; /* the next segment needs a mapping */
-                    }
-                    cur = v;
-                } else {
-                    return v; /* the rows container's OPEN (or scalar) */
+                if (eq) {
+                    cur = i + 1;
+                    found = 1;
+                    break;
                 }
-                found = 1;
-                break;
             }
-            i++; /* the value */
-            uint8_t vk = t->kinds[i];
-            if (vk == YEP_T_MAP_OPEN || vk == YEP_T_SEQ_OPEN) {
-                i = t->offs[i]; /* skip to its CLOSE */
-            }
-            i++;
+            i = tape_rec_next(i + 1, vr);
         }
         if (!found) {
             return 0;
         }
     }
-    return 0; /* unreachable with nsegs > 0 */
+    return cur;
 }
 
-/* Carves the result: cols array, then the typed lanes (8*rows bytes
- * each — ints/floats directly, tape-str = offs+lens, DOM-str =
- * views), then the null bitmaps last so every typed base stays
- * 8-aligned. dom_views selects the str lane's shape EXPLICITLY: the
- * tape leg's offs+lens pair is 8 bytes a row and, on ILP32,
- * sizeof(yeptris_plan_str) is 8 too (ptr 4 + size_t 4) — inferring the
- * leg from the two sizes collided on i686/armv7l and left the tape
- * leg's offs/lens pointers NULL (#2414 review side-find: the armv7l
- * wheel matrix's full suite surfaced it). Returns NULL with *st on
- * overflow/allocation failure. */
-static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t rows, int dom_views,
-                                              YeptrisStatus* st) {
-    size_t str_row_bytes = dom_views ? sizeof(yeptris_plan_str) : 8;
-    size_t ncols = plan->ncols;
-    size_t col_bytes = ncols * sizeof(yep_result_col);
-    if (ncols != 0 && rows != 0 && rows > (SIZE_MAX - col_bytes) / (str_row_bytes + 9)) {
-        if (st != NULL) {
-            *st = YEPTRIS_ERROR_MEMORY;
-        }
-        return NULL;
+/* One tape path step from `cur`: returns the next record index or 0. */
+
+/* The step's key pointer (st->off indexes the path's byte arena); the
+ * traversal helpers carry the owner path so the step stays compact. */
+typedef struct {
+    const yeptris_json_tape* t;
+    const yep_path* path;
+    int oom;
+} tape_ctx;
+
+static size_t tape_seq_nth(const yeptris_json_tape* t, size_t seq_rec, int64_t idx) {
+    plan_trec sr = tape_rec(t, seq_rec);
+    if (sr.k != YEP_T_SEQ_OPEN) {
+        return 0;
     }
-    size_t need = col_bytes;
-    for (size_t c = 0; c < ncols; c++) {
-        size_t lane = plan->cols[c].kind == YEP_PLAN_STR ? str_row_bytes : 8;
-        need += rows * lane + rows;
+    size_t n = 0;
+    size_t i = seq_rec + 1;
+    while (i < sr.off) {
+        plan_trec er = tape_rec(t, i);
+        i = tape_rec_next(i, er);
+        n++;
     }
-    char* block = malloc(need);
-    if (block == NULL) {
-        if (st != NULL) {
-            *st = YEPTRIS_ERROR_MEMORY;
-        }
-        return NULL;
+    int64_t r = path_index_resolve(idx, n);
+    if (r < 0) {
+        return 0;
     }
-    yeptris_plan_result* r = calloc(1, sizeof(*r));
-    if (r == NULL) {
-        free(block);
-        if (st != NULL) {
-            *st = YEPTRIS_ERROR_MEMORY;
-        }
-        return NULL;
+    size_t at = seq_rec + 1;
+    for (int64_t k = 0; k < r; k++) {
+        plan_trec er = tape_rec(t, at);
+        at = tape_rec_next(at, er);
     }
-    r->rows = rows;
-    r->ncols = ncols;
-    r->block = block;
-    r->cols = (yep_result_col*)block;
-    memset(block, 0, col_bytes);
-    char* p = block + col_bytes;
-    for (size_t c = 0; c < ncols; c++) {
-        yep_result_col* col = &r->cols[c];
-        col->kind = plan->cols[c].kind;
-        if (col->kind == YEP_PLAN_FLOAT) {
-            col->floats = (double*)p;
-            p += rows * sizeof(double);
-        } else if (col->kind == YEP_PLAN_STR) {
-            if (dom_views) {
-                col->views = (yeptris_plan_str*)p;
-                p += rows * sizeof(yeptris_plan_str);
-            } else {
-                col->offs = (uint32_t*)p;
-                p += rows * sizeof(uint32_t);
-                col->lens = (uint32_t*)p;
-                p += rows * sizeof(uint32_t);
+    return at;
+}
+
+/* Applies steps [0, n) from `cur` (tape). Returns 0 on a missing step. */
+static size_t tape_apply_steps(tape_ctx* c, size_t cur, const yep_step* steps, size_t n) {
+    const yeptris_json_tape* t = c->t;
+    for (size_t i = 0; i < n && cur != 0; i++) {
+        const yep_step* st = &steps[i];
+        if (st->kind == YEP_STEP_KEY) {
+            plan_trec mr = tape_rec(t, cur);
+            if (mr.k != YEP_T_MAP_OPEN) {
+                return 0;
             }
+            const char* src = (const char*)t->_src;
+            const char* key = c->path->bytes + st->off;
+            size_t p = cur + 1;
+            size_t found = 0;
+            while (p + 1 < mr.off) {
+                plan_trec kr = tape_rec(t, p);
+                plan_trec vr = tape_rec(t, p + 1);
+                if (kr.k == YEP_T_STR) {
+                    int eq = tape_key_eq(src, kr.off, kr.len, key, st->len);
+                    if (eq < 0) {
+                        c->oom = 1;
+                        return 0;
+                    }
+                    if (eq) {
+                        found = p + 1;
+                        break;
+                    }
+                }
+                p = tape_rec_next(p + 1, vr);
+            }
+            cur = found;
+        } else if (st->kind == YEP_STEP_INDEX) {
+            cur = tape_seq_nth(t, cur, st->index);
         } else {
-            col->ints = (int64_t*)p; /* int and bool share the lane */
-            p += rows * sizeof(int64_t);
+            return 0; /* ITER is handled by the list collectors */
         }
     }
-    for (size_t c = 0; c < ncols; c++) {
-        r->cols[c].nulls = (uint8_t*)p;
-        memset(r->cols[c].nulls, 1, rows); /* missing until matched */
-        p += rows;
-    }
-    return r;
+    return cur;
 }
 
+/* Whether a tape record can fill a scalar column of kind pc->kind. */
+static int tape_rec_usable(const yeptris_json_tape* t, const yep_plan_col* pc, size_t rec,
+                           plan_trec r) {
+    const char* src = (const char*)t->_src;
+    switch (r.k) {
+    case YEP_T_NULL:
+        return 0;
+    case YEP_T_TRUE:
+    case YEP_T_FALSE:
+        return pc->kind == YEP_PLAN_BOOL || pc->kind == YEP_PLAN_STR;
+    case YEP_T_STR:
+        return pc->kind == YEP_PLAN_STR || pc->kind == YEP_PLAN_BYTES;
+    case YEP_T_INT:
+    case YEP_T_FLOAT:
+    case YEP_T_NUM: {
+        if (pc->kind != YEP_PLAN_INT && pc->kind != YEP_PLAN_FLOAT && pc->kind != YEP_PLAN_STR) {
+            return 0;
+        }
+        size_t j = 0;
+        int shape = 0;
+        int64_t iv = 0;
+        double dv = 0;
+        if (!yep_json_number_scan(src + r.off, r.len, &j, &shape, &iv, &dv) || j != r.len) {
+            return 0;
+        }
+        if (pc->kind == YEP_PLAN_INT) {
+            return shape == 0;
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Writes one tape scalar record into the column's lane at entry. */
+static int tape_store_scalar(const yeptris_json_tape* t, const yep_plan_col* pc,
+                             yep_result_col* col, size_t entry, size_t rec, plan_trec r) {
+    const char* src = (const char*)t->_src;
+    switch (r.k) {
+    case YEP_T_TRUE:
+    case YEP_T_FALSE:
+        if (pc->kind == YEP_PLAN_BOOL) {
+            col->ints[entry] = r.k == YEP_T_TRUE ? 1 : 0;
+            return 1;
+        }
+        if (pc->kind == YEP_PLAN_STR) {
+            col->offs[entry] = r.off;
+            col->lens[entry] = r.len;
+            return 1;
+        }
+        return 0;
+    case YEP_T_STR:
+        if (pc->kind == YEP_PLAN_STR) {
+            col->offs[entry] = r.off;
+            col->lens[entry] = r.len;
+            return 1;
+        }
+        if (pc->kind == YEP_PLAN_BYTES) {
+            const char* p = src + r.off;
+            if (memchr(p, '\\', r.len) == NULL) {
+                return col_bytes_put(col, entry, p, r.len);
+            }
+            char inl[128];
+            char* heap = NULL;
+            char* dst = inl;
+            if (r.len > sizeof(inl)) {
+                dst = (char*)malloc(r.len);
+                if (dst == NULL) {
+                    return 0;
+                }
+                heap = dst;
+            }
+            uint32_t n = yep_finish_double_into(src, r.off, r.off + r.len, dst, r.len);
+            int ok = col_bytes_put(col, entry, dst, n);
+            free(heap);
+            return ok;
+        }
+        return 0;
+    case YEP_T_INT:
+    case YEP_T_FLOAT:
+    case YEP_T_NUM: {
+        size_t j = 0;
+        int shape = 0;
+        int64_t iv = 0;
+        double dv = 0;
+        if (!yep_json_number_scan(src + r.off, r.len, &j, &shape, &iv, &dv) || j != r.len) {
+            return 0;
+        }
+        if (pc->kind == YEP_PLAN_INT && shape == 0) {
+            col->ints[entry] = iv;
+            return 1;
+        }
+        if (pc->kind == YEP_PLAN_FLOAT) {
+            col->floats[entry] = shape == 0 ? (double)iv : dv;
+            return 1;
+        }
+        if (pc->kind == YEP_PLAN_STR) {
+            col->offs[entry] = r.off;
+            col->lens[entry] = r.len;
+            return 1;
+        }
+        return 0;
+    }
+    default:
+        (void)rec;
+        return 0;
+    }
+}
+
+/* Counts (col == NULL) or appends (col != NULL) the scalars reachable
+ * by `steps` from a tape record. Returns the number matched. */
+static size_t tape_collect(tape_ctx* c, const yep_plan_col* pc, yep_result_col* col, size_t cur,
+                           const yep_step* steps, size_t n) {
+    const yeptris_json_tape* t = c->t;
+    if (cur == 0) {
+        return 0;
+    }
+    if (n == 0) {
+        plan_trec r = tape_rec(t, cur);
+        if (col == NULL) {
+            return tape_rec_usable(t, pc, cur, r) ? 1 : 0;
+        }
+        if (r.k == YEP_T_NULL) {
+            return 0;
+        }
+        if (col->fill_pos >= col->entries) {
+            return 0;
+        }
+        if (!tape_rec_usable(t, pc, cur, r)) {
+            return 0;
+        }
+        size_t entry = col->fill_pos;
+        if (!tape_store_scalar(t, pc, col, entry, cur, r)) {
+            return 0;
+        }
+        col->fill_pos++;
+        return 1;
+    }
+    const yep_step* st = &steps[0];
+    if (st->kind == YEP_STEP_ITER) {
+        plan_trec sr = tape_rec(t, cur);
+        if (sr.k != YEP_T_SEQ_OPEN) {
+            return 0;
+        }
+        size_t total = 0;
+        size_t i = cur + 1;
+        while (i < sr.off) {
+            plan_trec er = tape_rec(t, i);
+            total += tape_collect(c, pc, col, i, steps + 1, n - 1);
+            i = tape_rec_next(i, er);
+        }
+        return total;
+    }
+    size_t next;
+    if (st->kind == YEP_STEP_KEY) {
+        plan_trec mr = tape_rec(t, cur);
+        if (mr.k != YEP_T_MAP_OPEN) {
+            return 0;
+        }
+        const char* src = (const char*)t->_src;
+        const char* key = c->path->bytes + st->off;
+        size_t p = cur + 1;
+        next = 0;
+        while (p + 1 < mr.off) {
+            plan_trec kr = tape_rec(t, p);
+            plan_trec vr = tape_rec(t, p + 1);
+            if (kr.k == YEP_T_STR) {
+                int eq = tape_key_eq(src, kr.off, kr.len, key, st->len);
+                if (eq < 0) {
+                    c->oom = 1;
+                    return 0;
+                }
+                if (eq) {
+                    next = p + 1;
+                    break;
+                }
+            }
+            p = tape_rec_next(p + 1, vr);
+        }
+    } else if (st->kind == YEP_STEP_INDEX) {
+        next = tape_seq_nth(t, cur, st->index);
+    } else {
+        next = 0;
+    }
+    return tape_collect(c, pc, col, next, steps + 1, n - 1);
+}
+
+/* The row iterator over the rows container. */
+typedef struct {
+    const yeptris_json_tape* t;
+    size_t container;
+    size_t close;
+    uint8_t container_kind;
+    int record_mode;
+    size_t pos;
+    int done;
+} tape_rows;
+
+static void tape_rows_init(tape_rows* it, const yeptris_json_tape* t, size_t container,
+                           int record_mode) {
+    memset(it, 0, sizeof(*it));
+    it->t = t;
+    it->container = container;
+    it->close = t->offs[container];
+    it->container_kind = t->kinds[container];
+    it->record_mode = record_mode;
+    it->pos = container + 1;
+    it->done = record_mode ? 0 : 0;
+}
+
+/* Returns the next row's MAP_OPEN record index, or 0 at end. */
+static size_t tape_rows_next(tape_rows* it) {
+    const yeptris_json_tape* t = it->t;
+    if (it->done) {
+        return 0;
+    }
+    if (it->record_mode) {
+        it->done = 1;
+        return it->container;
+    }
+    if (it->container_kind == YEP_T_SEQ_OPEN) {
+        while (it->pos < it->close) {
+            plan_trec r = tape_rec(t, it->pos);
+            size_t at = it->pos;
+            it->pos = tape_rec_next(it->pos, r);
+            if (r.k == YEP_T_MAP_OPEN) {
+                return at;
+            }
+        }
+        it->done = 1;
+        return 0;
+    }
+    /* mapping container: pairs (key, value); mapping values are rows */
+    while (it->pos + 1 < it->close) {
+        /* key */
+        it->pos++;
+        if (it->pos >= it->close) {
+            break;
+        }
+        plan_trec vr = tape_rec(t, it->pos);
+        size_t at = it->pos;
+        it->pos = tape_rec_next(it->pos, vr);
+        if (vr.k == YEP_T_MAP_OPEN) {
+            return at;
+        }
+    }
+    it->done = 1;
+    return 0;
+}
+
+/* The tape walk body. */
 YEPTRIS_API yeptris_plan_result*
 yeptris_tape_plan_walk(const yeptris_json_tape* tape, const yeptris_plan* plan, YeptrisStatus* st) {
     /* item 07: the lenient tape's columns are lazy — materialize (a
@@ -473,168 +1420,183 @@ yeptris_tape_plan_walk(const yeptris_json_tape* tape, const yeptris_plan* plan, 
     }
     size_t rows_close = tape->offs[rows_open];
 
-    /* pass one: classify the container + count the rows. A sequence
-     * container rows its mapping children. A mapping container rows
-     * its mapping values (the map-of-records form) — unless one of
-     * its OWN keys names a planned leaf, which makes the mapping
-     * itself ONE record (the scalar-map leaf, yeptris-ruby#430: its
-     * pairs are the record's fields). An empty container rows
-     * nothing. */
+    /* the map container's single-record form: one of its OWN keys
+     * names a column's first key step (the scalar-map leaf shape) */
     int record_mode = 0;
-    size_t rows = 0;
-    if (rows_kind == YEP_T_SEQ_OPEN) {
-        int depth = 0;
-        for (size_t i = rows_open + 1; i < rows_close; i++) {
-            uint8_t k = tape->kinds[i];
-            if (k == YEP_T_MAP_OPEN) {
-                if (depth == 0) {
-                    rows++;
+    if (rows_kind == YEP_T_MAP_OPEN) {
+        const char* src = (const char*)tape->_src;
+        size_t p = rows_open + 1;
+        while (p + 1 < rows_close && !record_mode) {
+            plan_trec kr = tape_rec(tape, p);
+            plan_trec vr = tape_rec(tape, p + 1);
+            if (kr.k == YEP_T_STR) {
+                for (size_t c = 0; c < plan->ncols && !record_mode; c++) {
+                    uint32_t kl = 0;
+                    const char* key = col_first_key(&plan->cols[c], &kl);
+                    if (key == NULL) {
+                        continue;
+                    }
+                    int eq = tape_key_eq(src, kr.off, kr.len, key, kl);
+                    if (eq > 0) {
+                        record_mode = 1;
+                    } else if (eq < 0) {
+                        if (st != NULL) {
+                            *st = YEPTRIS_ERROR_MEMORY;
+                        }
+                        return NULL;
+                    }
                 }
-                depth++;
-            } else if (k == YEP_T_SEQ_OPEN) {
-                depth++;
-            } else if (k == YEP_T_CLOSE) {
-                depth--;
             }
-        }
-    } else {
-        /* the mapping container: a depth-0 pair walk — containers
-         * skip whole at their CLOSE, so no depth counter is needed */
-        int expect_key = 1;
-        for (size_t i = rows_open + 1; i < rows_close; i++) {
-            uint8_t k = tape->kinds[i];
-            if (expect_key) {
-                if (k == YEP_T_STR && tape_leaf_index(tape, plan, i) >= 0) {
-                    record_mode = 1;
-                }
-                expect_key = 0;
-                continue;
-            }
-            expect_key = 1;
-            if (k == YEP_T_MAP_OPEN || k == YEP_T_SEQ_OPEN) {
-                if (k == YEP_T_MAP_OPEN) {
-                    rows++; /* a mapping value: one row of the records form */
-                }
-                i = tape->offs[i]; /* the row (or record field) ends at its CLOSE */
-            }
-        }
-        if (record_mode) {
-            rows = 1;
+            p = tape_rec_next(p + 1, vr);
         }
     }
 
-    yeptris_plan_result* r = plan_result_carve(plan, rows, 0, st);
+    /* pass one: count rows (the row iterator skips non-mapping values) */
+    tape_rows it;
+    tape_rows_init(&it, tape, rows_open, record_mode);
+    size_t rows = 0;
+    while (tape_rows_next(&it) != 0) {
+        rows++;
+    }
+
+    /* list columns: count the flat entries per column (no allocation
+     * for scalar columns or the fields the plan does not name) */
+    size_t* entries = NULL;
+    if (plan->ncols != 0 && rows != 0) {
+        int any_list = 0;
+        for (size_t c = 0; c < plan->ncols; c++) {
+            if (plan->cols[c].list) {
+                any_list = 1;
+            }
+        }
+        if (any_list) {
+            entries = (size_t*)calloc(plan->ncols, sizeof(size_t));
+            if (entries == NULL) {
+                if (st != NULL) {
+                    *st = YEPTRIS_ERROR_MEMORY;
+                }
+                return NULL;
+            }
+            for (size_t c = 0; c < plan->ncols; c++) {
+                if (!plan->cols[c].list) {
+                    entries[c] = rows;
+                    continue;
+                }
+                const yep_plan_col* pc = &plan->cols[c];
+                tape_ctx ctx = {tape, &pc->path, 0};
+                tape_rows cit;
+                tape_rows_init(&cit, tape, rows_open, record_mode);
+                size_t row_rec;
+                while ((row_rec = tape_rows_next(&cit)) != 0) {
+                    size_t pre =
+                        tape_apply_steps(&ctx, row_rec, pc->path.steps, pc->path.first_iter);
+                    if (pre != 0 && tape->kinds[pre] == YEP_T_SEQ_OPEN) {
+                        size_t i = pre + 1;
+                        size_t close = tape->offs[pre];
+                        while (i < close) {
+                            plan_trec er = tape_rec(tape, i);
+                            entries[c] += tape_collect(&ctx, pc, NULL, i,
+                                                       pc->path.steps + pc->path.first_iter + 1,
+                                                       pc->path.n - pc->path.first_iter - 1);
+                            i = tape_rec_next(i, er);
+                        }
+                    }
+                }
+                if (ctx.oom) {
+                    free(entries);
+                    if (st != NULL) {
+                        *st = YEPTRIS_ERROR_MEMORY;
+                    }
+                    return NULL;
+                }
+            }
+        }
+    }
+
+    yeptris_plan_result* r = plan_result_carve(plan, rows, entries, 0, st);
+    free(entries);
     if (r == NULL) {
         return NULL;
     }
 
-    /* pass two: fill. Rows are MAP_OPEN..CLOSE at container depth 0;
-     * each pair's key span matches a planned leaf name. Record mode:
-     * the container itself is the one row — its pairs sit one level
-     * in, so the walk enters it already "inside a row". */
-    const char* src = (const char*)tape->_src;
+    /* pass two: fill. Each row map is evaluated per column against its
+     * compiled path; unplanned fields are never touched or allocated. */
+    int oom = 0;
+    tape_rows fit;
+    tape_rows_init(&fit, tape, rows_open, record_mode);
+    size_t row_rec;
     size_t row = 0;
-    int depth = record_mode ? 1 : 0;
-    int row_start = record_mode;
-    for (size_t i = rows_open + 1; i < rows_close && row < rows; i++) {
-        uint8_t k = tape->kinds[i];
-        if (k == YEP_T_MAP_OPEN || k == YEP_T_SEQ_OPEN) {
-            if (depth == 0 && k == YEP_T_MAP_OPEN) {
-                row_start = 1; /* inside a row */
+    while ((row_rec = tape_rows_next(&fit)) != 0 && row < rows) {
+        for (size_t c = 0; c < plan->ncols; c++) {
+            const yep_plan_col* pc = &plan->cols[c];
+            yep_result_col* col = &r->cols[c];
+            tape_ctx ctx = {tape, &pc->path, 0};
+            if (!pc->list) {
+                size_t rec = tape_apply_steps(&ctx, row_rec, pc->path.steps, pc->path.n);
+                if (ctx.oom) {
+                    oom = 1;
+                    break;
+                }
+                int present = 0;
+                if (rec != 0 && tape->kinds[rec] != YEP_T_NULL) {
+                    plan_trec tr = tape_rec(tape, rec);
+                    if (tape_rec_usable(tape, pc, rec, tr)) {
+                        if (tape_store_scalar(tape, pc, col, row, rec, tr)) {
+                            col->nulls[row] = 0;
+                            present = 1;
+                        }
+                    } else {
+                        present = -1; /* mistyped: default does not apply */
+                    }
+                }
+                if (!present && present != -1 && pc->has_default) {
+                    if (col_apply_default(pc, col, row)) {
+                        col->nulls[row] = 0;
+                    }
+                }
+            } else {
+                size_t pre = tape_apply_steps(&ctx, row_rec, pc->path.steps, pc->path.first_iter);
+                if (ctx.oom) {
+                    oom = 1;
+                    break;
+                }
+                size_t start = col->fill_pos;
+                col->seq_offs[row] = (uint32_t)start;
+                if (pre != 0 && tape->kinds[pre] == YEP_T_SEQ_OPEN) {
+                    col->nulls[row] = 0;
+                    size_t i = pre + 1;
+                    size_t close = tape->offs[pre];
+                    while (i < close) {
+                        plan_trec er = tape_rec(tape, i);
+                        tape_collect(&ctx, pc, col, i, pc->path.steps + pc->path.first_iter + 1,
+                                     pc->path.n - pc->path.first_iter - 1);
+                        i = tape_rec_next(i, er);
+                    }
+                    if (ctx.oom) {
+                        oom = 1;
+                        break;
+                    }
+                }
+                col->seq_lens[row] = (uint32_t)(col->fill_pos - start);
             }
-            depth++;
-            continue;
         }
-        if (k == YEP_T_CLOSE) {
-            depth--;
-            if (depth == 0 && row_start) {
-                row++;
-                row_start = 0;
-            }
-            continue;
-        }
-        if (depth != 1 || !row_start || k != YEP_T_STR) {
-            continue; /* not a key position inside a row map */
-        }
-        /* the key: match against the plan leaves */
-        int col_idx = tape_leaf_index(tape, plan, i);
-        if (col_idx < 0) {
-            continue; /* not a planned leaf: skip its value below */
-        }
-        size_t v = i + 1;
-        if (v >= rows_close) {
+        if (oom) {
             break;
         }
-        uint8_t vk = tape->kinds[v];
-        yep_result_col* col = &r->cols[col_idx];
-        switch (vk) {
-        case YEP_T_NULL:
-            break; /* stays null */
-        case YEP_T_TRUE:
-        case YEP_T_FALSE:
-            if (col->kind == YEP_PLAN_BOOL) {
-                col->ints[row] = vk == YEP_T_TRUE ? 1 : 0;
-                col->nulls[row] = 0;
-            } else if (col->kind == YEP_PLAN_STR) {
-                col->offs[row] = tape->offs[v];
-                col->lens[row] = tape->lens[v];
-                col->nulls[row] = 0;
-            }
-            break;
-        case YEP_T_STR:
-            if (col->kind == YEP_PLAN_STR) {
-                col->offs[row] = tape->offs[v];
-                col->lens[row] = tape->lens[v];
-                col->nulls[row] = 0;
-            }
-            break;
-        case YEP_T_INT:
-        case YEP_T_FLOAT:
-        case YEP_T_NUM: {
-            size_t j = 0;
-            int64_t iv = 0;
-            double dv = 0;
-            int shape = 0;
-            if (!yep_json_number_scan(src + tape->offs[v], tape->lens[v], &j, &shape, &iv, &dv) ||
-                j != tape->lens[v]) {
-                goto bad_row_value;
-            }
-            if (col->kind == YEP_PLAN_INT && shape == 0) {
-                col->ints[row] = iv;
-                col->nulls[row] = 0;
-            } else if (col->kind == YEP_PLAN_FLOAT) {
-                col->floats[row] = shape == 0 ? (double)iv : dv;
-                col->nulls[row] = 0;
-            } else if (col->kind == YEP_PLAN_STR) {
-                col->offs[row] = tape->offs[v];
-                col->lens[row] = tape->lens[v];
-                col->nulls[row] = 0;
-            }
-            break;
-        }
-        default:
-            /* container or mismatched scalar at a planned leaf: mark
-             * the row value unusable but keep walking */
-            break;
-        }
-        i = v; /* the value record is consumed */
-        if (vk == YEP_T_MAP_OPEN || vk == YEP_T_SEQ_OPEN) {
-            i = tape->offs[v]; /* a container at a planned leaf ends at
-                                * its CLOSE — its keys are NOT row keys */
-        }
-        continue;
-    bad_row_value:
-        i = v;
-        continue;
+        row++;
     }
+    if (oom) {
+        yeptris_plan_result_free(r);
+        if (st != NULL) {
+            *st = YEPTRIS_ERROR_MEMORY;
+        }
+        return NULL;
+    }
+    plan_result_finish_bytes(r);
     return r;
 }
 
-/* ---- the DOM leg (the YAML form of #293): the same compiled plan
- * applied to a parsed yeptris document. Typed extraction rides the
- * parse-time tag_id (the typing SSOT) plus the number kernels; str
- * columns expose (ptr,len) views into the document's regions — the
- * result borrows the document, free it first. ---- */
+/* ---- the DOM leg ------------------------------------------------------- */
 
 /* Follows alias chains to their target (bounded: a cycle fails). */
 static const yep_dnode* dom_alias_final(const yep_dom* d, const yep_dnode* n) {
@@ -647,27 +1609,61 @@ static const yep_dnode* dom_alias_final(const yep_dom* d, const yep_dnode* n) {
     return n;
 }
 
-/* The rows container: the root (no path), or the mapping reached by
- * walking the path segments. NULL when the shape disagrees. */
+/* The rows container: the root (no path), or the node reached by
+ * walking the compiled root path. NULL when the shape disagrees. */
 static const yep_dnode* dom_find_rows(const yep_dom* d, const yep_dnode* root,
                                       const yeptris_plan* plan) {
     const yep_dnode* cur = dom_alias_final(d, root);
-    if (plan->nsegs == 0) {
+    if (plan->path.n == 0) {
         return (cur != NULL && cur->kind == YEP_DOM_SEQUENCE) ? cur : NULL;
     }
-    for (size_t s = 0; s < plan->nsegs; s++) {
-        if (cur == NULL || cur->kind != YEP_DOM_MAPPING) {
+    for (size_t s = 0; s < plan->path.n; s++) {
+        const yep_step* st = &plan->path.steps[s];
+        if (cur == NULL) {
             return NULL;
         }
-        const char* seg = plan->path + plan->seg_off[s];
-        uint32_t seg_len = plan->seg_len[s];
+        if (st->kind == YEP_STEP_ITER) {
+            return cur->kind == YEP_DOM_SEQUENCE ? cur : NULL;
+        }
+        if (st->kind == YEP_STEP_INDEX) {
+            if (cur->kind != YEP_DOM_SEQUENCE) {
+                return NULL;
+            }
+            size_t n = 0;
+            for (uint32_t cn = cur->first_child; cn != UINT32_MAX;) {
+                const yep_dnode* ch = yep_dom_node(d, cn);
+                if (ch == NULL) {
+                    break;
+                }
+                n++;
+                cn = ch->next_sibling;
+            }
+            int64_t idx = path_index_resolve(st->index, n);
+            if (idx < 0) {
+                return NULL;
+            }
+            uint32_t cn = cur->first_child;
+            for (int64_t k = 0; k < idx && cn != UINT32_MAX; k++) {
+                const yep_dnode* ch = yep_dom_node(d, cn);
+                cn = ch == NULL ? UINT32_MAX : ch->next_sibling;
+            }
+            if (cn == UINT32_MAX) {
+                return NULL;
+            }
+            cur = dom_alias_final(d, yep_dom_node(d, cn));
+            continue;
+        }
+        if (cur->kind != YEP_DOM_MAPPING) {
+            return NULL;
+        }
+        const char* seg = plan->path.bytes + st->off;
         const yep_dnode* hit = NULL;
         uint32_t cn = cur->first_child;
         while (cn != UINT32_MAX) {
             const yep_dnode* k = yep_dom_node(d, cn);
             const yep_dnode* v = yep_dom_node(d, k->next_sibling);
             yep_view kv = sv_view(d, k->value);
-            if (k->kind == YEP_DOM_SCALAR && kv.len == seg_len && memcmp(kv.p, seg, seg_len) == 0) {
+            if (k->kind == YEP_DOM_SCALAR && kv.len == st->len && memcmp(kv.p, seg, st->len) == 0) {
                 hit = dom_alias_final(d, v);
                 break;
             }
@@ -714,9 +1710,7 @@ static uint32_t dom_rows_next(const yep_dom* d, const yep_dnode* container, uint
 }
 
 /* The single-record form (yeptris-ruby#430): a MAPPING container one
- * of whose OWN keys names a planned leaf IS the record — its pairs
- * are the fields. Returns the container, or NULL (rows come from the
- * mapping values / sequence children instead). */
+ * of whose OWN keys names a column's first key step IS the record. */
 static const yep_dnode* dom_single_record(const yep_dom* d, const yep_dnode* container,
                                           const yeptris_plan* plan) {
     if (container->kind != YEP_DOM_MAPPING) {
@@ -728,8 +1722,9 @@ static const yep_dnode* dom_single_record(const yep_dom* d, const yep_dnode* con
         yep_view kv = sv_view(d, k->value);
         if (k->kind == YEP_DOM_SCALAR) {
             for (size_t c = 0; c < plan->ncols; c++) {
-                if (kv.len == plan->cols[c].name_len &&
-                    memcmp(kv.p, plan->cols[c].name, plan->cols[c].name_len) == 0) {
+                uint32_t kl = 0;
+                const char* key = col_first_key(&plan->cols[c], &kl);
+                if (key != NULL && kv.len == kl && memcmp(kv.p, key, kl) == 0) {
                     return container;
                 }
             }
@@ -739,78 +1734,220 @@ static const yep_dnode* dom_single_record(const yep_dom* d, const yep_dnode* con
     return NULL;
 }
 
-/* Fills row +row_i+ of +r+ from +row+'s pairs: each scalar key is
- * matched against the planned leaves, and the value lands in its
- * column when the tag agrees. Null / missing / mistyped / container
- * values leave the slot null (the carve pre-set the bitmap). */
-static void dom_fill_row(const yep_dom* d, const yeptris_plan* plan, const yep_dnode* row,
-                         size_t row_i, yeptris_plan_result* r) {
-    for (uint32_t cn = row->first_child; cn != UINT32_MAX;) {
+/* One DOM key step: the value node of member key, or NULL. */
+static const yep_dnode* dom_step_key(const yep_dom* d, const yep_dnode* cur, const char* key,
+                                     uint32_t klen) {
+    if (cur == NULL || cur->kind != YEP_DOM_MAPPING) {
+        return NULL;
+    }
+    for (uint32_t cn = cur->first_child; cn != UINT32_MAX;) {
         const yep_dnode* k = yep_dom_node(d, cn);
         const yep_dnode* v = yep_dom_node(d, k->next_sibling);
         yep_view kv = sv_view(d, k->value);
-        int col_idx = -1;
-        if (k->kind == YEP_DOM_SCALAR) {
-            for (size_t c = 0; c < plan->ncols; c++) {
-                if (kv.len == plan->cols[c].name_len &&
-                    memcmp(kv.p, plan->cols[c].name, plan->cols[c].name_len) == 0) {
-                    col_idx = (int)c;
-                    break;
-                }
-            }
-        }
-        if (col_idx >= 0) {
-            const yep_dnode* val = dom_alias_final(d, v);
-            yep_result_col* col = &r->cols[col_idx];
-            if (val != NULL && val->kind == YEP_DOM_SCALAR && val->tag_id != YEPTRIS_TAG_NULL) {
-                yep_view sv = sv_view(d, val->value);
-                int filled = 0;
-                switch (col->kind) {
-                case YEP_PLAN_STR:
-                    col->views[row_i].p = sv.p;
-                    col->views[row_i].len = sv.len;
-                    filled = 1;
-                    break;
-                case YEP_PLAN_INT: {
-                    int64_t iv;
-                    if (val->tag_id == YEPTRIS_TAG_INT && yep_num_i64(sv.p, sv.len, &iv) == 0) {
-                        col->ints[row_i] = iv;
-                        filled = 1;
-                    }
-                    break;
-                }
-                case YEP_PLAN_FLOAT: {
-                    double dv;
-                    if (val->tag_id == YEPTRIS_TAG_FLOAT) {
-                        if (yep_num_f64(sv.p, sv.len, &dv) == 0) {
-                            col->floats[row_i] = dv;
-                            filled = 1;
-                        }
-                    } else if (val->tag_id == YEPTRIS_TAG_INT) {
-                        int64_t iv;
-                        if (yep_num_i64(sv.p, sv.len, &iv) == 0) {
-                            col->floats[row_i] = (double)iv;
-                            filled = 1;
-                        }
-                    }
-                    break;
-                }
-                case YEP_PLAN_BOOL:
-                    if (val->tag_id == YEPTRIS_TAG_BOOL) {
-                        col->ints[row_i] = yep_num_bool(sv.p, sv.len);
-                        filled = 1;
-                    }
-                    break;
-                }
-                if (filled) {
-                    col->nulls[row_i] = 0;
-                }
-            }
-            /* null / missing / tag disagreement / a container at a
-             * planned leaf: the slot stays null, the walk goes on */
+        if (k->kind == YEP_DOM_SCALAR && kv.len == klen &&
+            (klen == 0 || memcmp(kv.p, key, klen) == 0)) {
+            return dom_alias_final(d, v);
         }
         cn = v->next_sibling;
     }
+    return NULL;
+}
+
+static const yep_dnode* dom_step_index(const yep_dom* d, const yep_dnode* cur, int64_t idx) {
+    if (cur == NULL || cur->kind != YEP_DOM_SEQUENCE) {
+        return NULL;
+    }
+    size_t n = 0;
+    for (uint32_t cn = cur->first_child; cn != UINT32_MAX;) {
+        const yep_dnode* ch = yep_dom_node(d, cn);
+        if (ch == NULL) {
+            break;
+        }
+        n++;
+        cn = ch->next_sibling;
+    }
+    int64_t r = path_index_resolve(idx, n);
+    if (r < 0) {
+        return NULL;
+    }
+    uint32_t cn = cur->first_child;
+    for (int64_t k = 0; k < r && cn != UINT32_MAX; k++) {
+        const yep_dnode* ch = yep_dom_node(d, cn);
+        cn = ch == NULL ? UINT32_MAX : ch->next_sibling;
+    }
+    if (cn == UINT32_MAX) {
+        return NULL;
+    }
+    return dom_alias_final(d, yep_dom_node(d, cn));
+}
+
+static const yep_dnode* dom_apply_steps(const yep_dom* d, const yep_dnode* node,
+                                        const yep_path* path, size_t n) {
+    const yep_dnode* cur = dom_alias_final(d, node);
+    for (size_t i = 0; i < n && cur != NULL; i++) {
+        const yep_step* st = &path->steps[i];
+        if (st->kind == YEP_STEP_KEY) {
+            cur = dom_step_key(d, cur, path->bytes + st->off, st->len);
+        } else if (st->kind == YEP_STEP_INDEX) {
+            cur = dom_step_index(d, cur, st->index);
+        } else {
+            return NULL;
+        }
+    }
+    return cur;
+}
+
+/* Whether a DOM node can fill a scalar column of kind pc->kind. */
+static int dom_node_usable(const yep_dom* d, const yep_plan_col* pc, const yep_dnode* val) {
+    if (val == NULL || val->kind != YEP_DOM_SCALAR || val->tag_id == YEPTRIS_TAG_NULL) {
+        return 0;
+    }
+    yep_view sv = sv_view(d, val->value);
+    switch (pc->kind) {
+    case YEP_PLAN_STR:
+        return 1;
+    case YEP_PLAN_INT: {
+        int64_t iv;
+        return val->tag_id == YEPTRIS_TAG_INT && yep_num_i64(sv.p, sv.len, &iv) == 0;
+    }
+    case YEP_PLAN_FLOAT: {
+        double dv;
+        if (val->tag_id == YEPTRIS_TAG_FLOAT) {
+            return yep_num_f64(sv.p, sv.len, &dv) == 0;
+        }
+        if (val->tag_id == YEPTRIS_TAG_INT) {
+            int64_t iv;
+            return yep_num_i64(sv.p, sv.len, &iv) == 0;
+        }
+        return 0;
+    }
+    case YEP_PLAN_BOOL:
+        return val->tag_id == YEPTRIS_TAG_BOOL;
+    case YEP_PLAN_BYTES:
+        return val->tag_id == YEPTRIS_TAG_STR || val->tag_id == YEPTRIS_TAG_BINARY;
+    default:
+        return 0;
+    }
+}
+
+/* Writes one DOM scalar node into the column's lane at entry. */
+static int dom_store_scalar(const yep_dom* d, const yep_plan_col* pc, yep_result_col* col,
+                            size_t entry, int dom_views, const yep_dnode* val) {
+    yep_view sv = sv_view(d, val->value);
+    switch (pc->kind) {
+    case YEP_PLAN_STR:
+        if (dom_views) {
+            col->views[entry].p = sv.p;
+            col->views[entry].len = sv.len;
+        } else {
+            return 0;
+        }
+        return 1;
+    case YEP_PLAN_INT: {
+        int64_t iv;
+        if (val->tag_id == YEPTRIS_TAG_INT && yep_num_i64(sv.p, sv.len, &iv) == 0) {
+            col->ints[entry] = iv;
+            return 1;
+        }
+        return 0;
+    }
+    case YEP_PLAN_FLOAT: {
+        double dv;
+        if (val->tag_id == YEPTRIS_TAG_FLOAT && yep_num_f64(sv.p, sv.len, &dv) == 0) {
+            col->floats[entry] = dv;
+            return 1;
+        }
+        if (val->tag_id == YEPTRIS_TAG_INT) {
+            int64_t iv;
+            if (yep_num_i64(sv.p, sv.len, &iv) == 0) {
+                col->floats[entry] = (double)iv;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    case YEP_PLAN_BOOL:
+        if (val->tag_id == YEPTRIS_TAG_BOOL) {
+            col->ints[entry] = yep_num_bool(sv.p, sv.len);
+            return 1;
+        }
+        return 0;
+    case YEP_PLAN_BYTES:
+        if (val->tag_id == YEPTRIS_TAG_BINARY) {
+            unsigned char* raw = NULL;
+            size_t raw_len = 0;
+            if (b64_decode(sv.p, sv.len, &raw, &raw_len) != 1) {
+                return 0;
+            }
+            int ok = col_bytes_put(col, entry, (const char*)raw, raw_len);
+            free(raw);
+            return ok;
+        }
+        if (val->tag_id == YEPTRIS_TAG_STR) {
+            return col_bytes_put(col, entry, sv.p, sv.len);
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* Counts (col == NULL) or appends (col != NULL) the scalars reachable
+ * by `steps` from a DOM node. Returns the number matched. */
+static size_t dom_collect(const yep_dom* d, const yep_plan_col* pc, yep_result_col* col,
+                          int dom_views, const yep_dnode* node, const yep_step* steps, size_t n) {
+    const yep_dnode* cur = dom_alias_final(d, node);
+    if (cur == NULL) {
+        return 0;
+    }
+    if (n == 0) {
+        if (col == NULL) {
+            return dom_node_usable(d, pc, cur) ? 1 : 0;
+        }
+        if (cur->kind != YEP_DOM_SCALAR || cur->tag_id == YEPTRIS_TAG_NULL) {
+            return 0;
+        }
+        if (col->fill_pos >= col->entries) {
+            return 0;
+        }
+        if (!dom_node_usable(d, pc, cur)) {
+            return 0;
+        }
+        size_t entry = col->fill_pos;
+        if (!dom_store_scalar(d, pc, col, entry, dom_views, cur)) {
+            return 0;
+        }
+        col->fill_pos++;
+        return 1;
+    }
+    const yep_step* st = &steps[0];
+    if (st->kind == YEP_STEP_ITER) {
+        if (cur->kind != YEP_DOM_SEQUENCE) {
+            return 0;
+        }
+        size_t total = 0;
+        for (uint32_t cn = cur->first_child; cn != UINT32_MAX;) {
+            const yep_dnode* ch = yep_dom_node(d, cn);
+            if (ch == NULL) {
+                break;
+            }
+            total += dom_collect(d, pc, col, dom_views, ch, steps + 1, n - 1);
+            cn = ch->next_sibling;
+        }
+        return total;
+    }
+    const yep_dnode* child;
+    if (st->kind == YEP_STEP_KEY) {
+        child = dom_step_key(d, cur, pc->path.bytes + st->off, st->len);
+    } else if (st->kind == YEP_STEP_INDEX) {
+        child = dom_step_index(d, cur, st->index);
+    } else {
+        child = NULL;
+    }
+    if (child == NULL) {
+        return 0;
+    }
+    return dom_collect(d, pc, col, dom_views, child, steps + 1, n - 1);
 }
 
 YEPTRIS_API yeptris_plan_result*
@@ -849,31 +1986,151 @@ yeptris_document_plan_walk(YeptrisDocument doc, const yeptris_plan* plan, Yeptri
         }
     }
 
-    yeptris_plan_result* r = plan_result_carve(plan, rows, 1, st);
+    /* list columns: count the flat entries per column */
+    size_t* entries = NULL;
+    if (plan->ncols != 0 && rows != 0) {
+        int any_list = 0;
+        for (size_t c = 0; c < plan->ncols; c++) {
+            if (plan->cols[c].list) {
+                any_list = 1;
+            }
+        }
+        if (any_list) {
+            entries = (size_t*)calloc(plan->ncols, sizeof(size_t));
+            if (entries == NULL) {
+                if (st != NULL) {
+                    *st = YEPTRIS_ERROR_MEMORY;
+                }
+                return NULL;
+            }
+            for (size_t c = 0; c < plan->ncols; c++) {
+                if (!plan->cols[c].list) {
+                    entries[c] = rows;
+                    continue;
+                }
+                const yep_plan_col* pc = &plan->cols[c];
+                if (single != NULL) {
+                    const yep_dnode* pre =
+                        dom_apply_steps(dd, single, &pc->path, pc->path.first_iter);
+                    if (pre != NULL && pre->kind == YEP_DOM_SEQUENCE) {
+                        for (uint32_t cn = pre->first_child; cn != UINT32_MAX;) {
+                            const yep_dnode* ch = yep_dom_node(dd, cn);
+                            if (ch == NULL) {
+                                break;
+                            }
+                            entries[c] += dom_collect(dd, pc, NULL, 1, ch,
+                                                      pc->path.steps + pc->path.first_iter + 1,
+                                                      pc->path.n - pc->path.first_iter - 1);
+                            cn = ch->next_sibling;
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t cur = container->first_child; cur != UINT32_MAX;) {
+                    const yep_dnode* row;
+                    cur = dom_rows_next(dd, container, cur, &row);
+                    if (row == NULL) {
+                        continue;
+                    }
+                    const yep_dnode* pre = dom_apply_steps(dd, row, &pc->path, pc->path.first_iter);
+                    if (pre == NULL || pre->kind != YEP_DOM_SEQUENCE) {
+                        continue;
+                    }
+                    for (uint32_t cn = pre->first_child; cn != UINT32_MAX;) {
+                        const yep_dnode* ch = yep_dom_node(dd, cn);
+                        if (ch == NULL) {
+                            break;
+                        }
+                        entries[c] += dom_collect(dd, pc, NULL, 1, ch,
+                                                  pc->path.steps + pc->path.first_iter + 1,
+                                                  pc->path.n - pc->path.first_iter - 1);
+                        cn = ch->next_sibling;
+                    }
+                }
+            }
+        }
+    }
+
+    yeptris_plan_result* r = plan_result_carve(plan, rows, entries, 1, st);
+    free(entries);
     if (r == NULL) {
         return NULL;
     }
 
-    if (single != NULL) {
-        dom_fill_row(dd, plan, single, 0, r);
-        return r;
-    }
+    /* fill: one call per column per row (single record or iterator) */
     size_t row_i = 0;
-    for (uint32_t cur = container->first_child; cur != UINT32_MAX && row_i < rows;) {
+    uint32_t cur = container->first_child;
+    while (row_i < rows) {
         const yep_dnode* row;
-        cur = dom_rows_next(dd, container, cur, &row);
-        if (row == NULL) {
+        if (single != NULL) {
+            row = single;
+        } else {
+            cur = dom_rows_next(dd, container, cur, &row);
+            if (row == NULL) {
+                if (cur == UINT32_MAX) {
+                    break;
+                }
+                continue;
+            }
+        }
+        for (size_t c = 0; c < plan->ncols; c++) {
+            const yep_plan_col* pc = &plan->cols[c];
+            yep_result_col* col = &r->cols[c];
+            if (!pc->list) {
+                const yep_dnode* val = dom_apply_steps(dd, row, &pc->path, pc->path.n);
+                int present = 0;
+                if (val != NULL && val->kind == YEP_DOM_SCALAR && val->tag_id != YEPTRIS_TAG_NULL) {
+                    if (dom_node_usable(dd, pc, val)) {
+                        if (dom_store_scalar(dd, pc, col, row_i, 1, val)) {
+                            col->nulls[row_i] = 0;
+                            present = 1;
+                        }
+                    } else {
+                        present = -1;
+                    }
+                }
+                if (!present && present != -1 && pc->has_default) {
+                    if (col_apply_default(pc, col, row_i)) {
+                        col->nulls[row_i] = 0;
+                    }
+                }
+            } else {
+                const yep_dnode* pre = dom_apply_steps(dd, row, &pc->path, pc->path.first_iter);
+                size_t start = col->fill_pos;
+                col->seq_offs[row_i] = (uint32_t)start;
+                if (pre != NULL && pre->kind == YEP_DOM_SEQUENCE) {
+                    col->nulls[row_i] = 0;
+                    for (uint32_t cn = pre->first_child; cn != UINT32_MAX;) {
+                        const yep_dnode* ch = yep_dom_node(dd, cn);
+                        if (ch == NULL) {
+                            break;
+                        }
+                        dom_collect(dd, pc, col, 1, ch, pc->path.steps + pc->path.first_iter + 1,
+                                    pc->path.n - pc->path.first_iter - 1);
+                        cn = ch->next_sibling;
+                    }
+                }
+                col->seq_lens[row_i] = (uint32_t)(col->fill_pos - start);
+            }
+        }
+        row_i++;
+        if (single != NULL) {
             continue;
         }
-        dom_fill_row(dd, plan, row, row_i, r);
-        row_i++;
+        if (cur == UINT32_MAX) {
+            break;
+        }
     }
+    plan_result_finish_bytes(r);
     return r;
 }
 
 YEPTRIS_API void yeptris_plan_result_free(yeptris_plan_result* r) {
     if (r == NULL) {
         return;
+    }
+    for (size_t c = 0; c < r->ncols; c++) {
+        free(r->cols[c].bdata);
     }
     free(r->block);
     free(r);
@@ -922,4 +2179,26 @@ YEPTRIS_API const uint32_t* yeptris_plan_result_str_lens(const yeptris_plan_resu
         return NULL;
     }
     return r->cols[col].lens;
+}
+
+YEPTRIS_API const uint32_t* yeptris_plan_result_seq_offs(const yeptris_plan_result* r, size_t col) {
+    if (r == NULL || col >= r->ncols || !r->cols[col].list) {
+        return NULL;
+    }
+    return r->cols[col].seq_offs;
+}
+
+YEPTRIS_API const uint32_t* yeptris_plan_result_seq_lens(const yeptris_plan_result* r, size_t col) {
+    if (r == NULL || col >= r->ncols || !r->cols[col].list) {
+        return NULL;
+    }
+    return r->cols[col].seq_lens;
+}
+
+YEPTRIS_API const yeptris_plan_str* yeptris_plan_result_bytes(const yeptris_plan_result* r,
+                                                              size_t col) {
+    if (r == NULL || col >= r->ncols || r->cols[col].kind != YEP_PLAN_BYTES) {
+        return NULL;
+    }
+    return r->cols[col].bviews;
 }
