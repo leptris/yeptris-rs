@@ -22,6 +22,7 @@
 
 #include "common/error.h"
 #include "dom/dom.h"
+#include "emit/float/api.h"
 #include "parse/numbers.h"
 #include "parse/scalars.h"
 #include "query/query_in.h"
@@ -1652,9 +1653,12 @@ static void yq_json_str(yq_buf* b, const char* p, size_t n) {
             break;
         default:
             if (c < 0x20) {
-                char tmp[6];
-                snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
-                yq_buf_put(b, tmp, 6);
+                /* a full \u00XX word is six characters + NUL */
+                char tmp[8];
+                int wl = snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
+                if (wl > 0) {
+                    yq_buf_put(b, tmp, (size_t)wl);
+                }
             } else {
                 yq_buf_putc(b, (char)c);
             }
@@ -1686,6 +1690,16 @@ void yq_json_write(yeptris_jmes_result* r, uint32_t h, yq_buf* b) {
     }
     case YQV_FLOAT: {
         char tmp[YEPTRIS_D2S_JSON_MAX];
+        int nf = yep_d2s_nonfinite(v.f, tmp);
+        if (nf > 0) {
+            /* JSON has no infinity: the non-finite word rides quoted,
+             * the spelling the JSON emitter gives such a float (#937,
+             * #2006), so the result image stays strict JSON */
+            yq_buf_putc(b, '"');
+            yq_buf_put(b, tmp, (size_t)nf);
+            yq_buf_putc(b, '"');
+            return;
+        }
         int n = yeptris_d2s_json(v.f, tmp);
         if (n > 0) {
             yq_buf_put(b, tmp, (size_t)n);
