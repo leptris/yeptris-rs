@@ -67,6 +67,13 @@ extern "C" {
 yep_dom* yep_doc_dom(yeptris_document* doc);
 yeptris_node* yep_handle_new(yeptris_document* doc, uint32_t id);
 
+/* The lazy JSON tape's per-record escape bits (#1935 remainder 2,
+ * parse.c): the bitset yeptris_parse_json appends after the tape
+ * struct that yep_json_tape_route owns — valid only for that tape (a
+ * tape from any other constructor has none, and yep_emit_json_tape
+ * declines to the tree walk on a NULL bitset). */
+const uint8_t* yep_lazy_esc_bits(const yeptris_json_tape* t);
+
 /* Releases everything the document owns (dom, lazy tape, finish pool,
  * the transcoded copy) but keeps the handle and its mutex — the query
  * patch face's atomic swap-in (query/patch.c frees the caller's old

@@ -197,12 +197,15 @@ int json_typed_token(yep_writer* w, uint8_t tag, const char* p, uint32_t len, ch
 /* The flat-tape JSON write (tape_json.c, #1815): one linear pass over
  * an un-materialized document's records — the lazy route's tree is
  * never built. Byte-identical to the dnode walk over the DOM
- * dom_from_tape would build. Returns the byte count (the writer's
- * oom flag reports failure); *declined = 1 when the tape is not this
- * route's shape (a column-primary/legacy tape, a CONT record, a depth
- * past the stack) and the caller must materialize and take the dnode
- * walk. */
-size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, int* declined);
+ * dom_from_tape would build. `esc_bits` is the lazy tape's per-record
+ * escape bitset (yep_lazy_esc_bits, parse.c's appended region): a
+ * clear bit proves the record's STR span needs no escape. Returns the
+ * byte count (the writer's oom flag reports failure); *declined = 1
+ * when the tape is not this route's shape (a column-primary/legacy
+ * tape, a tape without the bitset, a CONT record, a depth past the
+ * stack) and the caller must materialize and take the dnode walk. */
+size_t yep_emit_json_tape(yep_emitter* em, const yeptris_json_tape* t, const uint8_t* esc_bits,
+                          int* declined);
 
 /* Compact single-line JSON (internal entries for the json-c compat
  * layer's to_json_string forms). pretty selects json-c's

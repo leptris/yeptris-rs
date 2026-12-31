@@ -847,6 +847,64 @@ int dom_tape_end(yep_dom* d, int is_map) {
     return 1;
 }
 
+/* The codec sinks' fused scalars (#1935 remainder 2): the same compose-
+ * whole law as the tape arms above, for a caller that carries the value
+ * bytes itself (a borrowed input span, or an arena copy) and sets the
+ * tag id explicitly. Declines untouched when the array, the depth or an
+ * arena grow refuses — the sink's generic dom_open_node + dom_place
+ * path then answers on exactly the state it had. */
+static inline int dom_raw_scalar_place(yep_dom* d, yep_sview sv, uint8_t style, uint8_t implicit,
+                                       uint8_t tag_id) {
+    const uint32_t id = d->ncount;
+    d->nodes[id] = dom_tape_node(sv, 0, style, implicit, 0, tag_id);
+    d->ncount = id + 1;
+    dom_tape_place(d, id);
+    return 1;
+}
+
+int dom_raw_scalar_span(yep_dom* d, const unsigned char* p, uint32_t n, int borrowed, uint8_t style,
+                        uint8_t implicit, uint8_t tag_id) {
+    if (!dom_tape_room(d, 1)) {
+        return 0;
+    }
+    yep_sview sv;
+    if (n == 0) {
+        sv.off = 0;
+        sv.len = 0;
+    } else if (borrowed) {
+        sv.off = (uint32_t)((const char*)p - d->input_base);
+        sv.len = n;
+    } else {
+        char* dst = yep_dom_str_tail(d, n);
+        if (dst == NULL) {
+            return 0; /* the arena refused: untouched, the caller reports it */
+        }
+        memcpy(dst, p, n);
+        sv = yep_dom_str_commit(d, n);
+    }
+    return dom_raw_scalar_place(d, sv, style, implicit, tag_id);
+}
+
+int dom_raw_scalar_text(yep_dom* d, const char* s, uint32_t n, uint8_t style, uint8_t implicit,
+                        uint8_t tag_id) {
+    if (!dom_tape_room(d, 1)) {
+        return 0;
+    }
+    yep_sview sv;
+    if (n == 0) {
+        sv.off = 0;
+        sv.len = 0;
+    } else {
+        char* dst = yep_dom_str_tail(d, n);
+        if (dst == NULL) {
+            return 0;
+        }
+        memcpy(dst, s, n);
+        sv = yep_dom_str_commit(d, n);
+    }
+    return dom_raw_scalar_place(d, sv, style, implicit, tag_id);
+}
+
 int dom_tape_open(yep_dom* d, const yep_view* key, const int memo) {
     if (!dom_tape_room(d, 2) || d->depth >= YEP_DOM_MAX_DEPTH) {
         return 0;
