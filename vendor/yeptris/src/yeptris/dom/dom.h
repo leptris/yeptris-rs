@@ -352,6 +352,22 @@ int dom_tape_alias(yep_dom* d, const yep_view* value, int borrowed, uint8_t tag_
                    uint8_t implicit, uint8_t flow, uint32_t anchor_id, const int memo); /* the
                                     ALIAS event (anchor_id = the TARGET's ordinal) */
 
+/* The codec sinks' fused scalars (#1935 remainder 2): the CBOR and
+ * MessagePack DOM sinks compose one node whole and place it under the
+ * stack top, under dom_open_node + dom_place's own laws (the template,
+ * the bitfields, the placement machine) without their call frames — the
+ * CBOR profile put dom_open_node + dom_place at ~40% of the medium
+ * decode. `span` borrows the input window (borrowed = 1) or copies into
+ * the arena; `text` copies the caller's bytes into the arena. Both
+ * answer 1 = built, or 0 = DECLINED having touched no state (no node
+ * room, depth 0 — the root — or a refused arena grow) so the caller
+ * runs the generic builder on exactly the state it had. No facts and no
+ * tag/anchor are recorded (the emitters derive them from the value). */
+int dom_raw_scalar_span(yep_dom* d, const unsigned char* p, uint32_t n, int borrowed, uint8_t style,
+                        uint8_t implicit, uint8_t tag_id);
+int dom_raw_scalar_text(yep_dom* d, const char* s, uint32_t n, uint8_t style, uint8_t implicit,
+                        uint8_t tag_id);
+
 /* Mutation-only facts (64-2a): the attached flag and node depth read
  * through lazily-grown side tables; parse-built nodes are unattached
  * with depth 0 until a mutation touches them. */

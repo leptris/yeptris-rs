@@ -813,10 +813,18 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
 
 YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
                                           yeptris_json_tape* t, int strict_nums, int clean_only,
-                                          int reuse_block, int* span_overflow) {
+                                          int reuse_block, int* span_overflow, uint8_t* esc_bits) {
     if (span_overflow != NULL) {
         *span_overflow = 0;
     }
+    /* esc_bits (#1935 remainder 2): an optional, zero-initialized
+     * ((len + 16) / 8 + 1)-byte table the caller owns; bit r is set for
+     * the STR record whose span carries a backslash (the escape arm —
+     * the SWAR arms close on the first unescaped quote and cannot carry
+     * one). The lazy JSON route hands its tape writer this fact so the
+     * serialize skips its per-string clean probe: the probe measured
+     * 1.34x on the medium write and 1.31x on the large. NULL for every
+     * other caller: nothing is written. */
     /* reuse_block: the caller owns the struct and zeroed it (the flow
      * recorder's scratch) — a prior walk's block may be reused through
      * the _srclen watermark. Consumer structs carry untrustworthy
@@ -1045,6 +1053,9 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
             }                                                                                      \
             if ((size_t)(cl_ - at_ - 1) >= YEP_REC_SPAN_MAX) {                                     \
                 goto loverflow;                                                                    \
+            }                                                                                      \
+            if (esc_bits != NULL && esc_ != 0 && count < len + 16) {                               \
+                esc_bits[count >> 3] |= (uint8_t)(1u << (count & 7));                              \
             }                                                                                      \
             recs[count] = ((uint64_t)((uint32_t)(at_ + 1)) << 32) |                                \
                           ((uint64_t)((uint32_t)(cl_ - at_ - 1)) << 8) | (uint64_t)(YEP_T_STR);    \
@@ -2268,7 +2279,7 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape_lenient(const char* source, si
          * this exact call already carried the route's verdicts as the
          * escape/C0 fallback, so acceptance is unchanged. */
         int overflow = 0;
-        int rc = yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0, &overflow);
+        int rc = yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0, &overflow, NULL);
         if (overflow) {
             /* a token at or past the record's 24-bit len field (16 MiB):
              * the record route refused it rather than mask it (#1819) —

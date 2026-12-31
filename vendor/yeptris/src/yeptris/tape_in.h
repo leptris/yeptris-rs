@@ -38,7 +38,7 @@ int yep_tape_long_simple_key(const yeptris_json_tape* t);
  * the flow classifier: the general kernel). */
 YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
                                           yeptris_json_tape* t, int strict_nums, int clean_only,
-                                          int reuse_block, int* span_overflow);
+                                          int reuse_block, int* span_overflow, uint8_t* esc_bits);
 
 /* parse.c (#378 slice 1): the YAML parse carrying the packed record
  * tape — the tree materializes on first access (yep_doc_dom). */

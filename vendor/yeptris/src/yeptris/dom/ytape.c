@@ -493,7 +493,8 @@ static int yt_flow_classify_record(yep_ytape* t, const char* p, size_t open, siz
                 /* span_overflow is not read here: a refusal (incl. a
                  * >= 16 MiB token the record cannot carry, #1819) is
                  * "the general kernel" like any other */
-                if (yep_tape_walk_lenient_fused(p, len, open, s, 1, 0, 1, NULL) == YEPTRIS_OK) {
+                if (yep_tape_walk_lenient_fused(p, len, open, s, 1, 0, 1, NULL, NULL) ==
+                    YEPTRIS_OK) {
                     if (s->_srclen < len + 2) {
                         s->_srclen = len + 2; /* the reuse watermark */
                     }

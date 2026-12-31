@@ -152,6 +152,16 @@ static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t l
     return (YeptrisDocument)doc;
 }
 
+/* The lazy JSON tape's per-record escape bits (#1935 remainder 2): the
+ * bitset yeptris_parse_json appends after the tape struct. Valid ONLY
+ * for the tape that constructor owns (yep_json_tape_route's); bit r is
+ * set when record r's STR span carries a backslash (the walk's escape
+ * arm — the SWAR arms close on the first unescaped quote), so a clear
+ * bit proves the span needs no escape and the write skips its probe. */
+const uint8_t* yep_lazy_esc_bits(const yeptris_json_tape* t) {
+    return (const uint8_t*)(t + 1);
+}
+
 YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, YeptrisStatus* status) {
     YeptrisStatus st = YEPTRIS_OK;
     if (buf == NULL && len != 0) {
@@ -186,15 +196,24 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
         }
         if (off < len && (buf[off] == '[' || buf[off] == '{')) {
             const yep_allocator* sys = yep_system_allocator();
-            yeptris_json_tape* t = yep_alloc(sys, sizeof(*t));
+            /* the tape carries its per-record escape bits appended
+             * (#1935 remainder 2): yep_lazy_esc_bits derives them from
+             * the struct pointer, and the walk sets a bit for each STR
+             * record whose span holds a backslash so the serialize skips
+             * its per-string clean probe. ((len + 16) / 8 + 1) bytes,
+             * zeroed: the record count is bounded by len + 2. */
+            const size_t esc_bytes = (len + 16u) / 8u + 1u;
+            yeptris_json_tape* t = yep_alloc(sys, sizeof(*t) + esc_bytes);
             if (t == NULL) {
                 st = YEPTRIS_ERROR_MEMORY;
                 goto jfail;
             }
+            memset((uint8_t*)(t + 1), 0, esc_bytes);
             /* span_overflow is not read here: ANY refusal falls to the
              * strict sequence below, whose eager DOM build carries the
              * 32-bit span a >= 16 MiB token needs (#1819) */
-            if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL) == YEPTRIS_OK &&
+            if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1)) ==
+                    YEPTRIS_OK &&
                 !yep_tape_long_simple_key(t)) {
                 /* strict_nums=1: the arms validated the numbers at
                  * record time — the settle pass is gone (the profile's

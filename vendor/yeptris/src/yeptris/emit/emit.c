@@ -529,7 +529,8 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
  * (#1815: an un-materialized lazy document — est_len is then the tape's
  * source length); NULL runs the dnode walk. */
 static char* yep_json_run_growable(yep_emitter* em, size_t* len, size_t est_len,
-                                   const yeptris_json_tape* tape, int* declined) {
+                                   const yeptris_json_tape* tape, const uint8_t* esc_bits,
+                                   int* declined) {
     *declined = 0;
     /* raw malloc ON PURPOSE (#904 item 3): the buffer is RETURNED —
      * the host's free() owns it (emit.h), system allocator only */
@@ -549,7 +550,7 @@ static char* yep_json_run_growable(yep_emitter* em, size_t* len, size_t est_len,
     em->w.grow = 1;
     size_t wrote;
     if (tape != NULL) {
-        wrote = yep_emit_json_tape(em, tape, declined);
+        wrote = yep_emit_json_tape(em, tape, esc_bits, declined);
         em->w.grow = 0;
         if (*declined) {
             /* not this route's tape shape: the bytes so far are this
@@ -653,7 +654,7 @@ static int yep_json_tape_route(yeptris_document* doc, yep_emitter* em, size_t* l
     if (doc->dom == NULL && doc->lazy_tape != NULL && doc->lazy_kind == 0) {
         const yeptris_json_tape* t = (const yeptris_json_tape*)doc->lazy_tape;
         int declined = 0;
-        *out = yep_json_run_growable(em, len, t->_srclen, t, &declined);
+        *out = yep_json_run_growable(em, len, t->_srclen, t, yep_lazy_esc_bits(t), &declined);
         answered = !declined;
     }
     yep_mutex_unlock(&doc->lazy_mu);
@@ -678,7 +679,7 @@ static char* yep_serialize_json_lane(yeptris_document* doc, size_t* len, int com
     }
     yep_json_emitter_bind(&em, doc->dom);
     int declined = 0;
-    return yep_json_run_growable(&em, len, doc->dom->input_len, NULL, &declined);
+    return yep_json_run_growable(&em, len, doc->dom->input_len, NULL, NULL, &declined);
 }
 
 YEPTRIS_API char* yeptris_serialize_json(YeptrisDocument handle, size_t* len) {

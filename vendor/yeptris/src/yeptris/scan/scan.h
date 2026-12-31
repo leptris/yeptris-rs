@@ -258,53 +258,6 @@ int yep_scan_sq_flat(const char* p, uint32_t len);
  * where its vector loop wins. */
 int yep_span_has(const char* p, uint32_t len, char c);
 
-/* The same fact's inlined shape for a caller that knows its window
- * (#1935 remainder): two masked SWAR words answer a span up to 16 bytes
- * with no call — the flat-tape JSON write probes every string it spells,
- * and the extern's frame plus its tail loop were a quarter of that lane.
- * BRANCHLESS inside the window on purpose: the first shape of this probe
- * branched on `len < 8`, `len <= 8`, `len < 16` — three data-dependent
- * branches per string on a corpus whose string lengths run 4..20, and the
- * mispredicts cost more than the tests (1.12x with them, 1.20x without:
- * the lanes are selects now, not branches). `end` bounds the loads exactly
- * as yep_scan_json_clean_bounded's does: a word may be read only while it
- * sits inside [p, end) — a read past the span is legal inside the
- * document's own input window, never past it. Verdict-identical to the
- * extern (test_line_shape's differential pins it against yep_span_has over
- * random buffers, lengths and window ends); a longer span, or a window
- * shorter than two words, rides the extern. */
-#if defined(__GNUC__) || defined(__clang__)
-#define YEP_SPAN_SHORT_INLINE __attribute__((always_inline)) inline
-#else
-#define YEP_SPAN_SHORT_INLINE inline
-#endif
-
-static YEP_SPAN_SHORT_INLINE int yep_span_has_short(const char* p, uint32_t len, char c,
-                                                    const char* end) {
-    if (len == 0) {
-        return 0;
-    }
-    if (len > 16u || (size_t)(end - p) < 16u) {
-        return yep_span_has(p, len, c); /* the extern's own loop / memchr */
-    }
-    const uint64_t cc = (uint64_t)(unsigned char)c * 0x0101010101010101ull;
-    uint64_t w0;
-    uint64_t w1;
-    memcpy(&w0, p, 8);
-    memcpy(&w1, p + 8, 8);
-    /* the valid lanes: the first word covers min(len, 8) bytes, the second
-     * the rest (none when len <= 8). 0x8080.. >> (64 - 8n) IS the high bit
-     * of the first n bytes for n in 0..8 — a shift, never a branch. */
-    uint32_t n0 = len < 8u ? len : 8u;
-    uint32_t n1 = len > 8u ? len - 8u : 0u;
-    uint64_t m0 = 0x8080808080808080ull >> (64u - 8u * n0);
-    uint64_t m1 = (n1 != 0u) ? (0x8080808080808080ull >> (64u - 8u * n1)) : 0u;
-    uint64_t x0 = w0 ^ cc;
-    uint64_t x1 = w1 ^ cc;
-    return ((((x0 - 0x0101010101010101ull) & ~x0) & m0) |
-            (((x1 - 0x0101010101010101ull) & ~x1) & m1)) != 0;
-}
-
 /* Tag-shorthand suffix byte: libyaml's URI set (";/?:@&=+$,_.!~*'()%"
  * plus alphanumerics; flow indicators and ',' terminate instead).
  * Stray non-set bytes stay visible as the props follower, which

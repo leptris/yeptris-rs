@@ -68,9 +68,83 @@ typedef struct {
     size_t icap;
     uint32_t ilen;
     const yep_cbor_sink* s;
+    int dom; /* 1: s is the DOM sink — the calls take the direct arms */
     yep_cframe frame[YEP_DOM_MAX_DEPTH];
     int depth;
 } yep_cdec;
+
+/* The DOM sink's constructors (defined below): the public decode's own
+ * builder. When it drives the grammar (yep_cbor_decode_dom_sink sets
+ * `dom`), the sink seam below calls these directly — the vtable's
+ * indirect call plus the str/bytes wrappers were a tenth of the medium
+ * decode once the node build itself was fused. Every other sink (the
+ * SAX face, the native ext) takes the vtable path unchanged. */
+static int dom_sink_text(void* dp, const char* s, uint32_t n, uint8_t tag_id, int is_key,
+                         const char* tag, uint32_t tag_len);
+static int dom_sink_span(void* dp, const unsigned char* p, uint32_t n, int borrowed, int is_key,
+                         const char* tag, uint32_t tag_len);
+static int dom_sink_int(void* dp, int negative, uint64_t mag, int is_key, const char* tag,
+                        uint32_t tag_len);
+static int dom_sink_float(void* dp, double dv, int is_key, const char* tag, uint32_t tag_len);
+static int dom_sink_open(void* dp, int is_map, uint64_t cap, const char* tag, uint32_t tag_len);
+static int dom_sink_close(void* dp, int is_map);
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CBOR_SINK_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define CBOR_SINK_INLINE __forceinline
+#else
+#define CBOR_SINK_INLINE inline
+#endif
+
+static CBOR_SINK_INLINE int cbor_sink_text(yep_cdec* c, const char* s, uint32_t n, uint8_t tag_id,
+                                           int is_key, const char* tag, uint32_t tag_len) {
+    if (c->dom) {
+        return dom_sink_text(c->s->ctx, s, n, tag_id, is_key, tag, tag_len);
+    }
+    return c->s->text(c->s->ctx, s, n, tag_id, is_key, tag, tag_len);
+}
+
+static CBOR_SINK_INLINE int cbor_sink_span(yep_cdec* c, const unsigned char* p, uint32_t n,
+                                           int is_bytes, int borrowed, int is_key, const char* tag,
+                                           uint32_t tag_len) {
+    if (c->dom) {
+        return dom_sink_span(c->s->ctx, p, n, borrowed, is_key, tag, tag_len);
+    }
+    return is_bytes ? c->s->bytes_val(c->s->ctx, p, n, borrowed, is_key, tag, tag_len)
+                    : c->s->str_val(c->s->ctx, p, n, borrowed, is_key, tag, tag_len);
+}
+
+static CBOR_SINK_INLINE int cbor_sink_int(yep_cdec* c, int negative, uint64_t mag, int is_key,
+                                          const char* tag, uint32_t tag_len) {
+    if (c->dom) {
+        return dom_sink_int(c->s->ctx, negative, mag, is_key, tag, tag_len);
+    }
+    return c->s->int_val(c->s->ctx, negative, mag, is_key, tag, tag_len);
+}
+
+static CBOR_SINK_INLINE int cbor_sink_float(yep_cdec* c, double dv, int is_key, const char* tag,
+                                            uint32_t tag_len) {
+    if (c->dom) {
+        return dom_sink_float(c->s->ctx, dv, is_key, tag, tag_len);
+    }
+    return c->s->float_val(c->s->ctx, dv, is_key, tag, tag_len);
+}
+
+static CBOR_SINK_INLINE int cbor_sink_open(yep_cdec* c, int is_map, uint64_t cap, const char* tag,
+                                           uint32_t tag_len) {
+    if (c->dom) {
+        return dom_sink_open(c->s->ctx, is_map, cap, tag, tag_len);
+    }
+    return c->s->open(c->s->ctx, is_map, cap, tag, tag_len);
+}
+
+static CBOR_SINK_INLINE int cbor_sink_close(yep_cdec* c, int is_map) {
+    if (c->dom) {
+        return dom_sink_close(c->s->ctx, is_map);
+    }
+    return c->s->close(c->s->ctx, is_map);
+}
 
 static void cbor_fail(yep_cdec* c, yep_err_code code, const char* msg) {
     yep_error_set(yep_error_tls(), code, 0, 0, c->i, "%s at byte %zu", msg, c->i);
@@ -96,6 +170,17 @@ static void cbor_fail(yep_cdec* c, yep_err_code code, const char* msg) {
 #define CBOR_ARG_INLINE __attribute__((always_inline)) inline
 #else
 #define CBOR_ARG_INLINE /* plain static: MSVC has no always_inline */
+#endif
+
+/* Forced inline into the run loop (#1935 remainder 2): the loop keeps
+ * its own cursor/stack in registers; as an out-of-line call every item
+ * reloaded the decoder state through the struct. */
+#if defined(__GNUC__) || defined(__clang__)
+#define CBOR_ITEM_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define CBOR_ITEM_INLINE __forceinline
+#else
+#define CBOR_ITEM_INLINE inline
 #endif
 
 static CBOR_ARG_INLINE int cbor_arg(yep_cdec* c, uint8_t ai, uint64_t* val) {
@@ -219,7 +304,7 @@ static uint32_t cbor_text_node(yep_cdec* c, const char* text, uint32_t n, uint8_
                                int is_key) {
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    if (!c->s->text(c->s->ctx, text, n, tag_id, is_key, tag, tag_len)) {
+    if (!cbor_sink_text(c, text, n, tag_id, is_key, tag, tag_len)) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return UINT32_MAX;
     }
@@ -231,8 +316,7 @@ static uint32_t cbor_span_node(yep_cdec* c, const unsigned char* p, uint32_t n, 
                                int is_key) {
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    int ok = (mt == 2) ? c->s->bytes_val(c->s->ctx, p, n, 1, is_key, tag, tag_len)
-                       : c->s->str_val(c->s->ctx, p, n, 1, is_key, tag, tag_len);
+    int ok = cbor_sink_span(c, p, n, mt == 2, 1, is_key, tag, tag_len);
     if (!ok) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return UINT32_MAX;
@@ -249,7 +333,7 @@ static int cbor_open(yep_cdec* c, int is_map, uint64_t cap) {
     }
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    if (!c->s->open(c->s->ctx, is_map, cap, tag, tag_len)) {
+    if (!cbor_sink_open(c, is_map, cap, tag, tag_len)) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return 0;
     }
@@ -327,8 +411,7 @@ static int cbor_indef_string(yep_cdec* c, int is_text) {
     /* one value over the accumulated span */
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    int ok =
-        (is_text ? c->s->str_val : c->s->bytes_val)(c->s->ctx, c->ibuf, total, 0, 0, tag, tag_len);
+    int ok = cbor_sink_span(c, c->ibuf, total, !is_text, 0, 0, tag, tag_len);
     if (!ok) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return 0;
@@ -340,7 +423,7 @@ static int cbor_indef_string(yep_cdec* c, int is_text) {
 static int cbor_int_node(yep_cdec* c, int negative, uint64_t mag, int is_key) {
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    if (!c->s->int_val(c->s->ctx, negative, mag, is_key, tag, tag_len)) {
+    if (!cbor_sink_int(c, negative, mag, is_key, tag, tag_len)) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return 0;
     }
@@ -350,7 +433,7 @@ static int cbor_int_node(yep_cdec* c, int negative, uint64_t mag, int is_key) {
 static int cbor_float_node(yep_cdec* c, double dv, int is_key) {
     uint32_t tag_len;
     const char* tag = cbor_take_tag(c, &tag_len);
-    if (!c->s->float_val(c->s->ctx, dv, is_key, tag, tag_len)) {
+    if (!cbor_sink_float(c, dv, is_key, tag, tag_len)) {
         c->status = YEPTRIS_ERROR_MEMORY;
         return 0;
     }
@@ -417,7 +500,7 @@ static int cbor_key_diag(yep_cdec* c, uint8_t mt, uint64_t val, double dv) {
 /* Decodes ONE data item (scalar: creates+places the node; container:
  * opens+pushes a frame; tag: notes the chain and reports "again").
  * Returns 1 item consumed/started, 0 failure, 2 = tag (no slot). */
-static int cbor_item(yep_cdec* c) {
+static CBOR_ITEM_INLINE int cbor_item(yep_cdec* c) {
     if (c->i >= c->len) {
         CBOR_REJECT("truncated head");
     }
@@ -671,6 +754,13 @@ static int dom_sink_text(void* dp, const char* s, uint32_t n, uint8_t tag_id, in
                          const char* tag, uint32_t tag_len) {
     yep_dom* d = dp;
     (void)is_key;
+    /* the fused arm first (#1935 remainder 2): a node composed whole,
+     * placed through the placement machine in one round, when the state
+     * is the plain one (no tag chain, room in hand) — a decline touched
+     * nothing and the generic path below owns it */
+    if (tag == NULL && dom_raw_scalar_text(d, s, n, YEP_STYLE_PLAIN, 1, tag_id)) {
+        return 1;
+    }
     yep_view tag_v;
     const yep_view* tagp = NULL;
     if (tag != NULL) {
@@ -703,7 +793,12 @@ static int dom_sink_span(void* dp, const unsigned char* p, uint32_t n, int borro
                          const char* tag, uint32_t tag_len) {
     yep_dom* d = dp;
     (void)is_key;
-    (void)borrowed; /* 0 rides the scratch buffer: still copied to the arena */
+    /* the fused arm (#1935 remainder 2): the definite-string shape — an
+     * untagged borrowed span (or an empty one) composes the node and
+     * places it directly; the general path below owns the rest */
+    if (tag == NULL && dom_raw_scalar_span(d, p, n, borrowed, YEP_STYLE_DOUBLE_QUOTED, 0, 0)) {
+        return 1;
+    }
     yep_view tag_v;
     const yep_view* tagp = NULL;
     if (tag != NULL) {
@@ -749,6 +844,12 @@ static int dom_sink_bytes(void* dp, const unsigned char* p, uint32_t n, int borr
 static int dom_sink_open(void* dp, int is_map, uint64_t cap, const char* tag, uint32_t tag_len) {
     yep_dom* d = dp;
     (void)cap;
+    /* the fused arm (#1935 remainder 2): the plain untagged collection
+     * (style/implicit 0, flow 1 — what dom_open_node is called with
+     * here) rides the tape replay's own start arm */
+    if (tag == NULL && dom_tape_start(d, is_map ? YEP_DOM_MAPPING : YEP_DOM_SEQUENCE, 0, 0, 1, 0)) {
+        return 1;
+    }
     yep_view tag_v;
     const yep_view* tagp = NULL;
     if (tag != NULL) {
@@ -784,11 +885,24 @@ static int dom_sink_close(void* dp, int is_map) {
 
 static int dom_sink_int(void* dp, int negative, uint64_t mag, int is_key, const char* tag,
                         uint32_t tag_len) {
-    /* the int path formats straight into the arena (the #742
-     * profile's 26% lane): no stack buffer, no second copy through
-     * the text sink — tail, format in place, commit */
+    /* the int path formats on the stack and enters the arena through
+     * the fused arm (#1935 remainder 2; the #742 profile's 26% lane
+     * moved its format straight to the arena tail before the DOM build
+     * itself was fused — the 21-byte copy here is far under the call
+     * frames the compose-whole arm removes) */
     (void)is_key;
     yep_dom* d = dp;
+    if (tag == NULL) {
+        char buf[21]; /* '-' plus twenty digits */
+        uint32_t n = 0;
+        if (negative) {
+            buf[n++] = '-';
+        }
+        n += cbor_u64dec(mag, buf + n);
+        if (dom_raw_scalar_text(d, buf, n, YEP_STYLE_PLAIN, 1, YEPTRIS_TAG_INT)) {
+            return 1;
+        }
+    }
     yep_view tag_v;
     const yep_view* tagp = NULL;
     if (tag != NULL) {
@@ -845,8 +959,8 @@ static const yep_cbor_sink yep_cbor_dom_sink_impl = {
     dom_sink_str, dom_sink_bytes, dom_sink_open, dom_sink_close,
 };
 
-int yep_cbor_decode_gen(const unsigned char* p, size_t len, int strict, size_t* consumed,
-                        const yep_cbor_sink* sink) {
+static int cbor_decode_run(const unsigned char* p, size_t len, int strict, size_t* consumed,
+                           const yep_cbor_sink* sink, int dom) {
     yep_cdec c;
     /* field init, not memset: the struct carries the 1000-deep frame
      * stack (~24 KB) and the decode profile shows small payloads pay
@@ -865,6 +979,7 @@ int yep_cbor_decode_gen(const unsigned char* p, size_t len, int strict, size_t* 
     c.icap = 0;
     c.ilen = 0;
     c.s = sink;
+    c.dom = dom;
     c.depth = 0;
     int done_top = 0; /* the ONE top-level item is done (tags never count) */
     int rc;
@@ -895,7 +1010,7 @@ int yep_cbor_decode_gen(const unsigned char* p, size_t len, int strict, size_t* 
         }
         yep_cframe* fr = &c.frame[c.depth - 1];
         if (fr->rem == 0) { /* definite container complete */
-            if (!c.s->close(c.s->ctx, fr->is_map)) {
+            if (!cbor_sink_close(&c, fr->is_map)) {
                 rc = YEPTRIS_ERROR_MEMORY;
                 goto done;
             }
@@ -911,7 +1026,7 @@ int yep_cbor_decode_gen(const unsigned char* p, size_t len, int strict, size_t* 
                     goto done;
                 }
                 c.i++;
-                if (!c.s->close(c.s->ctx, fr->is_map)) {
+                if (!cbor_sink_close(&c, fr->is_map)) {
                     rc = YEPTRIS_ERROR_MEMORY;
                     goto done;
                 }
@@ -939,11 +1054,16 @@ done:
     return rc;
 }
 
+int yep_cbor_decode_gen(const unsigned char* p, size_t len, int strict, size_t* consumed,
+                        const yep_cbor_sink* sink) {
+    return cbor_decode_run(p, len, strict, consumed, sink, 0);
+}
+
 int yep_cbor_decode_dom_sink(void* dp, const unsigned char* p, size_t len, int strict,
                              size_t* consumed) {
     yep_cbor_sink s = yep_cbor_dom_sink_impl;
     s.ctx = dp;
-    return yep_cbor_decode_gen(p, len, strict, consumed, &s);
+    return cbor_decode_run(p, len, strict, consumed, &s, 1);
 }
 
 int yep_cbor_decode_dom(yep_dom* d, const unsigned char* p, size_t len, int strict,
