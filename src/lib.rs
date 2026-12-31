@@ -53,6 +53,13 @@ pub mod event;
 /// validate.h's compile-once/validate-many handle.
 pub mod schema;
 
+// The TOML 1.0.0 face (toml.h, engine #1950 parse and #1997 emit) and
+// the JMESPath query face (jmespath.h, engine #1945): the module docs
+// live in src/toml.rs and src/jmespath.rs (an outer doc here would
+// move their link-resolution scope to the crate root).
+pub mod jmespath;
+pub mod toml;
+
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -84,6 +91,21 @@ pub enum ErrorKind {
     Unsupported,
     Internal,
     Schema,
+    /// A JMESPath expression failed to compile: a lexical or syntax
+    /// error (jmespath.h's `YEPTRIS_ERROR_JMESPATH_SYNTAX`).
+    JmespathSyntax,
+    /// A JMESPath function name outside the built-in table
+    /// (`YEPTRIS_ERROR_JMESPATH_UNKNOWN_FUNCTION`).
+    JmespathUnknownFunction,
+    /// A wrong argument count for a JMESPath built-in
+    /// (`YEPTRIS_ERROR_JMESPATH_ARITY`).
+    JmespathArity,
+    /// A JMESPath function argument's type disagrees with its signature
+    /// (`YEPTRIS_ERROR_JMESPATH_TYPE`).
+    JmespathType,
+    /// A semantically invalid JMESPath value — a slice step of zero
+    /// (`YEPTRIS_ERROR_JMESPATH_VALUE`).
+    JmespathValue,
     /// The document has no representation in the target format. The
     /// serialize calls return NULL with no status to convert (the
     /// json.h contract: NULL document / allocation failure / zero
@@ -100,15 +122,41 @@ pub enum ErrorKind {
 /// LAST on the thread. Every conversion from a status therefore
 /// snapshots the message here; binding-side constructions carry no
 /// message and Display falls back to the kind's name.
+///
+/// Engine failures also snapshot the raw status code and the 1-based
+/// position the engine reported ([`Error::status`], [`Error::line`],
+/// [`Error::col`]); a binding-side construction (a host argument
+/// check) carries `0` for all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     kind: ErrorKind,
     message: Option<String>,
+    status: i32,
+    line: u32,
+    col: u32,
 }
 
 impl Error {
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// The raw engine status code (`YeptrisStatus`) the failure came
+    /// from; `0` when the error is a binding-side construction.
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+
+    /// The 1-based line the engine reported; `0` when none (or a
+    /// binding-side construction). Compile diagnostics of the JMESPath
+    /// face report line 1 with the expression's byte column.
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+
+    /// The 1-based column the engine reported; `0` when none.
+    pub fn col(&self) -> u32 {
+        self.col
     }
 
     /// The serialize-NULL verdict: the engine's serialize returns NULL
@@ -120,6 +168,23 @@ impl Error {
         Error {
             kind: ErrorKind::NotRepresentable,
             message: Some(format!("document is not representable as {}", what)),
+            status: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+
+    /// The face-absent verdict: the linked libyeptris predates the
+    /// format or query face (toml.h / jmespath.h; engine 0.6.126+).
+    /// Not a parse failure — the loaded engine carries no such entry
+    /// point.
+    pub(crate) fn face_unavailable(what: &str) -> Error {
+        Error {
+            kind: ErrorKind::Unsupported,
+            message: Some(format!("libyeptris has no {} support", what)),
+            status: 0,
+            line: 0,
+            col: 0,
         }
     }
 
@@ -136,10 +201,13 @@ impl Error {
         let mut line: u32 = 0;
         let mut col: u32 = 0;
         let text = ffi::last_error(&mut line, &mut col).map(|text| {
-            if line != 0 {
-                format!("{} (line {}, column {})", text, line, col)
-            } else {
+            // The TOML face's message already spells the position
+            // ("… at line 2, column 5", toml.h); append the crate's
+            // suffix only when the engine text does not carry it.
+            if line == 0 || text.contains(&format!("line {}, column {}", line, col)) {
                 text
+            } else {
+                format!("{} (line {}, column {})", text, line, col)
             }
         });
         let kind = match status {
@@ -152,11 +220,19 @@ impl Error {
             ffi::YEPTRIS_ERROR_UNSUPPORTED => ErrorKind::Unsupported,
             ffi::YEPTRIS_ERROR_INTERNAL => ErrorKind::Internal,
             ffi::YEPTRIS_ERROR_SCHEMA => ErrorKind::Schema,
+            ffi::YEPTRIS_ERROR_JMESPATH_SYNTAX => ErrorKind::JmespathSyntax,
+            ffi::YEPTRIS_ERROR_JMESPATH_UNKNOWN_FUNCTION => ErrorKind::JmespathUnknownFunction,
+            ffi::YEPTRIS_ERROR_JMESPATH_ARITY => ErrorKind::JmespathArity,
+            ffi::YEPTRIS_ERROR_JMESPATH_TYPE => ErrorKind::JmespathType,
+            ffi::YEPTRIS_ERROR_JMESPATH_VALUE => ErrorKind::JmespathValue,
             other => ErrorKind::Unknown(other),
         };
         Error {
             kind,
             message: text,
+            status,
+            line,
+            col,
         }
     }
 }
@@ -177,6 +253,9 @@ impl From<ErrorKind> for Error {
         Error {
             kind,
             message: None,
+            status: 0,
+            line: 0,
+            col: 0,
         }
     }
 }
@@ -416,6 +495,14 @@ impl<'doc> Node<'doc> {
     /// The node's tag, when one was present.
     pub fn tag(&self) -> Option<&'doc [u8]> {
         ffi::node_tag(self.raw)
+    }
+
+    /// The resolved implicit tag (resolve.h's `yeptris_node_tag_id`) —
+    /// the engine's typing SSOT for the node (the same [`event::TagId`]
+    /// the recorder's records carry). Crate-internal: the TOML face's
+    /// materializer reads it to type scalars without re-scanning text.
+    pub(crate) fn tag_id(&self) -> event::TagId {
+        event::TagId::from_raw(ffi::node_tag_id(self.raw))
     }
 
     /// The node's anchor, when one was present.
