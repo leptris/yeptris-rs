@@ -183,10 +183,13 @@ impl Hasher for FxHasher {
     fn finish(&self) -> u64 {
         self.hash
     }
+    // chunks_exact + remainder: the same little-endian 8-byte words
+    // and zero-padded tail as `as_chunks::<8>()`, which is only
+    // stable from Rust 1.88 (the crate builds on 1.86) — keep
+    // chunks_exact and silence the newer clippy lint rather than raise
+    // the MSRV
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn write(&mut self, bytes: &[u8]) {
-        // chunks_exact + remainder: the same little-endian 8-byte words
-        // and zero-padded tail as `as_chunks::<8>()`, which is only
-        // stable from Rust 1.88 (the crate builds on 1.86)
         let mut chunks = bytes.chunks_exact(8);
         for c in &mut chunks {
             self.add(u64::from_le_bytes(

@@ -59,7 +59,7 @@ fn frames_scanner_accurately() {
     let pairs: Vec<_> = each_document("\"line one\n---\nline two\"\n".as_bytes()).collect();
     assert_eq!(pairs.len(), 2);
     assert!(pairs[0].is_err());
-    assert_eq!(pairs[1].as_ref().map(|v| v), Ok(&s("line two\"")));
+    assert_eq!(pairs[1].as_ref(), Ok(&s("line two\"")));
 }
 
 #[test]
