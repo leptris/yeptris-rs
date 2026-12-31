@@ -16,14 +16,14 @@
 //!
 //! # Safety fence (yeptris-rs#229)
 //!
-//! `unsafe` lives in exactly one place — the `src/ffi/` module (the
-//! audited engine boundary; its private `wasm_alloc` child is the Rust
-//! side of the same boundary). The crate root denies it everywhere
-//! else. Rust's `forbid` level cannot be lifted inside the crate
-//! (E0453), so the root carries `deny` and `tests/forbid_unsafe.rs`
-//! pins the fence by scanning the sources: the two together are the
-//! single-crate form of `#![forbid(unsafe_code)]` outside the boundary
-//! module.
+//! `unsafe` lives in exactly one place — the `src/ffi.rs` module (the
+//! audited engine boundary; its private `wasm_alloc` child
+//! `src/ffi/wasm_alloc.rs` is the Rust side of the same boundary). The
+//! crate root denies it everywhere else. Rust's `forbid` level cannot be
+//! lifted inside the crate (E0453), so the root carries `deny` and
+//! `tests/forbid_unsafe.rs` pins the fence by scanning the sources: the
+//! two together are the single-crate form of `#![forbid(unsafe_code)]`
+//! outside the boundary module.
 
 #![deny(unsafe_code)]
 

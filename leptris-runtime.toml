@@ -1,0 +1,20 @@
+# leptris-runtime.toml — the runtime SSOT for yeptris-rs.
+# The contract: leptris/.github docs/runtime-native-release.md.
+#
+# Every matrix, engine ref, toolchain and version check the shared
+# Rust workflows run is derived from this file through the plan job; no
+# workflow inlines one. The engine is checked out at v<engine_version>;
+# package_version must equal Cargo.toml [package].version; the vendored
+# snapshot pin vendor/yeptris/ENGINE_REF must equal engine_version.
+
+engine_repo = "leptris/yeptris"
+engine_version = "0.6.126"
+package_version = "0.6.126"
+runtime = "rust"
+
+[rust]
+toolchain = "1.98.0"
+msrv = "1.86"
+vendored_default = true
+os = ["ubuntu-latest", "macos-latest", "windows-latest"]
+lib_path_env = "YEPTRIS_LIB_PATH"

@@ -1,12 +1,12 @@
-//! The safety fence gate (yeptris-rs#229): `unsafe` lives only under
-//! `src/ffi/`, the one audited boundary module (and its private
-//! `wasm_alloc` child — the Rust side of the same boundary).
+//! The safety fence gate (yeptris-rs#229): `unsafe` lives only in the
+//! `src/ffi.rs` boundary module (and its private `wasm_alloc` child
+//! under `src/ffi/` — the Rust side of the same boundary).
 //!
 //! Rust's `forbid` lint level cannot be lifted inside the crate (a
 //! child module's `allow` is E0453 — "allow(unsafe_code) incompatible
 //! with previous forbid"), so the crate root carries `#![deny(unsafe_code)]`
 //! and this scan adds the non-overridable half: no `unsafe` token, no
-//! `allow(unsafe_code)`, anywhere outside `src/ffi/`.
+//! `allow(unsafe_code)`, anywhere outside `src/ffi.rs` / `src/ffi/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,8 +91,8 @@ fn unsafe_lives_only_in_the_ffi_boundary_module() {
     let mut files = Vec::new();
     rs_files(&src, &mut files);
     assert!(
-        files.iter().any(|p| p.ends_with("src/ffi/mod.rs")),
-        "the one boundary module src/ffi/mod.rs must exist"
+        files.iter().any(|p| p.ends_with("src/ffi.rs")),
+        "the one boundary module src/ffi.rs must exist"
     );
     assert!(
         files.iter().any(|p| p.ends_with("src/ffi/wasm_alloc.rs")),
@@ -105,7 +105,7 @@ fn unsafe_lives_only_in_the_ffi_boundary_module() {
             .expect("under the crate root")
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.starts_with("src/ffi/") {
+        if rel == "src/ffi.rs" || rel.starts_with("src/ffi/") {
             continue;
         }
         let text = fs::read_to_string(path).expect("utf-8 source");
@@ -120,7 +120,7 @@ fn unsafe_lives_only_in_the_ffi_boundary_module() {
     }
     assert!(
         offenders.is_empty(),
-        "unsafe must stay inside src/ffi/: {offenders:#?}"
+        "unsafe must stay inside src/ffi.rs / src/ffi/: {offenders:#?}"
     );
 }
 
@@ -134,7 +134,7 @@ fn the_fence_is_declared_where_it_says() {
     );
     // the boundary module is the ONE place the lint is relaxed, and it
     // does carry the unsafe it guards
-    let ffi = fs::read_to_string(root.join("src/ffi/mod.rs")).expect("ffi/mod.rs");
+    let ffi = fs::read_to_string(root.join("src/ffi.rs")).expect("ffi.rs");
     assert!(ffi.contains("#![allow(unsafe_code)]"));
     assert!(ffi.contains("unsafe {"));
     // the wasm half is a child of the boundary, not a sibling module

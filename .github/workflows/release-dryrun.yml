@@ -1,0 +1,36 @@
+# release-dryrun — the yeptris-rs rehearsal lane and release-PR gate
+# (leptris/.github docs/runtime-native-release.md §5.4).
+#
+# Calls the shared rust-crate-release workflow with publish: false: the
+# plan job reads leptris-runtime.toml, asserts the SSOT / Cargo.toml /
+# vendored-pin agreement and runs the patch-only guard against the
+# crates.io sparse index. No PR, no publish, no tag, no release.
+
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - 'leptris-runtime.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'release-plz.toml'
+      - 'vendor/**'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/rust-crate-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

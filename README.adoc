@@ -34,7 +34,8 @@ assert_eq!(root.get("langs").unwrap().items().count(), 2);
 
 The C library is resolved at link time: set `YEPTRIS_LIB_PATH` (see
 `build.rs`) or install libyeptris on the library path. CI builds the engine
-from source and exports the variable.
+from the release pinned in `leptris-runtime.toml` with
+`scripts/build_engine.sh` and exports the variable.
 
 === Vendored engine (`vendored` feature)
 
@@ -210,10 +211,11 @@ assert_eq!(values, ["a", "1"]);
 
 === safety fence
 
-`unsafe` is fenced to one module, `src/ffi/`: the hand-rolled engine
+`unsafe` is fenced to one module, `src/ffi.rs`: the hand-rolled engine
 boundary and its safe wrappers (and, for the `vendored` wasm build, the
-C allocator ABI the engine links against, `src/ffi/wasm_alloc.rs`). The
-crate root carries `#![deny(unsafe_code)]`, and `tests/forbid_unsafe.rs`
+C allocator ABI the engine links against, its private child
+`src/ffi/wasm_alloc.rs`). The crate root carries
+`#![deny(unsafe_code)]`, and `tests/forbid_unsafe.rs`
 pins that no `unsafe` token appears anywhere else — Rust's `forbid`
 level cannot be lifted in a child module (E0453), so the root's `deny`
 plus the source scan is the enforceable single-crate form of
@@ -339,6 +341,36 @@ Scalar styles (`Style`), node kinds (`NodeKind`), anchors/aliases (with
 
 == Development
 
+`leptris-runtime.toml` is the runtime single source of truth: engine
+repository and tag, crate version, Rust toolchain and MSRV, the OS
+matrix. The shared `leptris/.github` Rust workflows drive CI and
+releases from it; no workflow inlines an engine ref, a toolchain or a
+version:
+
+* `ci` — `cargo build`/`cargo test`, `cargo fmt --check` and
+  `cargo clippy -D warnings` against the engine checked out at the
+  SSOT tag, built by `scripts/build_engine.sh`; the `vendored`
+  snapshot lane on ubuntu/macOS/Windows; the MSRV lane. A supplemental
+  job type-checks the workspace for `riscv64gc-unknown-linux-gnu`.
+* `release` / `release-dryrun` — the release-plz train: the release PR,
+  the guarded crates.io publish (Trusted Publishing, workflow
+  `release.yml`) and the `<crate>-v<version>` tag + GitHub release. The
+  dry run is the release-PR gate.
+* `binding-surface-parity` — the engine-header vs `src/ffi.rs` surface
+  report (report-only until a baseline is recorded).
+* `wasm.yml` — the repo-specific browser/WASM lane (`tests/wasm-smoke`),
+  which pins its own Emscripten and wasm-bindgen toolchain.
+
+Build the engine library the same way locally, then run cargo:
+
+[source,bash]
+----
+lib="$(ENGINE_SRC=/path/to/yeptris bash scripts/build_engine.sh | tail -n 1)"
+YEPTRIS_LIB_PATH="$lib" cargo test
+----
+
+Or by hand:
+
 [source,bash]
 ----
 cmake -B engine/build-shared -S /path/to/yeptris \
@@ -347,9 +379,6 @@ cmake -B engine/build-shared -S /path/to/yeptris \
 cmake --build engine/build-shared
 YEPTRIS_LIB_PATH=$PWD/engine/build-shared/src cargo test
 ----
-
-CI runs the same flow on ubuntu and macOS (`cargo build`, `cargo test`,
-`cargo fmt --check`).
 
 == Versioning
 

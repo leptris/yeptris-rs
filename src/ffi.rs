@@ -3,11 +3,12 @@
 //! src/include/yeptris/*.h in the yeptris engine. Field order is the
 //! ABI; opaque handles are pointer-sized.
 //!
-//! The crate root carries `#![deny(unsafe_code)]`; THIS module (`src/ffi/`,
-//! including its private `wasm_alloc` child — the Rust side of the same
-//! boundary, the C allocator ABI the engine calls under wasm) is the only
-//! place `unsafe` is allowed. Every other module reaches the engine through
-//! the `pub(crate)` wrappers below, which encapsulate the whole audit:
+//! The crate root carries `#![deny(unsafe_code)]`; THIS module (`src/ffi.rs`,
+//! including its private `wasm_alloc` child under `src/ffi/` — the Rust
+//! side of the same boundary, the C allocator ABI the engine calls under
+//! wasm) is the only place `unsafe` is allowed. Every other module reaches
+//! the engine through the `pub(crate)` wrappers below, which encapsulate
+//! the whole audit:
 //!
 //! * **handles** — raw pointers are only ever HELD outside this module
 //!   (a `YeptrisDocument` field, passed back in); dereferencing them
@@ -418,29 +419,35 @@ pub(crate) struct EventView<'a> {
 
 extern "C" {
     /* version.h */
-    fn yeptris_version() -> *const c_char;
+    pub fn yeptris_version() -> *const c_char;
 
     /* parse.h */
-    fn yeptris_parse(buf: *const c_char, len: usize, status: *mut YeptrisStatus)
-        -> YeptrisDocument;
+    pub fn yeptris_parse(
+        buf: *const c_char,
+        len: usize,
+        status: *mut YeptrisStatus,
+    ) -> YeptrisDocument;
 
     /* error.h */
-    fn yeptris_last_error(line: *mut u32, col: *mut u32) -> *const c_char;
+    pub fn yeptris_last_error(line: *mut u32, col: *mut u32) -> *const c_char;
 
     /* events.h — the pull model */
-    fn yeptris_pull_new(buf: *const c_char, len: usize) -> YeptrisPullParser;
-    fn yeptris_pull_next(pull: YeptrisPullParser) -> *const YeptrisEvent;
-    fn yeptris_pull_next_batch(
+    pub fn yeptris_pull_new(buf: *const c_char, len: usize) -> YeptrisPullParser;
+    pub fn yeptris_pull_next(pull: YeptrisPullParser) -> *const YeptrisEvent;
+    pub fn yeptris_pull_next_batch(
         pull: YeptrisPullParser,
         out: *mut YeptrisEvent,
         max: usize,
     ) -> usize;
-    fn yeptris_pull_status(pull: YeptrisPullParser, line: *mut u32, col: *mut u32)
-        -> YeptrisStatus;
-    fn yeptris_pull_free(pull: YeptrisPullParser);
+    pub fn yeptris_pull_status(
+        pull: YeptrisPullParser,
+        line: *mut u32,
+        col: *mut u32,
+    ) -> YeptrisStatus;
+    pub fn yeptris_pull_free(pull: YeptrisPullParser);
 
     /* events.h — the push model (the callback returns nonzero to abort) */
-    fn yeptris_push_parse(
+    pub fn yeptris_push_parse(
         buf: *const c_char,
         len: usize,
         on_event: yeptris_event_fn,
@@ -448,50 +455,54 @@ extern "C" {
     ) -> YeptrisStatus;
 
     /* events.h — the recorder */
-    fn yeptris_recorder_new() -> YeptrisRecorder;
-    fn yeptris_recorder_new_ex(schema: YeptrisSchema) -> YeptrisRecorder;
-    fn yeptris_recorder_feed(
+    pub fn yeptris_recorder_new() -> YeptrisRecorder;
+    pub fn yeptris_recorder_new_ex(schema: YeptrisSchema) -> YeptrisRecorder;
+    pub fn yeptris_recorder_feed(
         rec: YeptrisRecorder,
         chunk: *const c_char,
         len: usize,
         final_: c_int,
     ) -> YeptrisStatus;
-    fn yeptris_recorder_records(
+    pub fn yeptris_recorder_records(
         rec: YeptrisRecorder,
         count: *mut usize,
     ) -> *const YeptrisEventRecord;
-    fn yeptris_recorder_arena(rec: YeptrisRecorder, len: *mut usize) -> *const c_char;
-    fn yeptris_recorder_status(
+    pub fn yeptris_recorder_arena(rec: YeptrisRecorder, len: *mut usize) -> *const c_char;
+    pub fn yeptris_recorder_status(
         rec: YeptrisRecorder,
         line: *mut u32,
         col: *mut u32,
     ) -> YeptrisStatus;
-    fn yeptris_recorder_free(rec: YeptrisRecorder);
+    pub fn yeptris_recorder_free(rec: YeptrisRecorder);
 
     /* dom.h */
-    fn yeptris_document_free(doc: YeptrisDocument);
-    fn yeptris_document_new() -> YeptrisDocument;
-    fn yeptris_document_build(
+    pub fn yeptris_document_free(doc: YeptrisDocument);
+    pub fn yeptris_document_new() -> YeptrisDocument;
+    pub fn yeptris_document_build(
         doc: YeptrisDocument,
         entries: *const YeptrisBuildEntry,
         count: usize,
         blob: *const c_char,
         blob_len: usize,
     ) -> YeptrisStatus;
-    fn yeptris_document_count(doc: YeptrisDocument) -> usize;
-    fn yeptris_document_root(doc: YeptrisDocument, index: usize) -> YeptrisNode;
-    fn yeptris_node_kind(node: YeptrisNode) -> YeptrisNodeKind;
-    fn yeptris_node_id(node: YeptrisNode) -> u32;
-    fn yeptris_node_value(node: YeptrisNode, len: *mut usize) -> *const c_char;
-    fn yeptris_node_style(node: YeptrisNode) -> YeptrisScalarStyle;
-    fn yeptris_node_tag(node: YeptrisNode, len: *mut usize) -> *const c_char;
-    fn yeptris_node_anchor(node: YeptrisNode, len: *mut usize) -> *const c_char;
-    fn yeptris_node_alias_target(node: YeptrisNode) -> YeptrisNode;
-    fn yeptris_node_seq_count(node: YeptrisNode) -> usize;
-    fn yeptris_node_seq_at(node: YeptrisNode, index: usize) -> YeptrisNode;
-    fn yeptris_node_map_count(node: YeptrisNode) -> usize;
-    fn yeptris_node_map_get(node: YeptrisNode, key: *const c_char, key_len: usize) -> YeptrisNode;
-    fn yeptris_node_map_at(
+    pub fn yeptris_document_count(doc: YeptrisDocument) -> usize;
+    pub fn yeptris_document_root(doc: YeptrisDocument, index: usize) -> YeptrisNode;
+    pub fn yeptris_node_kind(node: YeptrisNode) -> YeptrisNodeKind;
+    pub fn yeptris_node_id(node: YeptrisNode) -> u32;
+    pub fn yeptris_node_value(node: YeptrisNode, len: *mut usize) -> *const c_char;
+    pub fn yeptris_node_style(node: YeptrisNode) -> YeptrisScalarStyle;
+    pub fn yeptris_node_tag(node: YeptrisNode, len: *mut usize) -> *const c_char;
+    pub fn yeptris_node_anchor(node: YeptrisNode, len: *mut usize) -> *const c_char;
+    pub fn yeptris_node_alias_target(node: YeptrisNode) -> YeptrisNode;
+    pub fn yeptris_node_seq_count(node: YeptrisNode) -> usize;
+    pub fn yeptris_node_seq_at(node: YeptrisNode, index: usize) -> YeptrisNode;
+    pub fn yeptris_node_map_count(node: YeptrisNode) -> usize;
+    pub fn yeptris_node_map_get(
+        node: YeptrisNode,
+        key: *const c_char,
+        key_len: usize,
+    ) -> YeptrisNode;
+    pub fn yeptris_node_map_at(
         node: YeptrisNode,
         index: usize,
         key: *mut YeptrisNode,
@@ -501,19 +512,19 @@ extern "C" {
      * mapping KEY,VALUE pairs interleaved. One sibling-chain walk;
      * handles come from the document's pool (document_free reclaims
      * them). out==NULL or cap==0 returns the count without filling. */
-    fn yeptris_node_children(node: YeptrisNode, out: *mut YeptrisNode, cap: usize) -> usize;
+    pub fn yeptris_node_children(node: YeptrisNode, out: *mut YeptrisNode, cap: usize) -> usize;
 
     /* json.h */
-    fn yeptris_parse_json(
+    pub fn yeptris_parse_json(
         buf: *const c_char,
         len: usize,
         status: *mut YeptrisStatus,
     ) -> YeptrisDocument;
-    fn yeptris_serialize_json(doc: YeptrisDocument, len: *mut usize) -> *mut c_char;
+    pub fn yeptris_serialize_json(doc: YeptrisDocument, len: *mut usize) -> *mut c_char;
     /* The compact variant (json.h, engine 0.2.5+): `compact != 0` writes
      * JSON.generate's byte-minimal shape — no padding after `,` and `:`.
      * `compact == 0` is byte-identical to yeptris_serialize_json. */
-    fn yeptris_serialize_json_ex(
+    pub fn yeptris_serialize_json_ex(
         doc: YeptrisDocument,
         len: *mut usize,
         compact: c_int,
@@ -526,24 +537,24 @@ extern "C" {
      * zero, so the binding reads only count/kinds/offs/lens/int_min;
      * the private fields ride along so the mirror stays
      * struct-for-struct with the header (field order IS the ABI). */
-    fn yeptris_parse_json_tape(
+    pub fn yeptris_parse_json_tape(
         source: *const c_char,
         len: usize,
         tape: *mut YeptrisJsonTape,
     ) -> YeptrisStatus;
-    fn yeptris_tape_free(tape: *mut YeptrisJsonTape);
+    pub fn yeptris_tape_free(tape: *mut YeptrisJsonTape);
     /* Materializes the kinds/offs/lens columns from the interleaved
      * records (a no-op when the tape was built column-primary — the
      * strict route — or the columns are already materialized). FFI
      * consumers reading the column pointers directly must call this
      * once first; 0 on success, nonzero on allocation failure. */
-    fn yeptris_tape_columns(tape: *mut YeptrisJsonTape) -> c_int;
+    pub fn yeptris_tape_columns(tape: *mut YeptrisJsonTape) -> c_int;
     /* Converts the INT/FLOAT/NUM records in [from, to): the outputs
      * are parallel to the RECORD indices. Returns the records
      * converted, or SIZE_MAX when a span does not re-scan as a number
      * (impossible for a strict-route tape). Sets tape.int_min when an
      * INT span exceeds int64. */
-    fn yeptris_tape_convert(
+    pub fn yeptris_tape_convert(
         tape: *mut YeptrisJsonTape,
         from: usize,
         to: usize,
@@ -552,94 +563,97 @@ extern "C" {
     ) -> usize;
 
     /* cbor.h */
-    fn yeptris_cbor_decode(
+    pub fn yeptris_cbor_decode(
         buf: *const c_void,
         len: usize,
         opts: u32,
         status: *mut YeptrisStatus,
     ) -> YeptrisDocument;
-    fn yeptris_cbor_encode(doc: YeptrisDocument, opts: u32, len: *mut usize) -> *mut c_void;
+    pub fn yeptris_cbor_encode(doc: YeptrisDocument, opts: u32, len: *mut usize) -> *mut c_void;
 
     /* emit.h */
-    fn yeptris_serialize(doc: YeptrisDocument, len: *mut usize) -> *mut c_char;
-    fn yeptris_serialize_ex(
+    pub fn yeptris_serialize(doc: YeptrisDocument, len: *mut usize) -> *mut c_char;
+    pub fn yeptris_serialize_ex(
         doc: YeptrisDocument,
         opts: *const YeptrisEmitOptions,
         len: *mut usize,
     ) -> *mut c_char;
-    fn yeptris_serialize_into(doc: YeptrisDocument, buf: *mut c_char, cap: usize) -> usize;
+    pub fn yeptris_serialize_into(doc: YeptrisDocument, buf: *mut c_char, cap: usize) -> usize;
 
     /* parse.h — the tolerant per-document stream iterator (#921). The
      * handle is opaque; opts NULL rides the parse defaults (the
      * parse_stream contract). Frames are YeptrisDocuments the caller
      * frees; failures carry the failed document's own line/col via
      * _status and consume an index. */
-    fn yeptris_stream_iter_new(
+    pub fn yeptris_stream_iter_new(
         buf: *const c_char,
         len: usize,
         opts: *const c_void,
     ) -> YeptrisStreamIter;
-    fn yeptris_stream_iter_next(
+    pub fn yeptris_stream_iter_next(
         it: YeptrisStreamIter,
         out: *mut YeptrisDocument,
         index: *mut usize,
     ) -> YeptrisStatus;
-    fn yeptris_stream_iter_status(
+    pub fn yeptris_stream_iter_status(
         it: *const c_void,
         line: *mut u32,
         col: *mut u32,
     ) -> YeptrisStatus;
-    fn yeptris_stream_iter_free(it: YeptrisStreamIter);
+    pub fn yeptris_stream_iter_free(it: YeptrisStreamIter);
 
     /* plan.h — the compiled-plan columnar walk */
-    fn yeptris_plan_compile(
+    pub fn yeptris_plan_compile(
         spec: *const c_char,
         len: usize,
         status: *mut YeptrisStatus,
     ) -> YeptrisPlan;
-    fn yeptris_plan_free(plan: YeptrisPlan);
-    fn yeptris_plan_column_count(plan: YeptrisPlan) -> usize;
-    fn yeptris_document_plan_walk(
+    pub fn yeptris_plan_free(plan: YeptrisPlan);
+    pub fn yeptris_plan_column_count(plan: YeptrisPlan) -> usize;
+    pub fn yeptris_document_plan_walk(
         doc: YeptrisDocument,
         plan: YeptrisPlan,
         status: *mut YeptrisStatus,
     ) -> YeptrisPlanResult;
-    fn yeptris_plan_result_free(r: YeptrisPlanResult);
-    fn yeptris_plan_result_rows(r: YeptrisPlanResult) -> usize;
-    fn yeptris_plan_result_kind(r: YeptrisPlanResult, col: usize) -> c_int;
-    fn yeptris_plan_result_ints(r: YeptrisPlanResult, col: usize) -> *const i64;
-    fn yeptris_plan_result_floats(r: YeptrisPlanResult, col: usize) -> *const f64;
-    fn yeptris_plan_result_strs(r: YeptrisPlanResult, col: usize) -> *const YeptrisPlanStr;
-    fn yeptris_plan_result_nulls(r: YeptrisPlanResult, col: usize) -> *const u8;
+    pub fn yeptris_plan_result_free(r: YeptrisPlanResult);
+    pub fn yeptris_plan_result_rows(r: YeptrisPlanResult) -> usize;
+    pub fn yeptris_plan_result_kind(r: YeptrisPlanResult, col: usize) -> c_int;
+    pub fn yeptris_plan_result_ints(r: YeptrisPlanResult, col: usize) -> *const i64;
+    pub fn yeptris_plan_result_floats(r: YeptrisPlanResult, col: usize) -> *const f64;
+    pub fn yeptris_plan_result_strs(r: YeptrisPlanResult, col: usize) -> *const YeptrisPlanStr;
+    pub fn yeptris_plan_result_nulls(r: YeptrisPlanResult, col: usize) -> *const u8;
     /* plan.h — the TAPE leg: the same result contract, but string
      * columns carry (off,len) spans into the tape's SOURCE (the
      * (ptr,len) `strs` accessor answers NULL here); the result must
      * be freed before the source it borrows. */
-    fn yeptris_tape_plan_walk(
+    pub fn yeptris_tape_plan_walk(
         tape: *const YeptrisJsonTape,
         plan: YeptrisPlan,
         status: *mut YeptrisStatus,
     ) -> YeptrisPlanResult;
-    fn yeptris_plan_result_str_offs(r: YeptrisPlanResult, col: usize) -> *const u32;
-    fn yeptris_plan_result_str_lens(r: YeptrisPlanResult, col: usize) -> *const u32;
+    pub fn yeptris_plan_result_str_offs(r: YeptrisPlanResult, col: usize) -> *const u32;
+    pub fn yeptris_plan_result_str_lens(r: YeptrisPlanResult, col: usize) -> *const u32;
 
     /* validate.h — the compiled JSON-schema face (yeptris-rs#231) */
-    fn yeptris_schema_compile(bytes: *const c_char, n: usize) -> YeptrisCompiledSchema;
-    fn yeptris_schema_validate(
+    pub fn yeptris_schema_compile(bytes: *const c_char, n: usize) -> YeptrisCompiledSchema;
+    pub fn yeptris_schema_validate(
         s: YeptrisCompiledSchema,
         buf: *const c_char,
         len: usize,
         out: *mut YeptrisValidateReport,
     ) -> YeptrisStatus;
-    fn yeptris_schema_free(s: YeptrisCompiledSchema);
+    pub fn yeptris_schema_free(s: YeptrisCompiledSchema);
     /* `const yeptris_validate_report*` — the struct pointer itself
      * (the alias above is already the pointer), not a pointer to it. */
-    fn yeptris_validate_report_count(report: *const c_void) -> usize;
-    fn yeptris_validate_report_at(report: *const c_void, index: usize) -> *const YeptrisDiagnostic;
-    fn yeptris_validate_report_free(report: YeptrisValidateReport);
+    pub fn yeptris_validate_report_count(report: *const c_void) -> usize;
+    pub fn yeptris_validate_report_at(
+        report: *const c_void,
+        index: usize,
+    ) -> *const YeptrisDiagnostic;
+    pub fn yeptris_validate_report_free(report: YeptrisValidateReport);
 
     /* memory */
-    fn yeptris_free(p: *mut c_void);
+    pub fn yeptris_free(p: *mut c_void);
 }
 
 /* ==== the safe surface ================================================== */
@@ -1514,7 +1528,7 @@ fn slot_string(slot: &[c_char]) -> String {
 /// C allocator ABI (`malloc`/`calloc`/`realloc`/`free`) and the libc
 /// hooks the vendored engine calls, served out of Rust's single linear
 /// memory. Compiled only for the `vendored` wasm build (and its unit
-/// tests); a child of THIS module (`src/ffi/`) so the crate's one
+/// tests); a child of THIS module (`src/ffi.rs`) so the crate's one
 /// `allow(unsafe_code)` covers both directions of the boundary.
 #[cfg(all(
     feature = "vendored",
