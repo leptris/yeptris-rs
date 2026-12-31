@@ -321,6 +321,92 @@ verdicts as `validate` on the original input, with positions naming the
 canonical spelling. A `Schema` is immutable after compile and shares
 across threads.
 
+=== TOML
+
+The engine's TOML 1.0.0 face (toml.h, engine 0.6.126+): `toml::parse`
+builds the same `Value` model the YAML and JSON faces build — tables
+are mappings, arrays are sequences, arrays of tables are sequences of
+mappings — and `Document::serialize_toml` writes a parsed document
+back out as TOML text.
+
+[source,rust]
+----
+use yeptris::toml;
+use yeptris::{Document, Number, Value};
+
+let v = toml::parse("title = \"yeptris\"\n[server]\nport = 8080\n").unwrap();
+if let Value::Mapping(m) = &v {
+    assert_eq!(
+        m.get(&Value::String("port".into())),
+        Some(&Value::Number(Number::I64(8080)))
+    );
+}
+
+let doc = Document::parse_toml(b"port = 8080\nwhen = 1979-05-27T07:32:00Z\n").unwrap();
+let text = doc.serialize_toml().unwrap();
+assert!(text.contains("when = 1979-05-27T07:32:00Z"));
+----
+
+Scalars keep the engine's ledger: integers are `Number::I64` (canonical
+decimal, base-prefixed literals normalized), floats are `Number::F64`
+(`inf` / `-inf` / `nan` included), booleans are `Value::Bool`, strings
+are `Value::String` (escapes decoded, multiline strings normalized).
+The four TOML date/time kinds are NOT coerced: each stays its verbatim
+source text as a `Value::Tagged` string carrying the engine's tag
+(`toml:offset-datetime`, `toml:local-datetime`, `toml:local-date`,
+`toml:local-time`), so the document round-trips them bare. Errors carry
+the engine's message, status and 1-based position — `err.line()`,
+`err.col()`, `err.status()`; the message spells it too ("invalid
+integer at line 2, column 5"). `Document::parse_toml` takes bytes
+(ill-formed UTF-8 is `ErrorKind::Encoding` with the bad byte's
+position), and `toml::from_document` materializes a parsed document.
+The emit face is document-level (`Document::serialize_toml`): the
+engine's TOML emitter reads each scalar's resolved tag, which a parsed
+document carries (a TOML file, or a YAML document whose values have
+TOML forms); `null`, aliases, a non-table root, non-scalar keys and
+duplicate keys fail with `ErrorKind::Unsupported`.
+
+=== JMESPath
+
+The engine's JMESPath query face (jmespath.h, engine 0.6.126+):
+`jmespath::search` compiles an expression and evaluates it in ONE C
+pass — over a strict-JSON parse's lazy tape (no tree materialized) or a
+parsed document's DOM — returning the result as a `Value`:
+
+[source,rust]
+----
+use yeptris::jmespath;
+use yeptris::Value;
+
+let v = jmespath::search(
+    "items[?price > `10`].name",
+    r#"{"items":[{"name":"a","price":5},{"name":"b","price":12}]}"#,
+)
+.unwrap();
+assert_eq!(v, Value::Sequence(vec![Value::String("b".into())]));
+assert_eq!(jmespath::search_json("foo", r#"{"foo":[1,2]}"#).unwrap(), "[1,2]");
+----
+
+Data text is strict JSON first (the lazy-tape route), otherwise YAML
+1.2 core (the DOM route, the stream's first document; an empty stream
+evaluates the null data). `jmespath::search_value` takes a `Value`
+input through the JSON face's emit route, and `jmespath::Expression`
+compiles once for repeated evaluation over documents, tapes or text
+(`eval_document`, `eval_tape`, `search`); the compiled expression is
+immutable and shares read-only across threads. `search_json` (with
+`eval_document_json` / `eval_tape_json`) returns the engine's compact
+strict-JSON result image without building a `Value`. The five JMESPath
+error classes are `ErrorKind` variants — `JmespathSyntax` (the 1-based
+expression column in `err.col()`, line 1), `JmespathUnknownFunction`
+and `JmespathArity` at compile, `JmespathType` and `JmespathValue` at
+evaluation — and every error carries the engine's message and raw
+status (`err.status()`).
+
+Both faces are capability-probed at the FFI boundary
+(`toml::available()`, `jmespath::available()` — the linked engine must
+be 0.6.126+); an older linked engine answers `ErrorKind::Unsupported`
+rather than reaching for an entry point it does not carry.
+
 == Mapping to the C engine
 
 The crate is a binding, not a reimplementation. Rust types map onto the

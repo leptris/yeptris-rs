@@ -69,10 +69,11 @@ impl EventKind {
     }
 }
 
-/// The resolved implicit tag a recorder record carries — mirrors
-/// `YeptrisTagId` (resolve.h), the engine's typing SSOT (hosts never
-/// re-scan a scalar to type it). Records only: the pull and push
-/// models carry the explicit `tag` string, not the resolved id.
+/// The resolved implicit tag a node or recorder record carries —
+/// mirrors `YeptrisTagId` (resolve.h), the engine's typing SSOT (hosts
+/// never re-scan a scalar to type it). Events carry it on the
+/// recorder's records only: the pull and push models carry the
+/// explicit `tag` string, not the resolved id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagId {
     Str,
@@ -90,7 +91,7 @@ pub enum TagId {
 }
 
 impl TagId {
-    fn from_raw(raw: ffi::YeptrisTagId) -> TagId {
+    pub(crate) fn from_raw(raw: ffi::YeptrisTagId) -> TagId {
         match raw {
             ffi::YEPTRIS_TAG_INT => TagId::Int,
             ffi::YEPTRIS_TAG_FLOAT => TagId::Float,

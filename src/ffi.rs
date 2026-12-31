@@ -48,6 +48,15 @@ pub type YeptrisPullParser = *mut c_void;
 pub type YeptrisRecorder = *mut c_void;
 /// The tolerant stream iterator (parse.h, engine #921); opaque.
 pub type YeptrisStreamIter = *mut c_void;
+/// The compiled JMESPath expression (jmespath.h `yeptris_jmespath`);
+/// opaque, immutable after compile.
+pub type YeptrisJmesPath = *mut c_void;
+/// The JMESPath result (jmespath.h `yeptris_jmes_result`); opaque.
+pub type YeptrisJmesResult = *mut c_void;
+/// A value handle inside one JMESPath result; 0 is the result root.
+pub type YeptrisJmesHandle = u32;
+/// The no-handle sentinel (`YEPTRIS_JMES_NONE`).
+pub const YEPTRIS_JMES_NONE: YeptrisJmesHandle = u32::MAX;
 
 /* plan.h column kinds */
 pub type YeptrisPlanKind = c_int;
@@ -96,6 +105,11 @@ pub const YEPTRIS_ERROR_ARG: YeptrisStatus = 6;
 pub const YEPTRIS_ERROR_UNSUPPORTED: YeptrisStatus = 7;
 pub const YEPTRIS_ERROR_INTERNAL: YeptrisStatus = 8;
 pub const YEPTRIS_ERROR_SCHEMA: YeptrisStatus = 9;
+pub const YEPTRIS_ERROR_JMESPATH_SYNTAX: YeptrisStatus = 12;
+pub const YEPTRIS_ERROR_JMESPATH_UNKNOWN_FUNCTION: YeptrisStatus = 13;
+pub const YEPTRIS_ERROR_JMESPATH_ARITY: YeptrisStatus = 14;
+pub const YEPTRIS_ERROR_JMESPATH_TYPE: YeptrisStatus = 15;
+pub const YEPTRIS_ERROR_JMESPATH_VALUE: YeptrisStatus = 16;
 
 /* YeptrisNodeKind (dom.h) */
 pub type YeptrisNodeKind = c_int;
@@ -296,6 +310,54 @@ pub const YEPTRIS_TAG_MERGE: YeptrisTagId = 9;
 pub const YEPTRIS_TAG_VALUE: YeptrisTagId = 10;
 pub const YEPTRIS_TAG_CUSTOM: YeptrisTagId = 11;
 
+/* YeptrisJmesKind (jmespath.h): the value view's `kind` byte — the
+ * JSON six, appending only (pinned by the engine's test_abi). */
+pub const YEPTRIS_JMES_NULL: u8 = 0;
+pub const YEPTRIS_JMES_BOOL: u8 = 1;
+pub const YEPTRIS_JMES_NUMBER: u8 = 2;
+pub const YEPTRIS_JMES_STRING: u8 = 3;
+pub const YEPTRIS_JMES_ARRAY: u8 = 4;
+pub const YEPTRIS_JMES_OBJECT: u8 = 5;
+
+/* yeptris_jmes_value (jmespath.h): one value's view, borrowed from the
+ * result until yeptris_jmes_result_free. Layout pinned by the engine's
+ * test_abi (i64 at 8, f64 at 16, str at 24) and mirrored here; field
+ * names carry no ABI weight under repr(C). */
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct YeptrisJmesValue {
+    pub kind: u8,     /* YeptrisJmesKind */
+    pub b: u8,        /* BOOL: 0 or 1 */
+    pub is_int: u8,   /* NUMBER: 1 = i64 is exact, 0 = f64 only */
+    pub reserved: u8, /* 0 — never read */
+    pub i64_: i64,
+    pub f64_: f64,
+    pub str_: *const c_char,
+    pub str_len: usize,
+    pub count: usize,
+}
+
+impl YeptrisJmesValue {
+    /// The zeroed scratch view a read fills in.
+    pub const ZEROED: YeptrisJmesValue = YeptrisJmesValue {
+        kind: 0,
+        b: 0,
+        is_int: 0,
+        reserved: 0,
+        i64_: 0,
+        f64_: 0.0,
+        str_: std::ptr::null(),
+        str_len: 0,
+        count: 0,
+    };
+}
+
+const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, i64_) == 8);
+const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, f64_) == 16);
+const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, str_) == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<YeptrisJmesValue>() == 48);
+
 /* YeptrisSchema (resolve.h): appending only — bindings hard-code the
  * values (test_abi). */
 pub type YeptrisSchema = c_int;
@@ -387,6 +449,17 @@ pub(crate) struct SchemaHandle(pub YeptrisCompiledSchema);
 // SAFETY: validate.h's thread law (see the type docs).
 unsafe impl Send for SchemaHandle {}
 unsafe impl Sync for SchemaHandle {}
+
+/// The compiled JMESPath expression handle with the engine's thread
+/// law asserted: a compiled expression is immutable after compile and
+/// safe to share read-only across threads (jmespath.h). The newtype
+/// keeps the `unsafe impl` inside this audited boundary module — the
+/// crate root's `deny(unsafe_code)` leaves no other place for it.
+#[derive(Clone, Copy)]
+pub(crate) struct JmesExpr(pub YeptrisJmesPath);
+// SAFETY: jmespath.h's thread law (see the type docs).
+unsafe impl Send for JmesExpr {}
+unsafe impl Sync for JmesExpr {}
 
 /// A status with the 1-based position the failure carried (0/0 when
 /// the failure has none) — the events faces' status accessor shape.
@@ -652,6 +725,64 @@ extern "C" {
     ) -> *const YeptrisDiagnostic;
     pub fn yeptris_validate_report_free(report: YeptrisValidateReport);
 
+    /* resolve.h — the resolved implicit tag (the typing SSOT) */
+    pub fn yeptris_node_tag_id(node: YeptrisNode) -> YeptrisTagId;
+
+    /* toml.h — the TOML 1.0.0 face (#1950 parse, #1997 emit) */
+    pub fn yeptris_toml_parse(
+        buf: *const c_void,
+        len: usize,
+        opts: u32,
+        status: *mut YeptrisStatus,
+    ) -> YeptrisDocument;
+    pub fn yeptris_toml_emit(
+        doc: YeptrisDocument,
+        out: *mut *mut c_char,
+        out_len: *mut usize,
+    ) -> YeptrisStatus;
+
+    /* jmespath.h — the JMESPath query face (#1945). `const
+     * yeptris_jmes_result*` / `const yeptris_jmespath*` parameters are
+     * the opaque handle pointer itself, typed as a const void pointer
+     * here (the alias above is already the pointer). */
+    pub fn yeptris_jmespath_compile(
+        expr: *const c_char,
+        len: usize,
+        st: *mut YeptrisStatus,
+    ) -> YeptrisJmesPath;
+    pub fn yeptris_jmespath_free(expr: YeptrisJmesPath);
+    pub fn yeptris_tape_jmespath_eval(
+        tape: *const YeptrisJsonTape,
+        expr: *const c_void,
+        out: *mut YeptrisJmesResult,
+    ) -> YeptrisStatus;
+    pub fn yeptris_document_jmespath_eval(
+        doc: YeptrisDocument,
+        expr: *const c_void,
+        out: *mut YeptrisJmesResult,
+    ) -> YeptrisStatus;
+    pub fn yeptris_jmes_result_free(r: YeptrisJmesResult);
+    pub fn yeptris_jmes_result_root(r: *const c_void) -> YeptrisJmesHandle;
+    pub fn yeptris_jmes_value(
+        r: *const c_void,
+        h: YeptrisJmesHandle,
+        out: *mut YeptrisJmesValue,
+    ) -> YeptrisStatus;
+    pub fn yeptris_jmes_array_at(
+        r: *const c_void,
+        h: YeptrisJmesHandle,
+        index: usize,
+    ) -> YeptrisJmesHandle;
+    pub fn yeptris_jmes_object_at(
+        r: *const c_void,
+        h: YeptrisJmesHandle,
+        index: usize,
+        key: *mut *const c_char,
+        key_len: *mut usize,
+        value: *mut YeptrisJmesHandle,
+    ) -> c_int;
+    pub fn yeptris_jmes_result_json(r: *const c_void, len: *mut usize) -> *mut c_char;
+
     /* memory */
     pub fn yeptris_free(p: *mut c_void);
 }
@@ -671,6 +802,36 @@ pub(crate) fn version() -> &'static str {
             CStr::from_ptr(v).to_str().unwrap_or("")
         }
     }
+}
+
+/// Whether the linked engine's version is at least `major.minor.patch`
+/// — the capability gate for faces an older engine predates (toml.h,
+/// jmespath.h: engine 0.6.126+). The crate links whichever libyeptris
+/// the build machine provides, so an older engine simply lacks the
+/// entry point; the faces answer [`crate::ErrorKind::Unsupported`]
+/// there instead of calling an unresolved symbol.
+pub(crate) fn engine_at_least(major: u32, minor: u32, patch: u32) -> bool {
+    version_at_least(version(), major, minor, patch)
+}
+
+/// The comparison half of [`engine_at_least`]: reads `"major.minor.patch"`
+/// (a `-suffix`/`+build` on a component is ignored). A missing or
+/// non-numeric component reads as 0 — the probe says "older".
+fn version_at_least(v: &str, major: u32, minor: u32, patch: u32) -> bool {
+    let mut parts = v.split('.');
+    let num = |s: Option<&str>| -> u32 {
+        s.map(|s| {
+            s.bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .fold(0u32, |acc, b| {
+                    acc.saturating_mul(10)
+                        .saturating_add(u32::from(b.wrapping_sub(b'0')))
+                })
+        })
+        .unwrap_or(0)
+    };
+    let got = (num(parts.next()), num(parts.next()), num(parts.next()));
+    got >= (major, minor, patch)
 }
 
 /// `yeptris_last_error`: the thread-global message snapshot (an owned
@@ -1524,6 +1685,160 @@ fn slot_string(slot: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/* ---- resolve.h ---- */
+
+/// `yeptris_node_tag_id`: the resolved implicit tag (the typing SSOT).
+pub(crate) fn node_tag_id(node: YeptrisNode) -> YeptrisTagId {
+    // SAFETY: live node handle.
+    unsafe { yeptris_node_tag_id(node) }
+}
+
+/* ---- toml.h ---- */
+
+/// `yeptris_toml_parse` (opts is reserved and must be 0): a document
+/// over `input` (NULL + status on failure).
+pub(crate) fn toml_parse(input: &[u8], status: &mut YeptrisStatus) -> YeptrisDocument {
+    // SAFETY: `input` is live for the call; the engine copies the
+    // scalars it keeps into the document arena (the `Document<'input>`
+    // borrow still carries the face's lifetime contract).
+    unsafe { yeptris_toml_parse(input.as_ptr() as *const c_void, input.len(), 0, status) }
+}
+
+/// `yeptris_toml_emit`: the document's first root as TOML 1.0.0 text.
+/// Returns the engine status and, on OK, the copied buffer (the
+/// engine's malloc'd buffer is released here through `yeptris_free`).
+pub(crate) fn toml_emit(doc: YeptrisDocument) -> (YeptrisStatus, Option<Vec<u8>>) {
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut len = 0usize;
+    // SAFETY: live document handle; the out-pointers are locals.
+    let status = unsafe { yeptris_toml_emit(doc, &mut out, &mut len) };
+    (status, take_buffer(out, len))
+}
+
+/* ---- jmespath.h ---- */
+
+/// `yeptris_jmespath_compile` (NULL → `None`, `*st` carries why).
+pub(crate) fn jmespath_compile(expr: &str, st: &mut YeptrisStatus) -> Option<JmesExpr> {
+    // SAFETY: the expression slice is read for the call; the compiled
+    // handle owns its own IR.
+    let raw = unsafe { yeptris_jmespath_compile(expr.as_ptr() as *const c_char, expr.len(), st) };
+    if raw.is_null() {
+        None
+    } else {
+        Some(JmesExpr(raw))
+    }
+}
+
+/// `yeptris_jmespath_free`.
+pub(crate) fn jmespath_free(expr: JmesExpr) {
+    // SAFETY: the owner's Drop frees its own handle once.
+    unsafe { yeptris_jmespath_free(expr.0) }
+}
+
+/// `yeptris_tape_jmespath_eval`: the JSON tape leg (the records are
+/// walked in place; the result borrows the tape's source buffer).
+pub(crate) fn tape_jmespath_eval(
+    tape: &YeptrisJsonTape,
+    expr: JmesExpr,
+) -> (YeptrisStatus, Option<YeptrisJmesResult>) {
+    let mut out: YeptrisJmesResult = std::ptr::null_mut();
+    // SAFETY: live tape and expression handles; `out` is a local.
+    let status = unsafe { yeptris_tape_jmespath_eval(tape, expr.0, &mut out) };
+    if status != YEPTRIS_OK || out.is_null() {
+        (status, None)
+    } else {
+        (status, Some(out))
+    }
+}
+
+/// `yeptris_document_jmespath_eval`: the document leg — a document
+/// still carrying its lazy strict-JSON tape evaluates on that tape with
+/// no materialization; every other document evaluates over the DOM.
+pub(crate) fn document_jmespath_eval(
+    doc: YeptrisDocument,
+    expr: JmesExpr,
+) -> (YeptrisStatus, Option<YeptrisJmesResult>) {
+    let mut out: YeptrisJmesResult = std::ptr::null_mut();
+    // SAFETY: live document and expression handles; `out` is a local.
+    let status = unsafe { yeptris_document_jmespath_eval(doc, expr.0, &mut out) };
+    if status != YEPTRIS_OK || out.is_null() {
+        (status, None)
+    } else {
+        (status, Some(out))
+    }
+}
+
+/// `yeptris_jmes_result_free`.
+pub(crate) fn jmes_result_free(r: YeptrisJmesResult) {
+    // SAFETY: the owner's Drop frees its own handle once.
+    unsafe { yeptris_jmes_result_free(r) }
+}
+
+/// `yeptris_jmes_result_root` (0 is the root; NONE for a NULL result).
+pub(crate) fn jmes_result_root(r: YeptrisJmesResult) -> YeptrisJmesHandle {
+    // SAFETY: live result handle.
+    unsafe { yeptris_jmes_result_root(r) }
+}
+
+/// `yeptris_jmes_value`: the view at handle `h` (`None` + status when
+/// the engine refused the handle).
+pub(crate) fn jmes_value(
+    r: YeptrisJmesResult,
+    h: YeptrisJmesHandle,
+) -> (YeptrisStatus, Option<YeptrisJmesValue>) {
+    let mut v = YeptrisJmesValue::ZEROED;
+    // SAFETY: live result handle; `v` is a local.
+    let status = unsafe { yeptris_jmes_value(r, h, &mut v) };
+    if status == YEPTRIS_OK {
+        (status, Some(v))
+    } else {
+        (status, None)
+    }
+}
+
+/// `yeptris_jmes_array_at`: the element handle at `index`, `None` when
+/// `h` is not an array or the index is out of range.
+pub(crate) fn jmes_array_at(
+    r: YeptrisJmesResult,
+    h: YeptrisJmesHandle,
+    index: usize,
+) -> Option<YeptrisJmesHandle> {
+    // SAFETY: live result handle.
+    let child = unsafe { yeptris_jmes_array_at(r, h, index) };
+    if child == YEPTRIS_JMES_NONE {
+        None
+    } else {
+        Some(child)
+    }
+}
+
+/// `yeptris_jmes_object_at`: member `index` as (name bytes, value
+/// handle) — the name bytes borrow the result for the caller's `'a`.
+pub(crate) fn jmes_object_at<'a>(
+    r: YeptrisJmesResult,
+    h: YeptrisJmesHandle,
+    index: usize,
+) -> Option<(&'a [u8], YeptrisJmesHandle)> {
+    let mut key: *const c_char = std::ptr::null();
+    let mut key_len = 0usize;
+    let mut value: YeptrisJmesHandle = YEPTRIS_JMES_NONE;
+    // SAFETY: live result handle; the out-pointers are locals.
+    let ok = unsafe { yeptris_jmes_object_at(r, h, index, &mut key, &mut key_len, &mut value) };
+    if ok == 0 || value == YEPTRIS_JMES_NONE {
+        return None;
+    }
+    Some((span(key, key_len).unwrap_or(&[]), value))
+}
+
+/// `yeptris_jmes_result_json`: the compact strict-JSON result image,
+/// copied and released (`None` on a NULL result / allocation failure).
+pub(crate) fn jmes_result_json(r: YeptrisJmesResult) -> Option<Vec<u8>> {
+    let mut len = 0usize;
+    // SAFETY: live result handle; `len` is the engine's.
+    let raw = unsafe { yeptris_jmes_result_json(r, &mut len) };
+    take_buffer(raw, len)
+}
+
 /// The Rust half of the FFI boundary under wasm32-unknown-unknown: the
 /// C allocator ABI (`malloc`/`calloc`/`realloc`/`free`) and the libc
 /// hooks the vendored engine calls, served out of Rust's single linear
@@ -1535,3 +1850,20 @@ fn slot_string(slot: &[c_char]) -> String {
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod wasm_alloc;
+
+#[cfg(test)]
+mod tests {
+    use super::version_at_least;
+
+    #[test]
+    fn version_probe_orders_semver() {
+        assert!(version_at_least("0.6.127", 0, 6, 126));
+        assert!(version_at_least("0.6.126", 0, 6, 126));
+        assert!(!version_at_least("0.6.125", 0, 6, 126));
+        assert!(version_at_least("0.6.126-rc1", 0, 6, 126));
+        assert!(version_at_least("0.7.0", 0, 6, 126));
+        assert!(!version_at_least("0.5.99", 0, 6, 126));
+        assert!(!version_at_least("", 0, 6, 126));
+        assert!(!version_at_least("not-a-version", 0, 6, 126));
+    }
+}
