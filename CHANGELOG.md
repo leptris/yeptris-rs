@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose the TOML parse face and the JMESPath query face (issue #237) by @[object]
+
+### Other
+
+- The generation walk's hot leaves — SWAR escapes, fused appends, inline key fold (issue #256) by @[object]
+
 ### Fixed
 
 - Clear the clippy 1.98 lints the shared CI gate denies by @[object]
