@@ -742,12 +742,12 @@ impl Iterator for EachDocument<'_> {
             if st == ffi::YEPTRIS_ERROR_MEMORY || st == ffi::YEPTRIS_ERROR_ENCODING {
                 self.done = true; // stream-fatal: the iterator is done
             }
-            return Some(Err(StreamDocError {
+            Some(Err(StreamDocError {
                 index,
                 line,
                 col,
                 kind,
-            }));
+            }))
         }
     }
 }
