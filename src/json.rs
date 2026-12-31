@@ -210,18 +210,37 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
 
     let mut root: Option<Value> = None;
     let mut stack: Vec<Frame> = Vec::new();
-    // record 0 is the DOC boundary; the records start at 1
-    for i in 1..n {
-        match kinds[i] {
+    // record 0 is the DOC boundary; the records start at 1. The three
+    // columns walk zipped (index `i` is the record's own position):
+    // the per-record column loads carry no bounds checks (yeptris-rs#256).
+    let records = kinds[..n]
+        .iter()
+        .zip(&offs[..n])
+        .zip(&lens[..n])
+        .enumerate()
+        .skip(1);
+    for (i, ((&kind, &off), &len)) in records {
+        match kind {
             ffi::YEP_T_SEQ_OPEN => {
                 // the matching CLOSE links from the off column; the
                 // record delta bounds the item count (upper), the hint
                 // stays small — amortized growth is cheaper than the
                 // over-reservation a nested-heavy document would pay
-                let hint = ((offs[i] as usize) - i).min(16);
+                let hint = ((off as usize) - i).min(16);
                 stack.push(Frame::Seq(Vec::with_capacity(hint)));
             }
-            ffi::YEP_T_MAP_OPEN => stack.push(Frame::Map(Mapping::new(), None)),
+            ffi::YEP_T_MAP_OPEN => {
+                // the matching CLOSE bounds the pair count (every pair
+                // occupies at least two records). A small bound means
+                // the map is flat enough for the bound to be the count
+                // (the dominant few-key record map): reserve it exactly
+                // and skip the growth realloc. A large bound is a map
+                // wrapping nested containers — keep the default initial
+                // capacity (4) so nothing over-reserves.
+                let bound = (off as usize).saturating_sub(i + 1) / 2;
+                let hint = if bound <= 8 { bound } else { 4 };
+                stack.push(Frame::Map(Mapping(Vec::with_capacity(hint)), None));
+            }
             ffi::YEP_T_CLOSE => {
                 let frame = stack.pop().ok_or(ErrorKind::Internal)?;
                 let v = match frame {
@@ -236,8 +255,7 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                 place(&mut root, &mut stack, v)?;
             }
             ffi::YEP_T_STR => {
-                let (off, len) = (offs[i] as usize, lens[i] as usize);
-                let raw = &src[off..off + len];
+                let raw = &src[off as usize..off as usize + len as usize];
                 // the key slot: the top frame is a map without a
                 // pending key (the walk's alternation guarantees it)
                 if let Some(Frame::Map(_, slot @ None)) = stack.last_mut() {
@@ -245,7 +263,7 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                     // budget): the tape walk does not enforce it, the
                     // DOM face does — a violation defers the whole
                     // value to the DOM route, which owns the error
-                    if raw.len() > 1022 && raw.len() - cont_bytes(raw) + 2 > 1024 {
+                    if raw.len() > 1022 && long_key_violates(raw) {
                         return Err(ErrorKind::Parse.into());
                     }
                     *slot = Some(Value::String(decode_json_str(raw)));
@@ -254,16 +272,14 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                 place(&mut root, &mut stack, Value::String(decode_json_str(raw)))?;
             }
             ffi::YEP_T_INT => {
-                let (off, len) = (offs[i] as usize, lens[i] as usize);
-                match int_span_value(&src[off..off + len]) {
+                match int_span_value(&src[off as usize..off as usize + len as usize]) {
                     Some(v) => place(&mut root, &mut stack, v)?,
                     // a strict INT span is `-?[0-9]+` and always types
                     None => return Err(ErrorKind::Internal.into()),
                 }
             }
             ffi::YEP_T_FLOAT => {
-                let (off, len) = (offs[i] as usize, lens[i] as usize);
-                match float_span_value(&src[off..off + len]) {
+                match float_span_value(&src[off as usize..off as usize + len as usize]) {
                     Some(v) => place(&mut root, &mut stack, v)?,
                     None => return Err(ErrorKind::Internal.into()),
                 }
@@ -283,6 +299,7 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
 }
 
 /// Place one value into its parent (or the root slot).
+#[inline]
 fn place(root: &mut Option<Value>, stack: &mut [Frame], v: Value) -> Result<()> {
     match stack.last_mut() {
         None => {
@@ -317,6 +334,19 @@ fn int_span_value(raw: &[u8]) -> Option<Value> {
         Some(b'-') => (true, &raw[1..]),
         _ => (false, raw),
     };
+    // an 18-digit magnitude always fits i64 (its floor is below
+    // i64::MAX): the common shape accumulates without the per-digit
+    // overflow guard
+    if digits.len() <= 18 {
+        let mut mag: u64 = 0;
+        for &b in digits {
+            // the strict grammar admits digits only here
+            debug_assert!(b.is_ascii_digit());
+            mag = mag * 10 + u64::from(b.wrapping_sub(b'0'));
+        }
+        let v = if neg { -(mag as i64) } else { mag as i64 };
+        return Some(Value::Number(Number::I64(v)));
+    }
     let mut mag: u64 = 0;
     let mut overflow = false;
     for &b in digits {
@@ -362,6 +392,16 @@ fn float_span_value(raw: &[u8]) -> Option<Value> {
     text.parse::<f64>()
         .ok()
         .map(|f| Value::Number(Number::F64(f)))
+}
+
+/// The simple-key law's long-span half: bytes minus continuation bytes
+/// (characters) plus the two quotes over 1024. Out of line and cold:
+/// left inline, LLVM hoists the continuation-count loop (a NEON sweep)
+/// above the length test, so every short key pays it (yeptris-rs#256).
+#[cold]
+#[inline(never)]
+fn long_key_violates(raw: &[u8]) -> bool {
+    raw.len() - cont_bytes(raw) + 2 > 1024
 }
 
 /// Continuation-byte count (bytes with `10xxxxxx`): the simple-key
@@ -501,9 +541,10 @@ pub fn serialize_with(value: &Value, options: &SerializeOptions) -> Result<Strin
     // the engine route re-decides.
     // the separator setting dispatches ONCE, here: inside the walk it
     // is a const, so the compact form's one-byte push costs no branch
+    let mut scratch = [0u8; SCRATCH_LEN];
     let walk = match options.spacing {
-        Spacing::Compact => write_value::<false>(&mut out, value, 0),
-        Spacing::Spaced => write_value::<true>(&mut out, value, 0),
+        Spacing::Compact => write_value::<false>(&mut out, value, 0, &mut scratch),
+        Spacing::Spaced => write_value::<true>(&mut out, value, 0, &mut scratch),
     };
     match walk {
         Ok(()) => {}
@@ -582,10 +623,15 @@ const WRITER_MAX_DEPTH: usize = 999;
 /// `SPACED` is the separator setting, folded in at the single dispatch
 /// in [`serialize_with`]: the compact form stays a one-byte push and the
 /// padded form a two-byte copy, neither costing a branch per node.
+///
+/// `scratch` is the one per-call stack buffer the fused piece writes
+/// share (see [`write_pair_fast`]): a short escape-free piece lands in
+/// it whole and reaches the output in a single append.
 fn write_value<const SPACED: bool>(
     out: &mut Vec<u8>,
     v: &Value,
     depth: usize,
+    scratch: &mut [u8; SCRATCH_LEN],
 ) -> std::result::Result<(), Halt> {
     macro_rules! item_sep {
         () => {
@@ -617,10 +663,17 @@ fn write_value<const SPACED: bool>(
             }
             out.push(b'[');
             for (i, item) in items.iter().enumerate() {
+                // an escape-free short string lands with its separator
+                // in one append
+                if let Value::String(s) = item {
+                    if write_str_item_fast::<SPACED>(out, i > 0, s, scratch) {
+                        continue;
+                    }
+                }
                 if i > 0 {
                     item_sep!();
                 }
-                write_value::<SPACED>(out, item, depth + 1)?;
+                write_value::<SPACED>(out, item, depth + 1, scratch)?;
             }
             out.push(b']');
         }
@@ -637,24 +690,39 @@ fn write_value<const SPACED: bool>(
                 // per-string write overhead was the medium dump's whole
                 // remaining gap)
                 if let (Value::String(key), Value::String(text)) = (k, val) {
-                    if i > 0 {
-                        if SPACED {
-                            out.extend_from_slice(b", \"");
+                    if !write_pair_fast::<SPACED>(out, i > 0, key, text, scratch) {
+                        if i > 0 {
+                            if SPACED {
+                                out.extend_from_slice(b", \"");
+                            } else {
+                                out.extend_from_slice(b",\"");
+                            }
                         } else {
-                            out.extend_from_slice(b",\"");
+                            out.push(b'"');
                         }
-                    } else {
+                        write_str_body(out, key);
+                        if SPACED {
+                            out.extend_from_slice(b"\": \"");
+                        } else {
+                            out.extend_from_slice(b"\":\"");
+                        }
+                        write_str_body(out, text);
                         out.push(b'"');
                     }
-                    write_str_body(out, key);
-                    if SPACED {
-                        out.extend_from_slice(b"\": \"");
-                    } else {
-                        out.extend_from_slice(b"\":\"");
-                    }
-                    write_str_body(out, text);
-                    out.push(b'"');
                     continue;
+                }
+                // string key against an integer, or any other value:
+                // the key (and its separator) rides the scratch buffer
+                if let Value::String(key) = k {
+                    if let Value::Number(n) = val {
+                        if write_key_number_fast::<SPACED>(out, i > 0, key, *n, scratch) {
+                            continue;
+                        }
+                    }
+                    if write_key_only_fast::<SPACED>(out, i > 0, key, scratch) {
+                        write_value::<SPACED>(out, val, depth + 1, scratch)?;
+                        continue;
+                    }
                 }
                 if i > 0 {
                     item_sep!();
@@ -671,7 +739,7 @@ fn write_value<const SPACED: bool>(
                     Value::Tagged(_) => return Err(Halt::Tagged),
                 }
                 key_sep!();
-                write_value::<SPACED>(out, val, depth + 1)?;
+                write_value::<SPACED>(out, val, depth + 1, scratch)?;
             }
             out.push(b'}');
         }
@@ -679,6 +747,198 @@ fn write_value<const SPACED: bool>(
         Value::Tagged(_) => return Err(Halt::Tagged),
     }
     Ok(())
+}
+
+/// Scratch capacity for the fused piece writes: a string–string pair, a
+/// quoted string item, or a leading `"key":` that fits is spelled whole
+/// in this buffer and reaches the output in ONE append instead of the
+/// three-to-five writes a piece-per-append walk paid (yeptris-rs#256).
+const SCRATCH_LEN: usize = 128;
+
+/// Append `src` to the scratch buffer when it holds no JSON escape
+/// (control byte, `"` or `\`). `false` leaves `*at` untouched and the
+/// caller's escaping writer owns the piece.
+#[inline(always)]
+fn copy_clean(scratch: &mut [u8; SCRATCH_LEN], at: &mut usize, src: &[u8]) -> bool {
+    let n = src.len();
+    let mut i = 0usize;
+    let mut o = *at;
+    if o + n > SCRATCH_LEN {
+        return false;
+    }
+    while i + 8 <= n {
+        let w = u64::from_le_bytes(src[i..i + 8].try_into().expect("8 bytes"));
+        if word_needs_escape(w) {
+            break;
+        }
+        scratch[o..o + 8].copy_from_slice(&src[i..i + 8]);
+        i += 8;
+        o += 8;
+    }
+    while i < n {
+        let c = src[i];
+        if c < 0x20 || c == b'"' || c == b'\\' {
+            return false;
+        }
+        scratch[o] = c;
+        i += 1;
+        o += 1;
+    }
+    *at = o;
+    true
+}
+
+/// The mapping prefix (separator + `"key":`) in the scratch buffer;
+/// `None` when the key is not escape-free or does not fit (nothing
+/// reaches `out`). Shared by the pair, integer and plain-key paths.
+#[inline(always)]
+fn scratch_key_prefix<const SPACED: bool>(
+    scratch: &mut [u8; SCRATCH_LEN],
+    not_first: bool,
+    key: &str,
+) -> Option<usize> {
+    let need = key.len() + 6; // sep ≤2, two quotes, colon, ≤1 space
+    if need > SCRATCH_LEN {
+        return None;
+    }
+    let mut n = 0usize;
+    if not_first {
+        scratch[n] = b',';
+        n += 1;
+        if SPACED {
+            scratch[n] = b' ';
+            n += 1;
+        }
+    }
+    scratch[n] = b'"';
+    n += 1;
+    if !copy_clean(scratch, &mut n, key.as_bytes()) {
+        return None;
+    }
+    scratch[n] = b'"';
+    scratch[n + 1] = b':';
+    n += 2;
+    if SPACED {
+        scratch[n] = b' ';
+        n += 1;
+    }
+    Some(n)
+}
+
+/// The mapping pair's leading separator + `"key":` in one append.
+/// `false` (nothing written) when the key is not escape-free or does
+/// not fit — the general path writes it instead.
+#[inline]
+fn write_key_only_fast<const SPACED: bool>(
+    out: &mut Vec<u8>,
+    not_first: bool,
+    key: &str,
+    scratch: &mut [u8; SCRATCH_LEN],
+) -> bool {
+    let Some(n) = scratch_key_prefix::<SPACED>(scratch, not_first, key) else {
+        return false;
+    };
+    out.extend_from_slice(&scratch[..n]);
+    true
+}
+
+/// A whole string–string mapping pair (`,"k":"v"`) in one append when
+/// both strings are escape-free and the pair fits the scratch buffer.
+#[inline]
+fn write_pair_fast<const SPACED: bool>(
+    out: &mut Vec<u8>,
+    not_first: bool,
+    key: &str,
+    text: &str,
+    scratch: &mut [u8; SCRATCH_LEN],
+) -> bool {
+    let need = key.len() + text.len() + 8; // sep ≤2, 4 quotes, colon, ≤1 space
+    if need > SCRATCH_LEN {
+        return false;
+    }
+    let Some(mut n) = scratch_key_prefix::<SPACED>(scratch, not_first, key) else {
+        return false;
+    };
+    scratch[n] = b'"';
+    n += 1;
+    if !copy_clean(scratch, &mut n, text.as_bytes()) {
+        return false;
+    }
+    scratch[n] = b'"';
+    n += 1;
+    out.extend_from_slice(&scratch[..n]);
+    true
+}
+
+/// A string key against an integer value (`,"k":42`) in one append.
+/// Floats decline (the scratch path has no float spelling).
+#[inline]
+fn write_key_number_fast<const SPACED: bool>(
+    out: &mut Vec<u8>,
+    not_first: bool,
+    key: &str,
+    num: Number,
+    scratch: &mut [u8; SCRATCH_LEN],
+) -> bool {
+    let need = key.len() + 32; // sep ≤2, 2 quotes, colon, ≤1 space, ≤21 digits
+    if need > SCRATCH_LEN {
+        return false;
+    }
+    let mut digits = [0u8; 24];
+    let dstart = match num {
+        Number::I64(v) => {
+            if v < 0 {
+                let s = 24 - write_u64(&mut digits, v.unsigned_abs()).len();
+                digits[s - 1] = b'-';
+                s - 1
+            } else {
+                24 - write_u64(&mut digits, v as u64).len()
+            }
+        }
+        Number::U64(v) => 24 - write_u64(&mut digits, v).len(),
+        Number::F64(_) => return false,
+    };
+    let Some(mut n) = scratch_key_prefix::<SPACED>(scratch, not_first, key) else {
+        return false;
+    };
+    let digits = &digits[dstart..];
+    scratch[n..n + digits.len()].copy_from_slice(digits);
+    n += digits.len();
+    out.extend_from_slice(&scratch[..n]);
+    true
+}
+
+/// A sequence's string item (`,"s"`) in one append when escape-free and
+/// short enough for the scratch buffer.
+#[inline]
+fn write_str_item_fast<const SPACED: bool>(
+    out: &mut Vec<u8>,
+    not_first: bool,
+    s: &str,
+    scratch: &mut [u8; SCRATCH_LEN],
+) -> bool {
+    let need = s.len() + 4; // sep ≤2, two quotes
+    if need > SCRATCH_LEN {
+        return false;
+    }
+    let mut n = 0usize;
+    if not_first {
+        scratch[n] = b',';
+        n += 1;
+        if SPACED {
+            scratch[n] = b' ';
+            n += 1;
+        }
+    }
+    scratch[n] = b'"';
+    n += 1;
+    if !copy_clean(scratch, &mut n, s.as_bytes()) {
+        return false;
+    }
+    scratch[n] = b'"';
+    n += 1;
+    out.extend_from_slice(&scratch[..n]);
+    true
 }
 
 /// Integers write their digits straight into a stack buffer: `write!`
@@ -707,17 +967,33 @@ fn write_number(out: &mut Vec<u8>, n: Number) {
     }
 }
 
+/// The two-digit table: one `% 100` / `/ 100` step spills two decimal
+/// digits, halving the divide chain of the one-digit loop.
+const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 /// `v`'s decimal digits, written at the END of `buf`; returns the slice
 /// they occupy (little-endian-free, no heap).
 fn write_u64(buf: &mut [u8; 24], mut v: u64) -> &[u8] {
     let mut i = buf.len();
-    loop {
+    while v >= 100 {
+        let pair = usize::from((v % 100) as u8) * 2;
+        v /= 100;
+        i -= 2;
+        buf[i] = DIGIT_PAIRS[pair];
+        buf[i + 1] = DIGIT_PAIRS[pair + 1];
+    }
+    if v < 10 {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+        buf[i] = b'0' + v as u8;
+    } else {
+        let pair = (v as usize) * 2;
+        i -= 2;
+        buf[i] = DIGIT_PAIRS[pair];
+        buf[i + 1] = DIGIT_PAIRS[pair + 1];
     }
     &buf[i..]
 }
@@ -733,38 +1009,82 @@ fn write_json_str(out: &mut Vec<u8>, s: &str) {
 
 /// A JSON string's escaped CONTENT, without its quotes — the fused
 /// mapping-pair path writes the quotes with the surrounding punctuation.
+///
+/// The scan proves 8 bytes at a time escape-free (SWAR): a C0 control
+/// (`< 0x20`), `"` or `\` in the word drops it to the byte loop, which
+/// also copies the running slice. On the 2.3 MB corpus this scan was the
+/// dump's largest leaf before the word-at-a-time pass (yeptris-rs#256).
 fn write_str_body(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
-    let mut run = 0usize;
-    for (i, &c) in b.iter().enumerate() {
-        if c >= 0x20 && c != b'"' && c != b'\\' {
-            run += 1;
-            continue;
-        }
-        if run != 0 {
-            out.extend_from_slice(&b[i - run..i]);
-            run = 0;
-        }
-        match c {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x09 => out.extend_from_slice(b"\\t"),
-            0x0a => out.extend_from_slice(b"\\n"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            0x0d => out.extend_from_slice(b"\\r"),
-            _ => {
-                // the other C0 controls ride \u00xx
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(b"\\u00");
-                out.push(HEX[usize::from(c >> 4)]);
-                out.push(HEX[usize::from(c & 0xf)]);
+    let n = b.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    loop {
+        // word-at-a-time: skip whole 8-byte chunks with no escape
+        while i + 8 <= n {
+            let w = u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+            if word_needs_escape(w) {
+                break;
             }
+            i += 8;
+        }
+        // byte scan to the next escape (or the end)
+        let mut escaped = false;
+        while i < n {
+            let c = b[i];
+            if c >= 0x20 && c != b'"' && c != b'\\' {
+                i += 1;
+                continue;
+            }
+            if start < i {
+                out.extend_from_slice(&b[start..i]);
+            }
+            match c {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x09 => out.extend_from_slice(b"\\t"),
+                0x0a => out.extend_from_slice(b"\\n"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                0x0d => out.extend_from_slice(b"\\r"),
+                _ => {
+                    // the other C0 controls ride \u00xx
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    out.extend_from_slice(b"\\u00");
+                    out.push(HEX[usize::from(c >> 4)]);
+                    out.push(HEX[usize::from(c & 0xf)]);
+                }
+            }
+            i += 1;
+            start = i;
+            escaped = true;
+            break;
+        }
+        if !escaped {
+            break;
         }
     }
-    if run != 0 {
-        out.extend_from_slice(&b[b.len() - run..]);
+    if start < n {
+        out.extend_from_slice(&b[start..]);
     }
+}
+
+/// Whether a little-endian 8-byte word holds a byte JSON must escape:
+/// a C0 control (`b & 0xE0 == 0`), `"` or `\`. A UTF-8 high byte keeps
+/// bit 7 set, so the control mask never matches one. The zero-byte
+/// trick can only over-report (a borrow out of a zero byte), which
+/// merely sends the word down the byte loop — never a missed escape.
+#[inline(always)]
+fn word_needs_escape(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = w & 0xE0E0_E0E0_E0E0_E0E0;
+    let quote = w ^ 0x2222_2222_2222_2222;
+    let back = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    let zero = (ctrl.wrapping_sub(LO) & !ctrl)
+        | (quote.wrapping_sub(LO) & !quote)
+        | (back.wrapping_sub(LO) & !back);
+    (zero & HI) != 0
 }
 
 /// A `fmt::Write` over a stack buffer: `{:e}`'s digits with no heap in
@@ -976,6 +1296,136 @@ mod tests {
             Value::Number(Number::I64(-42)),
             Value::String("tab\tstr".into()),
         ]));
+    }
+
+    /// The escape scanner's word-at-a-time fast path against the engine
+    /// route (yeptris-rs#256): every length through the 8-byte word
+    /// boundary with a `"`, `\`, C0 control, newline, or multi-byte
+    /// scalar inserted at every position must spell byte-identically —
+    /// a missed escape at a word edge would print the raw byte here.
+    #[test]
+    fn writer_matches_engine_on_escape_positions() {
+        let nasties = ["\"", "\\", "\u{1f}", "\n", "é", "🎉"];
+        for len in 0..=33usize {
+            let base = "a".repeat(len);
+            pin(Value::String(base.clone()));
+            for nasty in nasties {
+                for pos in 0..=len {
+                    let mut s = base.clone();
+                    s.insert_str(pos, nasty);
+                    pin(Value::String(s));
+                }
+            }
+        }
+        // the long-string lane: escapes deep inside, on and off the
+        // word grid
+        let long = "x".repeat(100);
+        for pos in [0usize, 7, 8, 9, 63, 64, 65, 99, 100] {
+            let mut s = long.clone();
+            s.insert_str(pos, "\u{1}\"\\");
+            pin(Value::String(s));
+        }
+        // a value whose escape sits in the mapping-pair fused path
+        let mut m = Mapping::new();
+        m.insert(
+            Value::String("ke\"y".into()),
+            Value::String("va\nlue\\tail".into()),
+        );
+        pin(Value::Mapping(m));
+    }
+
+    /// The two-digit digit table against the engine's printer at every
+    /// boundary the table steps over (99/100, the pair carries, the
+    /// signed and unsigned limits).
+    #[test]
+    fn writer_matches_engine_on_integer_digits() {
+        for v in [
+            0i64,
+            1,
+            9,
+            10,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            1001,
+            9999,
+            10000,
+            99_999,
+            100_000,
+            9_999_999_999_999_999,
+            1_000_000_000_000_000_000,
+            i64::MAX,
+            i64::MIN,
+            -1,
+            -9,
+            -10,
+            -99,
+            -100,
+            -1001,
+            -99_999,
+            -1_000_000_000_000_000_000,
+        ] {
+            pin(Value::Number(Number::I64(v)));
+        }
+        for v in [
+            0u64,
+            99,
+            100,
+            101,
+            9_999_999_999_999_999_999,
+            10_000_000_000_000_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            pin(Value::Number(Number::U64(v)));
+        }
+    }
+
+    /// The duplicate-key fold with the string fast path and the derived
+    /// equality fallback: the first position holds the last value.
+    #[test]
+    fn mapping_insert_folds_duplicate_keys_by_type() {
+        let mut m = Mapping::new();
+        m.insert(Value::String("k".into()), Value::Number(Number::I64(1)));
+        m.insert(Value::String("k".into()), Value::Number(Number::I64(2)));
+        m.insert(Value::Number(Number::I64(7)), Value::Bool(true));
+        m.insert(Value::Number(Number::I64(7)), Value::Bool(false));
+        m.insert(Value::Bool(true), Value::Null);
+        m.insert(Value::Bool(true), Value::Number(Number::I64(3)));
+        m.insert(Value::Null, Value::String("x".into()));
+        m.insert(Value::Null, Value::String("y".into()));
+        m.insert(Value::String("z".into()), Value::Bool(true));
+        assert_eq!(m.0.len(), 5);
+        assert_eq!(m.0[0].0, Value::String("k".into()));
+        assert_eq!(m.0[0].1, Value::Number(Number::I64(2)));
+        assert_eq!(m.0[1].0, Value::Number(Number::I64(7)));
+        assert_eq!(m.0[1].1, Value::Bool(false));
+        assert_eq!(m.0[2].0, Value::Bool(true));
+        assert_eq!(m.0[2].1, Value::Number(Number::I64(3)));
+        assert_eq!(m.0[3].0, Value::Null);
+        assert_eq!(m.0[3].1, Value::String("y".into()));
+        assert_eq!(m.0[4].0, Value::String("z".into()));
+        assert_eq!(
+            m.get(&Value::String("k".into())),
+            Some(&Value::Number(Number::I64(2)))
+        );
+    }
+
+    /// The JSON parse route's duplicate-key fold through the tape
+    /// builder: first position, last value.
+    #[test]
+    fn json_parse_folds_duplicate_keys() {
+        let v = parse(r#"{"a":1,"b":2,"a":3}"#).expect("parse");
+        let Value::Mapping(m) = v else {
+            panic!("expected a mapping, got {v:?}");
+        };
+        assert_eq!(m.0.len(), 2);
+        assert_eq!(m.0[0].0, Value::String("a".into()));
+        assert_eq!(m.0[0].1, Value::Number(Number::I64(3)));
+        assert_eq!(m.0[1].0, Value::String("b".into()));
+        assert_eq!(m.0[1].1, Value::Number(Number::I64(2)));
     }
 
     #[test]

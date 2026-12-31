@@ -41,14 +41,32 @@ impl Mapping {
         Mapping(Vec::new())
     }
     pub fn get(&self, key: &Value) -> Option<&Value> {
-        self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| same_key(k, key))
+            .map(|(_, v)| v)
     }
     pub fn insert(&mut self, key: Value, value: Value) {
-        if let Some(slot) = self.0.iter_mut().rev().find(|(k, _)| *k == key) {
+        if let Some(slot) = self.0.iter_mut().rev().find(|(k, _)| same_key(k, &key)) {
             slot.1 = value;
         } else {
             self.0.push((key, value));
         }
+    }
+}
+
+/// The duplicate-fold / lookup key test. `Value`'s derived `PartialEq`
+/// is recursive (containers compare structurally), so LLVM keeps it out
+/// of line; the JSON and YAML record shape's string keys — the one
+/// shape the fold walks per pair — take the inline length-then-bytes
+/// compare instead (yeptris-rs#256). Every other pair falls back to the
+/// derived equality, unchanged.
+#[inline(always)]
+fn same_key(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x == y,
+        _ => a == b,
     }
 }
 
