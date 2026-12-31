@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Clear the clippy 1.98 lints the shared CI gate denies by @[object]
+
+### Other
+
+- The engine at v0.6.127 (lockstep with C v0.6.127) by @[object]
+- Migrate to the shared leptris/.github Rust runtime workflows by @[object]
+
 ### Other
 
 - The engine at v0.6.126 by @[object]
