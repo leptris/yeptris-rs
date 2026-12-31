@@ -1,4 +1,14 @@
-name: CI
+# ci — the yeptris-rs PR/push test caller for the org shared Rust CI
+# workflow (leptris/.github docs/runtime-native-release.md §5.5).
+#
+# The shared rust-crate-ci workflow reads leptris-runtime.toml (the
+# SSOT) and runs: plan (SSOT + vendored-pin + patch-only guard), test
+# (the engine checked out at the SSOT tag v<engine_version>, never at
+# main, built by scripts/build_engine.sh; cargo build/test, fmt, clippy),
+# vendored (vendor/yeptris/ snapshot on every SSOT OS) and msrv. No
+# engine ref, toolchain or OS matrix is inlined here.
+
+name: ci
 
 on:
   push:
@@ -14,120 +24,63 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: cargo test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
-        with:
-          repository: leptris/yeptris
-          ref: main
-          path: engine
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Build libyeptris shared library
-        shell: bash
-        run: |
-          cmake -B engine/build-shared -S engine \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DYEPTRIS_BUILD_SHARED=ON -DYEPTRIS_BUILD_STATIC=OFF \
-            -DBUILD_TESTING=OFF -DYEPTRIS_BUILD_CLI=OFF \
-            -DYEPTRIS_BUILD_BENCHMARKS=OFF
-          cmake --build engine/build-shared --config Release
-          LIB=$(find engine/build-shared -type f -o -type l 2>/dev/null | grep -iE '(lib)?yeptris\.(dylib|so)$' | head -1)
-          if [ -z "$LIB" ]; then
-            echo "ERROR: libyeptris shared library not found"
-            exit 1
-          fi
-          LIBDIR=$(cd "$(dirname "$LIB")" && pwd)
-          echo "YEPTRIS_LIB_PATH=$LIBDIR" >> "$GITHUB_ENV"
-          echo "Built: $LIB"
-      - name: cargo build
-        run: cargo build --workspace --verbose
-      - name: cargo test
-        run: cargo test --workspace --verbose
-      - name: cargo fmt
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all --check
+  ci:
+    uses: leptris/.github/.github/workflows/rust-crate-ci.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    secrets: inherit
 
-  check-riscv64:
-    # riscv64gc-unknown-linux-gnu is rustc Tier 2 with std: the crates.io
-    # SOURCE distribution already covers the target with no packaging
-    # change (leptris/leptris-py#346 is the wheel-side twin; here the
-    # verdict is source, not prebuilt artifacts). The leg type-checks
-    # the workspace against the target so a cfg/arch regression
-    # surfaces in CI, not on a user's board. No QEMU: build.rs only
-    # locates the (host-built) libyeptris — no compilation, and cargo
-    # check never links.
+  # Supplementary lane outside the shared rust-crate-ci contract: the
+  # workspace must type-check for riscv64gc-unknown-linux-gnu (rustc
+  # Tier 2 with std — the crates.io source distribution covers the
+  # target, so a cfg/arch regression surfaces here, not on a user's
+  # board). No QEMU: build.rs only locates the host-built libyeptris
+  # and `cargo check` never links. Engine repo/tag, toolchain and the
+  # lib-path env name all come from the SSOT — no pin is inlined.
+  riscv64:
     name: cargo check riscv64gc
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          repository: leptris/yeptris
-          ref: main
-          path: engine
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: riscv64gc-unknown-linux-gnu
-      - name: Build libyeptris shared library (host arch — the path is all build.rs needs)
+          python-version: '3.12'
+      - name: Read the engine pin and toolchain from the SSOT
+        id: ssot
         shell: bash
+        run: bash scripts/engine_pin.sh >> "$GITHUB_OUTPUT"
+      - name: Check out the engine at the SSOT tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.ssot.outputs.engine_repo }}
+          ref: ${{ steps.ssot.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
+      - name: Install the SSOT Rust toolchain with the riscv64gc target
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.ssot.outputs.rust_toolchain }}
+          TARGET: riscv64gc-unknown-linux-gnu
         run: |
-          cmake -B engine/build-shared -S engine \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DYEPTRIS_BUILD_SHARED=ON -DYEPTRIS_BUILD_STATIC=OFF \
-            -DBUILD_TESTING=OFF -DYEPTRIS_BUILD_CLI=OFF \
-            -DYEPTRIS_BUILD_BENCHMARKS=OFF
-          cmake --build engine/build-shared --config Release
-          LIB=$(find engine/build-shared -type f -o -type l 2>/dev/null | grep -iE '(lib)?yeptris\.(dylib|so)$' | head -1)
-          if [ -z "$LIB" ]; then
-            echo "ERROR: libyeptris shared library not found"
-            exit 1
-          fi
-          LIBDIR=$(cd "$(dirname "$LIB")" && pwd)
-          echo "YEPTRIS_LIB_PATH=$LIBDIR" >> "$GITHUB_ENV"
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$TOOLCHAIN" "$TARGET"
+          rustup default "$TOOLCHAIN"
+          rustc --version
+      - name: Build the engine shared library (host arch — the path is all build.rs needs)
+        shell: bash
+        env:
+          ENGINE_SRC: ${{ github.workspace }}/engine
+          LIB_PATH_ENV: ${{ steps.ssot.outputs.lib_path_env }}
+        run: |
+          set -euo pipefail
+          lib="$(bash scripts/build_engine.sh | tail -n 1)"
+          [ -n "$lib" ] || { echo "::error::scripts/build_engine.sh printed no library path"; exit 1; }
+          echo "${LIB_PATH_ENV}=${lib}" >> "$GITHUB_ENV"
+          echo "engine library: $lib"
       - name: cargo check (riscv64gc-unknown-linux-gnu)
+        shell: bash
         run: cargo check --workspace --all-targets --target riscv64gc-unknown-linux-gnu --verbose
-
-  # yeptris-rs#40: the vendored leg compiles the CHECKED-IN engine
-  # snapshot (vendor/yeptris/) via cc — no engine checkout, no
-  # YEPTRIS_LIB_PATH: exactly what a `cargo add yeptris --features
-  # vendored` consumer gets out of the box. Windows rides here too:
-  # the MSVC C11 shape (/std:c11 via cc's std, /experimental:c11atomics
-  # — the engine's own windows sentinel flags) is the surface risk the
-  # snapshot must prove on every refresh.
-  vendored:
-    name: cargo test --features vendored (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: cargo build --features vendored
-        run: cargo build --workspace --features vendored --verbose
-      - name: cargo test --features vendored
-        run: cargo test --workspace --features vendored --verbose
-
-  # The oldest Rust the crate supports downstream (ukiryu-rs pins
-  # rust-version 1.86). Vendored, so no engine checkout is needed;
-  # library and tests build and pass on exactly this toolchain.
-  msrv:
-    name: cargo test --features vendored (Rust 1.86)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.86
-      - name: cargo test --features vendored
-        run: cargo test --workspace --features vendored --locked --verbose

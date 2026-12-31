@@ -3,6 +3,11 @@
 
 [workspace]
 # Detect all workspace members automatically.
+# publish = false: the shared rust-crate-release workflow owns the
+# sparse-index-guarded explicit `cargo publish`; release-plz only opens
+# the release PR and creates the tag + GitHub release
+# (leptris/.github docs/runtime-native-release.md §3.2).
+publish = false
 git_release_enable = true
 dependencies_update = true
 

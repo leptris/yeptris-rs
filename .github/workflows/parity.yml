@@ -1,0 +1,30 @@
+# binding-surface-parity — the engine-surface parity caller for
+# yeptris-rs (leptris/.github docs/binding-surface-parity.md §4).
+#
+# The shared gate compares the engine headers' YEPTRIS_API export
+# declarations with this binding's low-level declaration source
+# (src/ffi.rs — the crate's hand-rolled extern "C" mirror) and reports
+# the per-binding parity table + fast-path coverage. engine_ref is this
+# repo's engine pin: leptris-runtime.toml engine_version (v0.6.126).
+# Start report_only: true; record a baseline to flip the gate on.
+
+name: binding-surface-parity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: yeptris-rs
+      engine_ref: v0.6.126
+      report_only: true
