@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- 0.6.128 — the patch release for #258/#259 (0.6.x patch-only law) by @[object]
+- Package_version 0.7.0 in the runtime SSOT (release PR sync) by @[object]
+- Release v0.7.0 by @[object]
+- The generation walk's hot leaves — SWAR escapes, fused appends, inline key fold (issue #256) by @[object]
+
+### Added
+
+- Expose the TOML parse face and the JMESPath query face (issue #237) by @[object]
+
+### Other
+
 - The generation walk's hot leaves — SWAR escapes, fused appends, inline key fold (issue #256) by @[object]
 
 ### Fixed
