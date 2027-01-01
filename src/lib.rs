@@ -174,6 +174,19 @@ impl Error {
         }
     }
 
+    /// A binding-side construction carrying a message (the Ruby-parity
+    /// JSON option verdicts: duplicate key, nesting cap, non-finite
+    /// literal). No engine status backs it.
+    pub(crate) fn with_message(kind: ErrorKind, message: impl Into<String>) -> Error {
+        Error {
+            kind,
+            message: Some(message.into()),
+            status: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+
     /// The face-absent verdict: the linked libyeptris predates the
     /// format or query face (toml.h / jmespath.h; engine 0.6.126+).
     /// Not a parse failure — the loaded engine carries no such entry
