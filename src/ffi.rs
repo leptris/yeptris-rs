@@ -352,8 +352,24 @@ impl YeptrisJmesValue {
     };
 }
 
+// The offset relations hold on every target (repr(C) lays the fields
+// out back to back). The absolute offsets the engine's test_abi pins
+// (i64 at 8, f64 at 16, str at 24) are the 64-bit-ABI layout: on
+// 32-bit x86 Linux i64 aligns to 4, so the fields sit at 4/12/20.
+// Pin the absolute offsets where that ABI applies.
+const _: () = assert!(
+    std::mem::offset_of!(YeptrisJmesValue, f64_)
+        == std::mem::offset_of!(YeptrisJmesValue, i64_) + std::mem::size_of::<i64>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(YeptrisJmesValue, str_)
+        == std::mem::offset_of!(YeptrisJmesValue, f64_) + std::mem::size_of::<f64>()
+);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, i64_) == 8);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, f64_) == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::offset_of!(YeptrisJmesValue, str_) == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<YeptrisJmesValue>() == 48);
