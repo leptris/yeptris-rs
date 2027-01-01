@@ -1,5 +1,5 @@
 /* jsonschema.c — the JSON Schema draft 2020-12 keyword subset
- * (#882 slice 2; #885 item 2 sweep; the 2020-12 sota sweep).
+ * (#882 slice 2; #885 item 2 sweep; the 2020-12 schema sweep).
  *
  * The schema and the target are both parsed with the same engine; the
  * walk applies the schema tree to the instance tree and emits
@@ -40,7 +40,7 @@
  * document order, and flag the properties/items absent from the
  * collected set.
  *
- * REFERENCES (the sota sweep): resolution rides the compiled schema's
+ * REFERENCES (the schema sweep): resolution rides the compiled schema's
  * identifier map (resources.c): $id base-URI composition (RFC 3986
  * path merge, fragment-free canonical forms), $anchor and
  * $dynamicAnchor plain-name fragments scoped to their nearest $id

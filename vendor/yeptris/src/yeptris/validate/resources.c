@@ -1,5 +1,5 @@
 /* resources.c — the schema reference machinery's compile-time half
- * (the 2020-12 sota sweep).
+ * (the 2020-12 schema sweep).
  *
  * The draft's reference model is a URI space over the schema's own
  * identifiers: "$id" establishes a base URI and names a RESOURCE (the
