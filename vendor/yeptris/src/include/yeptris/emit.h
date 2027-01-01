@@ -117,6 +117,21 @@ typedef struct yeptris_emit_options {
                                * comment table is never read). Only read
                                * when the caller's struct is large enough
                                * (size-versioned). */
+    int explicit_doc_end;     /* (#2032) nonzero: every document of a
+                               * serialized set is closed with an explicit
+                               * '...' end-marker line (libyaml's
+                               * implicit=false document-end parity). The
+                               * bytes: the document's trailing newline,
+                               * then "...\n" on its own line — a single
+                               * document emits content + "...\n", a
+                               * multi-document set emits "---" / document
+                               * / "..." per document. DEFAULT 0: today's
+                               * bytes. Honored by the YAML emitters
+                               * (serialize / _ex / _into_ex / _stream /
+                               * _into_trusted) and the ydoc writer;
+                               * ignored by the JSON serializers. Only
+                               * read when the caller's struct is large
+                               * enough (size-versioned). */
 } yeptris_emit_options;
 
 /* Options-aware entries; opts == NULL selects the fidelity mode

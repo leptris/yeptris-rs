@@ -256,6 +256,46 @@ static void dom_set_value(yep_dom* d, uint32_t id, const yep_view* v, int borrow
     d->nodes[id].plain_ok = (uint8_t)((f >> 1) & 1u);
 }
 
+/* #2032: the shared value wire for builders outside this TU (the
+ * strict-JSON options face). */
+void yep_dom_assign_value(yep_dom* d, uint32_t id, const yep_view* v, int borrowed) {
+    dom_set_value(d, id, v, borrowed);
+}
+
+/* #2032: raw source-token spans (YEPTRIS_JSON_F_RAW_TOKENS), indexed by
+ * node id. The table is allocated on first use only — every other
+ * document never touches it. Grows in the dom's pool (old blocks stay
+ * with the pool; freed by yep_pool_destroy). */
+int yep_dom_raw_set(yep_dom* d, uint32_t id, uint32_t off, uint32_t len) {
+    if (d == NULL) {
+        return 0;
+    }
+    if (id >= d->raw_cap) {
+        uint32_t cap = d->raw_cap ? d->raw_cap : 64;
+        while (cap <= id) {
+            if (cap > UINT32_MAX / 2) {
+                d->oom = 1;
+                return 0;
+            }
+            cap *= 2;
+        }
+        yep_raw_span* ns = yep_pool_alloc(d->pool, (size_t)cap * sizeof(*ns), 16);
+        if (ns == NULL) {
+            d->oom = 1;
+            return 0;
+        }
+        if (d->raw_cap > 0) {
+            memcpy(ns, d->raw_spans, (size_t)d->raw_cap * sizeof(*ns));
+        }
+        memset(ns + d->raw_cap, 0, (size_t)(cap - d->raw_cap) * sizeof(*ns));
+        d->raw_spans = ns;
+        d->raw_cap = cap;
+    }
+    d->raw_spans[id].off = off;
+    d->raw_spans[id].len = len;
+    return 1;
+}
+
 /* The fresh-node template (TODO.restructure/73): one 48 B move replaces
  * memset + four sentinel patches — the hot per-node init. File-scope so
  * the tape replay's fused builders compose the same node in registers. */
@@ -1220,6 +1260,8 @@ yep_dom* yep_dom_create(const yep_allocator* sys) {
     d->comments = NULL;
     d->ncomments = 0;
     d->ccap = 0;
+    d->raw_spans = NULL; /* #2032 raw-token side table: none until asked */
+    d->raw_cap = 0;
     d->sys = sys;
     d->pool = pool;
     /* #157: the handle pool is lazy — two allocations and a mutex per

@@ -31,9 +31,12 @@
 #endif
 
 #include "common/error.h"
+#include "common/port.h"
 #include "common/simd_text.h"
 #include "encoding/encoding.h"
+#include "memory/allocator.h"
 #include "memory/carve.h"
+#include "parse/keydup.h"
 #include "parse/scalars.h"
 #include "scan/json.h"
 #include "tape_in.h"
@@ -835,9 +838,508 @@ int yep_tape_long_simple_key(const yeptris_json_tape* s) {
     return 0;
 }
 
+/* ---- duplicate-key detection inside the fused walk (#2032) ----
+ * See tape_in.h for the contract: the fast route only decides "a
+ * duplicate exists" (or bails on OOM) by rejecting the walk; the caller
+ * then falls back to the general strict-JSON walker, which re-finds the
+ * same first duplicate in document order and owns the structured detail. */
+
+void yep_dup_ctx_free(yep_dup_ctx* c) {
+    if (c == NULL) {
+        return;
+    }
+    if (c->ht_heap && c->ht != NULL) {
+        yep_free(yep_system_allocator(), c->ht);
+    }
+    yep_key_scratch_free(&c->scratch);
+    c->ht = NULL;
+    c->ht_cap = 0;
+    c->ht_n = 0;
+    c->ht_heap = 0;
+}
+
+/* The first up-to-4 key content bytes as a LE 32-bit word (zero-padded
+ * for shorter keys); reads only content bytes. */
+static inline uint32_t yep_dup_w4(const char* p, uint32_t off, uint32_t len) {
+    uint32_t w = 0;
+    uint32_t m = len < 4 ? len : 4;
+    if (m == 4) {
+        memcpy(&w, p + off, 4);
+        return yep_le32(w);
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        w |= (uint32_t)(unsigned char)p[off + i] << (8 * i);
+    }
+    return w;
+}
+
+/* A 4-byte content word at byte offset `at` (caller guarantees at + 4 <=
+ * the key content length when len > 8; for shorter keys the spans overlap
+ * inside the content). */
+static inline uint32_t yep_dup_w4at(const char* p, uint32_t at) {
+    uint32_t w = 0;
+    memcpy(&w, p + at, 4);
+    return yep_le32(w);
+}
+
+/* The small-map Bloom hash: the first 4 content bytes + the saturated
+ * length, one 64-bit golden-ratio multiply (the high half mixes every
+ * input byte). Two bit positions in the 64-bit per-map filter come from
+ * that high half — a decoded-equal key always produces the same bits, so
+ * a clear filter proves distinctness. */
+static inline uint32_t yep_dup_h4(uint32_t w, uint32_t len) {
+    uint32_t x = w ^ (w >> 9) ^ ((uint32_t)(len < 255 ? len : 255) << 7) ^ (uint32_t)len;
+    uint32_t h = x * 0x9E37u; /* 16-bit constant: one movz */
+    return h ^ (h >> 15);
+}
+
+/* The wide-map hash: first, middle and last 4-byte content words + the
+ * length, three parallel multiplies — O(1) in the key length and the same
+ * value for the same decoded key. */
+static inline uint32_t yep_dup_hwide(const char* p, uint32_t off, uint32_t len) {
+    uint32_t a = yep_dup_w4(p, off, len);
+    uint32_t b = 0;
+    uint32_t c = 0;
+    if (len > 4) {
+        c = yep_dup_w4at(p, off + len - 4);
+    }
+    if (len > 8) {
+        b = yep_dup_w4at(p, off + (len - 4) / 2);
+    }
+    uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)c * 0xC2B2AE3D27D4EB4Full;
+    h ^= (uint64_t)b * 0x165667B19E3779F9ull;
+    h ^= (uint64_t)(len < 255 ? len : 255) * 0x27D4EB2F165667C5ull;
+    h ^= h >> 29;
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+/* Small-map hash of a key: raw content for unescaped keys, the DECODED
+ * content for escaped keys; out_len receives the decoded length.
+ * 1 ok, 0 OOM. */
+static YEP_NOINLINE int yep_dup_small_hash(const char* p, uint32_t off, uint32_t len, int esc,
+                                           yep_key_scratch* s, uint32_t* out, uint32_t* out_len) {
+    if (!esc) {
+        *out = yep_dup_h4(yep_dup_w4(p, off, len), len);
+        *out_len = len;
+        return 1;
+    }
+    if (!yep_key_scratch_reserve(s, (size_t)len + 1)) {
+        return 0;
+    }
+    size_t dl = yep_json_key_decode(p, off, len, s->buf);
+    *out = yep_dup_h4(yep_dup_w4(s->buf, 0, (uint32_t)dl), (uint32_t)dl);
+    *out_len = (uint32_t)dl;
+    return 1;
+}
+
+/* Wide-map hash of a key: decoded content (decoded for escaped keys). */
+static YEP_NOINLINE int yep_dup_wide_hash(const char* p, uint32_t off, uint32_t len, int esc,
+                                          yep_key_scratch* s, uint32_t* out) {
+    if (!esc) {
+        *out = yep_dup_hwide(p, off, len);
+        return 1;
+    }
+    if (!yep_key_scratch_reserve(s, (size_t)len + 1)) {
+        return 0;
+    }
+    size_t dl = yep_json_key_decode(p, off, len, s->buf);
+    *out = yep_dup_hwide(s->buf, 0, (uint32_t)dl);
+    return 1;
+}
+
+/* Exact decoded equality of two key records (the rare arm: a filter hit).
+ * 1 equal, 0 different, -1 OOM. */
+static YEP_NOINLINE int yep_dup_exact(const char* p, uint32_t krec, uint32_t orec,
+                                      const yeptris_tape_rec* recs, const uint8_t* esc_bits,
+                                      yep_key_scratch* scratch) {
+    uint64_t a = recs[krec];
+    uint64_t b = recs[orec];
+    uint32_t ao = (uint32_t)(a >> 32);
+    uint32_t al = (uint32_t)(a >> 8) & 0xFFFFFFu;
+    uint32_t bo = (uint32_t)(b >> 32);
+    uint32_t bl = (uint32_t)(b >> 8) & 0xFFFFFFu;
+    int ae = (esc_bits[krec >> 3] >> (krec & 7)) & 1;
+    int be = (esc_bits[orec >> 3] >> (orec & 7)) & 1;
+    if (!ae && !be) {
+        return yep_key_raw_eq(p, ao, al, bo, bl);
+    }
+    return yep_json_key_equal(p, ao, al, ae, bo, bl, be, scratch);
+}
+
+/* Skips one value record at recs[i] (a scalar or a whole closed container
+ * via the open record's matching-close link) and returns the next record
+ * index. Containers whose close precedes the scan end are always patched. */
+static inline size_t yep_dup_skip_value(size_t i, const yeptris_tape_rec* recs) {
+    uint8_t vk = (uint8_t)(recs[i] & 0xFFu);
+    if (vk == YEP_T_MAP_OPEN || vk == YEP_T_SEQ_OPEN) {
+        return (size_t)(uint32_t)(recs[i] >> 32) + 1;
+    }
+    return i + 1;
+}
+
+/* Exact comparison of the new key (krec) against every previous key of the
+ * map (records [open_rec+1, end), one key then one skipped value).
+ * Returns 1 duplicate, 0 none, -1 OOM. */
+static YEP_NOINLINE int yep_dup_verify(yep_dup_ctx* c, uint32_t open_rec, uint32_t end,
+                                       uint32_t krec, const char* p, const yeptris_tape_rec* recs,
+                                       const uint8_t* esc_bits) {
+    uint64_t kn = recs[krec];
+    uint32_t klen = (uint32_t)(kn >> 8) & 0xFFFFFFu;
+    uint32_t koff = (uint32_t)(kn >> 32);
+    int kesc = (esc_bits[krec >> 3] >> (krec & 7)) & 1;
+    size_t i = (size_t)open_rec + 1;
+    while (i < (size_t)end) {
+        uint64_t kr = recs[i];
+        if ((uint8_t)(kr & 0xFFu) == YEP_T_STR) {
+            uint32_t plen = (uint32_t)(kr >> 8) & 0xFFFFFFu;
+            int pesc = (esc_bits[i >> 3] >> (i & 7)) & 1;
+            if (!kesc && !pesc) {
+                /* unescaped keys: the raw length is the decoded length, so a
+                 * different length cannot be equal */
+                if (plen == klen && yep_key_raw_eq(p, koff, klen, (uint32_t)(kr >> 32), plen)) {
+                    return 1;
+                }
+            } else {
+                int eq = yep_dup_exact(p, krec, (uint32_t)i, recs, esc_bits, &c->scratch);
+                if (eq < 0) {
+                    return -1;
+                }
+                if (eq) {
+                    return 1;
+                }
+            }
+        }
+        i++;
+        if (i >= (size_t)end) {
+            break;
+        }
+        i = yep_dup_skip_value(i, recs);
+    }
+    return 0;
+}
+
+/* The two Bloom bit positions (one in each 64-bit half) of a key hash. */
+static inline uint64_t yep_dup_bit_lo(uint32_t h) {
+    return (uint64_t)1 << (h & 63);
+}
+
+static inline uint64_t yep_dup_bit_hi(uint32_t h) {
+    return (uint64_t)1 << ((h >> 16) & 63);
+}
+
+static YEP_NOINLINE void yep_dup_seed(yep_dup_ctx* c, int slot, uint32_t open_rec, uint32_t end,
+                                      uint32_t len, const char* p, const yeptris_tape_rec* recs,
+                                      const uint8_t* esc_bits);
+
+/* Escaped key on the small-map path: verify exactly (its decoded form may
+ * equal any previous key whatever its spelling) and set the Bloom bits
+ * from the DECODED content so a later equal unescaped key hits them.
+ * Returns 1 distinct, 0 duplicate, -1 OOM. */
+static YEP_NOINLINE int yep_dup_esc_key(yep_dup_ctx* c, int slot, uint32_t open_rec, uint32_t krec,
+                                        uint32_t koff, uint32_t klen, const char* p,
+                                        const yeptris_tape_rec* recs, const uint8_t* esc_bits) {
+    uint8_t n = c->n[slot];
+    int eq = yep_dup_verify(c, open_rec, krec, krec, p, recs, esc_bits);
+    if (eq < 0) {
+        return -1;
+    }
+    if (eq == 1) {
+        return 0;
+    }
+    uint32_t h = 0;
+    uint32_t dl = 0;
+    if (!yep_dup_small_hash(p, koff, klen, 1, &c->scratch, &h, &dl)) {
+        return -1;
+    }
+    if (dl < 16) {
+        uint32_t sh = 2 * dl;
+        uint32_t st = (c->lstate[slot] >> sh) & 3u;
+        if (st == 1) {
+            /* an unescaped length-first key was recorded without Bloom bits:
+             * seed it before marking this length seeded */
+            if (c->lnew_len[slot] == dl) {
+                uint64_t fr = recs[c->lnew_rec[slot]];
+                uint32_t fh =
+                    yep_dup_h4(yep_dup_w4(p, (uint32_t)(fr >> 32), (uint32_t)(fr >> 8) & 0xFFFFFFu),
+                               (uint32_t)(fr >> 8) & 0xFFFFFFu);
+                c->bloom_lo[slot] |= yep_dup_bit_lo(fh);
+                c->bloom_hi[slot] |= yep_dup_bit_hi(fh);
+            } else {
+                yep_dup_seed(c, slot, open_rec, krec, dl, p, recs, esc_bits);
+            }
+        }
+        c->lstate[slot] |= 3u << sh;
+    }
+    c->bloom_lo[slot] |= yep_dup_bit_lo(h);
+    c->bloom_hi[slot] |= yep_dup_bit_hi(h);
+    c->n[slot] = (uint8_t)(n + 1);
+    return 1;
+}
+
+/* The first key of decoded length L was recorded without hashing (its
+ * length alone proved it distinct). When the next key of length L
+ * arrives, seed the Bloom filter with that first key's bits by walking
+ * the map's records: the first unescaped key of raw length L is it.
+ * Returns 1 ok, -1 OOM. */
+static YEP_NOINLINE void yep_dup_seed(yep_dup_ctx* c, int slot, uint32_t open_rec, uint32_t end,
+                                      uint32_t len, const char* p, const yeptris_tape_rec* recs,
+                                      const uint8_t* esc_bits) {
+    size_t i = (size_t)open_rec + 1;
+    while (i < (size_t)end) {
+        uint64_t kr = recs[i];
+        if ((uint8_t)(kr & 0xFFu) == YEP_T_STR) {
+            uint32_t off = (uint32_t)(kr >> 32);
+            uint32_t kl = (uint32_t)(kr >> 8) & 0xFFFFFFu;
+            int esc = (esc_bits[i >> 3] >> (i & 7)) & 1;
+            if (!esc && kl == len) {
+                uint32_t h = yep_dup_h4(yep_dup_w4(p, off, kl), kl);
+                c->bloom_lo[slot] |= yep_dup_bit_lo(h);
+                c->bloom_hi[slot] |= yep_dup_bit_hi(h);
+                return;
+            }
+        }
+        i++;
+        if (i >= (size_t)end) {
+            break;
+        }
+        i = yep_dup_skip_value(i, recs);
+    }
+}
+
+/* The bucket: a mix of the key hash. */
+static inline uint32_t yep_dup_bucket(uint32_t hash) {
+    uint32_t h = hash * 0x9E3779B1u;
+    return h ^ (h >> 16);
+}
+
+/* Lazily initializes the in-context hash table (the first YEP_DUP_HDEFAULT
+ * slots) — only maps past YEP_DUP_LINEAR keys ever reach here. */
+static void yep_dup_ht_init(yep_dup_ctx* c) {
+    for (uint32_t i = 0; i < YEP_DUP_HDEFAULT; i++) {
+        c->inline_ht[i].map_rec = UINT32_MAX;
+    }
+    c->ht = c->inline_ht;
+    c->ht_cap = YEP_DUP_HDEFAULT;
+    c->ht_heap = 0;
+}
+
+/* Grows/rehashes the map-key hash table (power-of-two open addressing, the
+ * stored hash is the probe filter). 1 ok, 0 OOM. */
+static YEP_NOINLINE int yep_dup_ht_grow(yep_dup_ctx* c) {
+    uint32_t ncap = c->ht_cap * 2;
+    yep_dup_slot* nh = (yep_dup_slot*)yep_alloc(yep_system_allocator(), (size_t)ncap * sizeof(*nh));
+    if (nh == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < ncap; i++) {
+        nh[i].map_rec = UINT32_MAX;
+    }
+    uint32_t nmask = ncap - 1;
+    for (uint32_t i = 0; i < c->ht_cap; i++) {
+        yep_dup_slot* e = &c->ht[i];
+        if (e->map_rec == UINT32_MAX) {
+            continue;
+        }
+        uint32_t j = yep_dup_bucket(e->hash) & nmask;
+        while (nh[j].map_rec != UINT32_MAX) {
+            j = (j + 1) & nmask;
+        }
+        nh[j] = *e;
+    }
+    if (c->ht_heap) {
+        yep_free(yep_system_allocator(), c->ht);
+    }
+    c->ht = nh;
+    c->ht_cap = ncap;
+    c->ht_heap = 1;
+    return 1;
+}
+
+static void yep_dup_ht_insert(yep_dup_ctx* c, uint32_t map_rec, uint32_t rec, uint32_t hash) {
+    uint32_t mask = c->ht_cap - 1;
+    uint32_t j = yep_dup_bucket(hash) & mask;
+    while (c->ht[j].map_rec != UINT32_MAX) {
+        j = (j + 1) & mask;
+    }
+    c->ht[j].hash = hash;
+    c->ht[j].map_rec = map_rec;
+    c->ht[j].rec = rec;
+    c->ht_n++;
+}
+
+/* The map crosses YEP_DUP_LINEAR keys: insert its existing key records
+ * (walked off the tape: the container links skip values in O(1)) into the
+ * hash table and mark the frame hashed. Returns 1 ok, -1 OOM. */
+static YEP_NOINLINE int yep_dup_hash_transition(yep_dup_ctx* c, int slot, uint32_t open_rec,
+                                                uint32_t end, const char* p,
+                                                const yeptris_tape_rec* recs,
+                                                const uint8_t* esc_bits) {
+    if (c->ht == NULL) {
+        yep_dup_ht_init(c);
+    }
+    while ((uint64_t)(c->ht_n + YEP_DUP_LINEAR + 1) * 10 > (uint64_t)c->ht_cap * 7) {
+        if (!yep_dup_ht_grow(c)) {
+            return -1;
+        }
+    }
+    size_t i = (size_t)open_rec + 1;
+    while (i < (size_t)end) {
+        uint64_t kr = recs[i];
+        if ((uint8_t)(kr & 0xFFu) == YEP_T_STR) {
+            uint32_t off = (uint32_t)(kr >> 32);
+            uint32_t len = (uint32_t)(kr >> 8) & 0xFFFFFFu;
+            int esc = (esc_bits[i >> 3] >> (i & 7)) & 1;
+            uint32_t h;
+            if (!esc) {
+                h = yep_dup_hwide(p, off, len);
+            } else if (!yep_dup_wide_hash(p, off, len, 1, &c->scratch, &h)) {
+                return -1;
+            }
+            yep_dup_ht_insert(c, open_rec, (uint32_t)i, h);
+        }
+        i++;
+        if (i >= (size_t)end) {
+            break;
+        }
+        i = yep_dup_skip_value(i, recs);
+    }
+    c->n[slot] = 0xFF; /* hashed */
+    return 1;
+}
+
+/* Out-of-line hashed path (a map past YEP_DUP_LINEAR keys): probes/inserts
+ * by the wide key hash; a hash match runs the exact decoded compare.
+ * Returns 1 distinct (inserted), 0 duplicate, -1 OOM. */
+static YEP_NOINLINE int yep_dup_hash_key(yep_dup_ctx* c, int slot, uint32_t open_rec, uint32_t krec,
+                                         const char* p, const yeptris_tape_rec* recs,
+                                         const uint8_t* esc_bits) {
+    if (c->n[slot] != 0xFF) {
+        int tr = yep_dup_hash_transition(c, slot, open_rec, krec, p, recs, esc_bits);
+        if (tr < 0) {
+            return -1;
+        }
+    }
+    uint64_t kr = recs[krec];
+    uint32_t koff = (uint32_t)(kr >> 32);
+    uint32_t klen = (uint32_t)(kr >> 8) & 0xFFFFFFu;
+    int kesc = (esc_bits[krec >> 3] >> (krec & 7)) & 1;
+    uint32_t h;
+    if (!kesc) {
+        h = yep_dup_hwide(p, koff, klen);
+    } else if (!yep_dup_wide_hash(p, koff, klen, 1, &c->scratch, &h)) {
+        return -1;
+    }
+    while ((uint64_t)(c->ht_n + 1) * 10 > (uint64_t)c->ht_cap * 7) {
+        if (!yep_dup_ht_grow(c)) {
+            return -1;
+        }
+    }
+    uint32_t mask = c->ht_cap - 1;
+    uint32_t j = yep_dup_bucket(h) & mask;
+    for (;;) {
+        yep_dup_slot* e = &c->ht[j];
+        if (e->map_rec == UINT32_MAX) {
+            break;
+        }
+        if (e->map_rec == open_rec && e->hash == h) {
+            int eq = yep_dup_exact(p, krec, e->rec, recs, esc_bits, &c->scratch);
+            if (eq < 0) {
+                return -1;
+            }
+            if (eq) {
+                return 0;
+            }
+        }
+        j = (j + 1) & mask;
+    }
+    c->ht[j].hash = h;
+    c->ht[j].map_rec = open_rec;
+    c->ht[j].rec = krec;
+    c->ht_n++;
+    return 1;
+}
+
+/* The per-key duplicate check, inlined into the fused walk's key arm:
+ * 1 = distinct, 0 = duplicate, -1 = bail (OOM). koff/klen are the key
+ * record's content span (already in registers at the walk's key site). */
+static inline int yep_dup_key_check(yep_dup_ctx* c, int slot, uint32_t open_rec, uint32_t krec,
+                                    const char* p, const yeptris_tape_rec* recs,
+                                    const uint8_t* esc_bits, uint32_t koff, uint32_t klen) {
+    uint8_t n = c->n[slot];
+    if (n >= YEP_DUP_LINEAR) {
+        return yep_dup_hash_key(c, slot, open_rec, krec, p, recs, esc_bits);
+    }
+    if ((esc_bits[krec >> 3] >> (krec & 7)) & 1) {
+        return yep_dup_esc_key(c, slot, open_rec, krec, koff, klen, p, recs, esc_bits);
+    }
+    /* the length state: a decoded length never seen in this map cannot be
+     * a duplicate — record only the length and skip the hash (its Bloom
+     * bits are seeded lazily when the next key of that length arrives) */
+    if (klen < 16) {
+        uint32_t sh = 2 * klen;
+        uint32_t st = (c->lstate[slot] >> sh) & 3u;
+        if (st == 0) {
+            c->lstate[slot] |= 1u << sh;
+            c->lnew_rec[slot] = krec;
+            c->lnew_len[slot] = (uint8_t)klen;
+            c->n[slot] = (uint8_t)(n + 1);
+            return 1;
+        }
+        uint32_t h = yep_dup_h4(yep_dup_w4(p, koff, klen), klen);
+        uint64_t lo = yep_dup_bit_lo(h);
+        uint64_t hi = yep_dup_bit_hi(h);
+        if (st == 1) {
+            /* seed the length-first key's Bloom bits: usually it is the
+             * latest length-first key itself (no scan needed) */
+            if (c->lnew_len[slot] == klen) {
+                uint64_t fr = recs[c->lnew_rec[slot]];
+                uint32_t fh =
+                    yep_dup_h4(yep_dup_w4(p, (uint32_t)(fr >> 32), (uint32_t)(fr >> 8) & 0xFFFFFFu),
+                               (uint32_t)(fr >> 8) & 0xFFFFFFu);
+                c->bloom_lo[slot] |= yep_dup_bit_lo(fh);
+                c->bloom_hi[slot] |= yep_dup_bit_hi(fh);
+            } else {
+                yep_dup_seed(c, slot, open_rec, krec, klen, p, recs, esc_bits);
+            }
+            c->lstate[slot] |= 2u << sh;
+        }
+        if ((c->bloom_lo[slot] & lo) != 0 && (c->bloom_hi[slot] & hi) != 0) {
+            int eq = yep_dup_verify(c, open_rec, krec, krec, p, recs, esc_bits);
+            if (eq < 0) {
+                return -1;
+            }
+            if (eq == 1) {
+                return 0;
+            }
+        }
+        c->bloom_lo[slot] |= lo;
+        c->bloom_hi[slot] |= hi;
+        c->n[slot] = (uint8_t)(n + 1);
+        return 1;
+    }
+    uint32_t h = yep_dup_h4(yep_dup_w4(p, koff, klen), klen);
+    uint64_t lo = yep_dup_bit_lo(h);
+    uint64_t hi = yep_dup_bit_hi(h);
+    if ((c->bloom_lo[slot] & lo) != 0 && (c->bloom_hi[slot] & hi) != 0) {
+        int eq = yep_dup_verify(c, open_rec, krec, krec, p, recs, esc_bits);
+        if (eq < 0) {
+            return -1;
+        }
+        if (eq == 1) {
+            return 0;
+        }
+    }
+    c->bloom_lo[slot] |= lo;
+    c->bloom_hi[slot] |= hi;
+    c->n[slot] = (uint8_t)(n + 1);
+    return 1;
+}
+
 YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open,
                                           yeptris_json_tape* t, int strict_nums, int clean_only,
-                                          int reuse_block, int* span_overflow, uint8_t* esc_bits) {
+                                          int reuse_block, int* span_overflow, uint8_t* esc_bits,
+                                          int max_depth, yep_dup_ctx* dup) {
     if (span_overflow != NULL) {
         *span_overflow = 0;
     }
@@ -872,6 +1374,11 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
 
     recs[0] = ((uint64_t)0 << 32) | ((uint64_t)0 << 8) | YEP_T_DOC;
 
+    /* the open-container cap: the caller's max_depth (strict-JSON options
+     * face) or the walker's default YEP_JSON_WALK_DEPTH (#2032) */
+    int depth_limit =
+        (max_depth > 0 && max_depth < YEP_JSON_WALK_DEPTH) ? max_depth : YEP_JSON_WALK_DEPTH;
+
     uint8_t top_kind = p[open] == '[' ? 0 : 1;
     recs[1] =
         ((uint64_t)0 << 32) | ((uint64_t)0 << 8) | (top_kind ? YEP_T_MAP_OPEN : YEP_T_SEQ_OPEN);
@@ -879,6 +1386,13 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
     int depth = 1;
     open_at[0] = 1;
     kind[0] = top_kind;
+    if (dup != NULL && top_kind) {
+        dup->n[0] = 0; /* the root map's key state starts empty */
+        dup->bloom_lo[0] = 0;
+        dup->bloom_hi[0] = 0;
+        dup->lstate[0] = 0;
+        dup->lnew_len[0] = 0xFF;
+    }
 
     size_t i = open + 1;
     /* clean_only (parse_json's route): tabs and non-ASCII bytes REJECT
@@ -924,8 +1438,15 @@ YeptrisStatus yep_tape_walk_lenient_fused(const char* p, size_t len, size_t open
 
 #define LPUSH(k)                                                                                   \
     do {                                                                                           \
-        if (depth >= YEP_JSON_WALK_DEPTH) {                                                        \
+        if (depth >= depth_limit) {                                                                \
             goto lreject;                                                                          \
+        }                                                                                          \
+        if (dup != NULL && (k)) {                                                                  \
+            dup->n[depth] = 0; /* a nested map's key state starts empty (#2032) */                 \
+            dup->bloom_lo[depth] = 0;                                                              \
+            dup->bloom_hi[depth] = 0;                                                              \
+            dup->lstate[depth] = 0;                                                                \
+            dup->lnew_len[depth] = 0xFF;                                                           \
         }                                                                                          \
         recs[count] = ((uint64_t)0 << 32) | ((uint64_t)0 << 8) |                                   \
                       (uint64_t)((k) ? YEP_T_MAP_OPEN : YEP_T_SEQ_OPEN);                           \
@@ -1114,6 +1635,10 @@ lmapcolon: { /* the key verdict rides the walk: the just-emitted record IS the
               * instead of a post-parse full-tape re-walk (#739) */
     uint64_t kr_ = recs[count - 1];
     uint32_t kl_ = (uint32_t)(kr_ >> 8) & 0xFFFFFFu;
+    if (dup != NULL && yep_dup_key_check(dup, depth - 1, open_at[depth - 1], (uint32_t)(count - 1),
+                                         p, recs, esc_bits, (uint32_t)(kr_ >> 32), kl_) != 1) {
+        goto lreject; /* a duplicate (or OOM): the general strict walker owns the detail */
+    }
     if (kl_ + 2u > 1024u && !t->_long_key_known) {
         t->_long_key_known = 1;
         t->_long_key =
@@ -2264,7 +2789,8 @@ YEPTRIS_API YeptrisStatus yeptris_parse_json_tape_lenient(const char* source, si
          * this exact call already carried the route's verdicts as the
          * escape/C0 fallback, so acceptance is unchanged. */
         int overflow = 0;
-        int rc = yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0, &overflow, NULL);
+        int rc =
+            yep_tape_walk_lenient_fused(source, len, at, tape, 0, 0, 0, &overflow, NULL, 0, NULL);
         if (overflow) {
             /* a token at or past the record's 24-bit len field (16 MiB):
              * the record route refused it rather than mask it (#1819) —

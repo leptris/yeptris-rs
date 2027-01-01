@@ -22,8 +22,11 @@
 #include "common/error.h"
 #include "common/simd_text.h"
 #include "encoding/encoding.h"
+#include "memory/allocator.h"
 #include "parse/scalars.h"
+#include "parse/strict_json.h"
 #include "scan/json.h"
+#include "tape_in.h"
 
 /* yep_json_document's nesting cap: 255 nested containers (its virtual
  * root frame takes one of the 256 slots). The puller's stack carries
@@ -82,6 +85,11 @@ struct yeptris_json_pull {
     jp_frame frames[JP_MAX_STACK];
     int top;
     YeptrisEvent current;
+    /* #2032 strict-JSON options face */
+    unsigned char* owned; /* BOM TRANSCODE's puller-owned UTF-8 copy (freed on free) */
+    int allow_nonfinite;  /* emit NaN / Infinity / -Infinity / +Infinity words */
+    int raw_valid;        /* the last emitted event is a scalar with a raw span */
+    size_t raw_off, raw_len;
 };
 
 /* 1-based line/col of an arbitrary byte offset (the error position
@@ -198,7 +206,7 @@ static int jp_key_budget(const char* buf, size_t len, size_t* at) {
     return 0;
 }
 
-YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new(const char* buf, size_t len) {
+static struct yeptris_json_pull* jp_alloc(const char* buf, size_t len) {
     if (buf == NULL && len != 0) {
         return NULL;
     }
@@ -218,6 +226,15 @@ YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new(const char* buf, size_t 
     p->frames[0].kind = FR_ROOT;
     p->frames[0].phase = ROOT_VALUE;
     p->top = 0;
+    return p;
+}
+
+YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new(const char* buf, size_t len) {
+    struct yeptris_json_pull* p = jp_alloc(buf, len);
+    if (p == NULL) {
+        return NULL;
+    }
+    const char* b = p->buf;
 
     /* Verdict, in yeptris_parse_json's exact order (parse.c's strict
      * sequence): grammar first, then encoding when the gate trips. */
@@ -260,6 +277,114 @@ YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new(const char* buf, size_t 
     return p;
 }
 
+/* #2032: the strict-JSON options face. Verdict + structured detail come
+ * from the SAME validator/builder the parse face runs (parse/strict_json.c)
+ * — the route law — then the lazy event walk reads the accepted buffer. */
+YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new_ex(const char* buf, size_t len,
+                                                           const YeptrisJsonParseOptions* opts) {
+    yep_sjson_err_clear();
+    if (buf == NULL && len != 0) {
+        return NULL;
+    }
+    yep_sjson_opts o;
+    if (yep_sjson_opts_read(opts, &o) != YEPTRIS_OK) {
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0, "invalid JSON parse options");
+        return NULL;
+    }
+    struct yeptris_json_pull* p = jp_alloc(buf, len);
+    if (p == NULL) {
+        return NULL;
+    }
+    if ((size_t)len > o.max_bytes) {
+        YeptrisJsonError e;
+        memset(&e, 0, sizeof(e));
+        e.code = (uint32_t)YEPTRIS_JSON_ERR_LIMIT;
+        yep_sjson_err_set(&e);
+        p->status = YEPTRIS_ERROR_LIMIT;
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
+                      "document exceeds max_bytes (%zu)", o.max_bytes);
+        return p;
+    }
+    if ((size_t)len > (size_t)YEP_JSON_LEN_MAX) {
+        p->status = YEPTRIS_ERROR_ARG;
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0, YEP_JSON_LEN_REFUSED_MSG);
+        return p;
+    }
+    const char* base = p->buf;
+    size_t blen = len;
+    {
+        yep_encoding enc = YEP_ENC_UNKNOWN;
+        size_t bom = yep_bom_sniff((const unsigned char*)base, blen, &enc);
+        if (o.bom_policy == (uint32_t)YEPTRIS_JSON_BOM_REJECT) {
+            if (bom != 0) {
+                YeptrisJsonError e;
+                memset(&e, 0, sizeof(e));
+                e.code = (uint32_t)YEPTRIS_JSON_ERR_BOM;
+                e.offset = 0;
+                e.line = 1;
+                e.col = 1;
+                yep_sjson_err_set(&e);
+                p->status = YEPTRIS_ERROR_PARSE;
+                p->err_line = 1;
+                p->err_col = 1;
+                yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 1, 1, 0,
+                              "byte-order mark is not JSON whitespace");
+                return p;
+            }
+        } else if (o.bom_policy == (uint32_t)YEPTRIS_JSON_BOM_SKIP_UTF8) {
+            if (bom != 0 && enc == YEP_ENC_UTF8) {
+                base += bom;
+                blen -= bom;
+            }
+        } else { /* YEPTRIS_JSON_BOM_TRANSCODE */
+            if (bom != 0 && enc == YEP_ENC_UTF8) {
+                base += bom;
+                blen -= bom;
+            } else if (enc == YEP_ENC_UTF16LE || enc == YEP_ENC_UTF16BE || enc == YEP_ENC_UTF32LE ||
+                       enc == YEP_ENC_UTF32BE) {
+                size_t terr = 0;
+                size_t olen = 0;
+                int rc = yep_transcode_to_utf8(yep_system_allocator(), enc,
+                                               (const unsigned char*)(base + bom), blen - bom,
+                                               &p->owned, &olen, &terr);
+                if (rc != 0) {
+                    if (rc == -1) {
+                        p->status = YEPTRIS_ERROR_MEMORY;
+                        yep_error_set(yep_error_tls(), YEP_ERR_MEMORY, 0, 0, 0, "%s",
+                                      yep_error_string(YEP_ERR_MEMORY));
+                    } else {
+                        YeptrisJsonError e;
+                        memset(&e, 0, sizeof(e));
+                        e.code = (uint32_t)YEPTRIS_JSON_ERR_ENCODING;
+                        e.offset = bom + terr;
+                        yep_sjson_err_set(&e);
+                        p->status = YEPTRIS_ERROR_ENCODING;
+                        yep_error_set(yep_error_tls(), YEP_ERR_ENCODING, 0, 0, e.offset,
+                                      "ill-formed input encoding");
+                    }
+                    return p;
+                }
+                base = (const char*)p->owned;
+                blen = olen;
+            }
+        }
+    }
+    p->buf = base;
+    p->len = blen;
+    p->allow_nonfinite = (o.flags & YEPTRIS_JSON_F_ALLOW_NONFINITE) != 0;
+    int gated = blen > 0 && yep_text_active()->gate_scan(base, blen);
+    YeptrisStatus vst = yep_sjson_run(base, blen, 0, gated, &o, NULL);
+    if (vst != YEPTRIS_OK) {
+        YeptrisJsonError e;
+        p->status = vst;
+        if (yeptris_json_last_error(&e) == YEPTRIS_OK) {
+            p->err_line = e.line;
+            p->err_col = e.col;
+        }
+    }
+    return p;
+}
+
 /* Reserves cap bytes in the scratch arena; returns the write position
  * or NULL on allocation failure. */
 static char* jp_scratch_tail(struct yeptris_json_pull* p, size_t cap) {
@@ -281,6 +406,12 @@ static char* jp_scratch_tail(struct yeptris_json_pull* p, size_t cap) {
     return p->scratch + p->scratch_len;
 }
 
+static void jp_set_raw(struct yeptris_json_pull* p, size_t off, size_t len) {
+    p->raw_off = off;
+    p->raw_len = len;
+    p->raw_valid = 1;
+}
+
 /* One string SCALAR event: value decoded (escapes resolved through the
  * double-quote finisher, the DOM JSON builder's own decoder), borrowed
  * from buf when there is nothing to decode. Advances p->i past the
@@ -297,6 +428,7 @@ static int jp_string_event(struct yeptris_json_pull* p, YeptrisEvent* ev) {
     ev->type = YEPTRIS_EV_SCALAR;
     ev->style = YEPTRIS_STYLE_DOUBLE_QUOTED;
     jp_set_marks(p, start, p->i, ev);
+    jp_set_raw(p, start, p->i - start); /* #2032: raw token includes the quotes */
     if (esc) {
         uint32_t span = (uint32_t)(close - start - 1);
         char* dst = jp_scratch_tail(p, span);
@@ -370,6 +502,25 @@ static int jp_emit_value(struct yeptris_json_pull* p, YeptrisEvent* ev) {
     if (c == '"') {
         return jp_string_event(p, ev);
     }
+    if (p->allow_nonfinite && (c == 'N' || c == 'I' || c == '+' || c == '-')) {
+        size_t k = p->i;
+        int nf = yep_json_nonfinite(p->buf, p->len, &k);
+        if (nf != 0) {
+            size_t start = p->i;
+            p->i = k;
+            memset(ev, 0, sizeof(*ev));
+            ev->type = YEPTRIS_EV_SCALAR;
+            ev->style = YEPTRIS_STYLE_PLAIN;
+            ev->implicit = 1;
+            ev->value = p->buf + start;
+            ev->value_len = k - start;
+            jp_set_marks(p, start, k, ev);
+            jp_set_raw(p, start, k - start);
+            return 1;
+        }
+        /* not a non-finite word: '-' falls to the number arm; the rest are
+         * unreachable on the validated inputs the puller accepts */
+    }
     if (c == '-' || (c >= '0' && c <= '9')) {
         size_t start = p->i;
         if (!yep_json_number(p->buf, p->len, &p->i)) {
@@ -383,6 +534,7 @@ static int jp_emit_value(struct yeptris_json_pull* p, YeptrisEvent* ev) {
         ev->value = p->buf + start;
         ev->value_len = p->i - start;
         jp_set_marks(p, start, p->i, ev);
+        jp_set_raw(p, start, p->i - start);
         return 1;
     }
     if (c == 't' || c == 'f' || c == 'n') {
@@ -399,6 +551,7 @@ static int jp_emit_value(struct yeptris_json_pull* p, YeptrisEvent* ev) {
         ev->value = p->buf + start;
         ev->value_len = p->i - start;
         jp_set_marks(p, start, p->i, ev);
+        jp_set_raw(p, start, p->i - start);
         return 1;
     }
     p->status = YEPTRIS_ERROR_INTERNAL; /* validated input: unreachable */
@@ -441,6 +594,7 @@ static int jp_step(struct yeptris_json_pull* p, YeptrisEvent* ev) {
     if (p->status != YEPTRIS_OK) {
         return 0;
     }
+    p->raw_valid = 0; /* only a scalar emission re-arms the raw span below */
     for (;;) {
         switch (p->step) {
         case JP_STREAM_START:
@@ -586,9 +740,25 @@ YEPTRIS_API YeptrisStatus yeptris_json_pull_status(const YeptrisJsonPullParser p
     return pull->status;
 }
 
+YEPTRIS_API int yeptris_json_pull_raw(const YeptrisJsonPullParser pull, size_t* off, size_t* len) {
+    if (pull == NULL || !pull->raw_valid) {
+        return 0;
+    }
+    if (off != NULL) {
+        *off = pull->raw_off;
+    }
+    if (len != NULL) {
+        *len = pull->raw_len;
+    }
+    return 1;
+}
+
 YEPTRIS_API void yeptris_json_pull_free(YeptrisJsonPullParser pull) {
     if (pull == NULL) {
         return;
+    }
+    if (pull->owned != NULL) {
+        yep_free(yep_system_allocator(), pull->owned);
     }
     free(pull->scratch);
     free(pull);

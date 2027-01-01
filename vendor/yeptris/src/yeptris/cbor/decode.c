@@ -976,6 +976,7 @@ typedef struct {
     uint8_t style;
     uint8_t implicit;
     uint8_t tag_id;
+    uint8_t bstr; /* 1 = a byte string (mt 2): never a text map key */
     const unsigned char* p;
     uint32_t n;
     size_t next;
@@ -992,8 +993,18 @@ static inline int cbor_plain_scalar(yep_cdec* c, size_t i, cbor_pscalar* out, ch
     if (mt == 4 || mt == 5 || mt == 6 || ai == 31 || ai >= 28) {
         return 0;
     }
+    /* Major type 7's ai is the payload shape, not an argument width:
+     * the float/simple arms below read their own bytes. Letting the
+     * shared argument read run for mt 7 consumed the float's bytes
+     * once here and again in the switch (a half float advanced 4
+     * bytes instead of 3), misaligning every token after a float or
+     * simple(N) pair value in the fused arm (the ruby CBOR dump/load
+     * round trip of a 300-row record corpus: ill-formed UTF-8 read at
+     * byte 73 where the stream's next token sat — the same
+     * misalignment as the byte-string key bug above, in the same
+     * fused pair arm). */
     uint64_t arg = ai;
-    if (ai >= 24) {
+    if (mt != 7 && ai >= 24) {
         static const uint8_t nbytes[4] = {1, 2, 4, 8};
         size_t nb = nbytes[ai - 24];
         if (c->len - i < nb) {
@@ -1010,6 +1021,7 @@ static inline int cbor_plain_scalar(yep_cdec* c, size_t i, cbor_pscalar* out, ch
     out->style = YEP_STYLE_PLAIN;
     out->implicit = 1;
     out->tag_id = 0;
+    out->bstr = 0;
     switch (mt) {
     case 0:
         if (arg > (uint64_t)INT64_MAX) {
@@ -1043,6 +1055,7 @@ static inline int cbor_plain_scalar(yep_cdec* c, size_t i, cbor_pscalar* out, ch
         out->kind = 0;
         out->style = YEP_STYLE_DOUBLE_QUOTED;
         out->implicit = 0;
+        out->bstr = (uint8_t)(mt == 2);
         out->p = p + i;
         out->n = (uint32_t)arg;
         out->next = i + (size_t)arg;
@@ -1125,8 +1138,14 @@ static int cbor_fused_pair(yep_cdec* c) {
     if (!cbor_plain_scalar(c, c->i, &ks, kbuf)) {
         return 0;
     }
-    if (ks.kind != 0 || ks.style != YEP_STYLE_DOUBLE_QUOTED) {
-        return 0; /* only text keys: lenient non-text keys and strict gates use the grammar */
+    if (ks.kind != 0 || ks.style != YEP_STYLE_DOUBLE_QUOTED || ks.bstr) {
+        /* only TEXT keys: a byte-string key is a non-text key — the
+         * grammar renders it as the diagnostic text h'..' (mt 2 and mt 3
+         * share the span shape, so the style alone cannot tell them
+         * apart: the bstr bit is the discriminator, added when the fused
+         * pair arm materialized a1 41 01 02's key as a raw 0x01 byte
+         * instead of h'01' — the py CBOR face's pinned render) */
+        return 0;
     }
     if (!cbor_plain_scalar(c, ks.next, &vs, vbuf)) {
         return 0;
