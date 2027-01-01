@@ -1108,6 +1108,29 @@ void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n) {
     wr_maybe_flush(w);
 }
 
+/* Block scalar header hints, in libyaml's write_block_scalar_hints
+ * order: the explicit indentation digit FIRST when the body opens on a
+ * space or a break (the pad is ambiguous then), then the chomping
+ * indicator ('-' strip / '+' keep / none clip). libyaml/Psych write
+ * `|2-`, never `|-2`. */
+static void emit_block_hints(yep_writer* w, const char* p, uint32_t len) {
+    uint32_t trail = 0;
+    while (trail < len && p[len - 1 - trail] == '\n') {
+        trail++;
+    }
+    uint32_t body = len - trail;
+    /* the digit spells the pad (#903: '2' at the default indent, the
+     * caller's level otherwise; F6MC's leading-blank folded bodies) */
+    if (body > 0 && (p[0] == ' ' || p[0] == '\n')) {
+        wr_byte(w, (char)('0' + w->indent));
+    }
+    if (trail == 0) {
+        wr_byte(w, '-');
+    } else if (trail > 1) {
+        wr_byte(w, '+');
+    }
+}
+
 /* Literal block: header at the cursor, body lines at parent_col+indent.
  * The explicit indicator spells the pad when it is ambiguous because
  * the pad is defined as parent_col+indent everywhere (the contract
@@ -1122,20 +1145,11 @@ static void emit_literal(yep_writer* w, const yep_dnode* n, int parent_col) {
     }
     uint32_t body = len - trail;
     wr_byte(w, '|');
-    if (trail == 0) {
-        wr_byte(w, '-');
-    } else if (trail > 1) {
-        wr_byte(w, '+');
-    }
     /* libyaml's indicator rules (#290 family 4): the explicit indent
      * appears when the first body line starts with a space or is
      * blank — the base indent is unambiguous otherwise (the pad is
-     * parent_col+indent by contract; F6MC's leading-blank folded
-     * bodies). The digit spells the pad (#903: '2' at the default
-     * indent, the caller's level otherwise). */
-    if (body > 0 && (p[0] == ' ' || p[0] == '\n')) {
-        wr_byte(w, (char)('0' + w->indent));
-    }
+     * parent_col+indent by contract) — and precedes the chomp mark */
+    emit_block_hints(w, p, len);
     wr_byte(w, '\n');
     int pad = parent_col + w->indent;
     wr_indent(w, pad);
@@ -1169,6 +1183,75 @@ static void emit_literal(yep_writer* w, const yep_dnode* n, int parent_col) {
      * every pass GROW one break.) */
     for (uint32_t i = 0; i < trail; i++) {
         wr_byte(w, '\n');
+    }
+}
+
+/* Folded block scalar: header at the cursor, folded body lines at
+ * parent_col+indent. libyaml's write_folded_scalar law (emitter.c):
+ * content breaks are written as breaks (a break after a non-empty
+ * line gains an extra break when the next line is not blank — that is
+ * how a blank line stays a blank line), and an interior single space
+ * on a line whose column is past best_width folds into a break and
+ * re-indent (the space is consumed). Column accounting is the
+ * writer's own (wr_* primitives count characters like libyaml), so
+ * the fold decision reads w->col exactly where libyaml reads
+ * emitter->column. */
+static void emit_folded(yep_writer* w, const yep_dnode* n, int parent_col) {
+    yep_view vdec = wv(w, n->value);
+    const char* p = (const char*)vdec.p;
+    uint32_t len = vdec.len;
+    wr_byte(w, '>');
+    emit_block_hints(w, p, len);
+    wr_byte(w, '\n');
+    int pad = parent_col + w->indent;
+    int fold_width = w->best_width;
+    int breaks = 1;
+    int leading_spaces = 1;
+    uint32_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\n') {
+            if (!breaks && !leading_spaces) {
+                uint32_t k = i;
+                while (k < len && p[k] == '\n') {
+                    k++;
+                }
+                /* a following blank or end-of-value keeps the break
+                 * single; any other content line gains the extra
+                 * break that preserves the blank line */
+                if (k < len && p[k] != ' ' && p[k] != '\t' && p[k] != '\n') {
+                    wr_byte(w, '\n');
+                }
+            }
+            wr_byte(w, '\n');
+            breaks = 1;
+            i++;
+            continue;
+        }
+        if (breaks) {
+            wr_indent(w, pad);
+            leading_spaces = (c == ' ' || c == '\t');
+            breaks = 0;
+        }
+        if (c == ' ' && (i + 1 >= len || p[i + 1] != ' ') && w->col > fold_width) {
+            wr_byte(w, '\n');
+            wr_indent(w, pad);
+            i++;
+            continue;
+        }
+        uint32_t cw = 1;
+        if (c >= 0x80) {
+            /* one UTF-8 character: the column counts characters */
+            cw = (c & 0xE0u) == 0xC0u   ? 2u
+                 : (c & 0xF0u) == 0xE0u ? 3u
+                 : (c & 0xF8u) == 0xF0u ? 4u
+                                        : 1u;
+            if (i + cw > len) {
+                cw = len - i;
+            }
+        }
+        wr_put_nonl(w, p + i, cw);
+        i += cw;
     }
 }
 
@@ -1359,6 +1442,8 @@ static void emit_canonical_scalar(yep_writer* w, const yep_dnode* n) {
  * pass derives it exactly once; the wet pass consumes the recorded
  * byte and skips the multiline/blockable/safety analysis entirely. */
 enum { YEP_SC_NOTHING = 0, YEP_SC_PLAIN, YEP_SC_SQ, YEP_SC_DQ, YEP_SC_LITERAL, YEP_SC_TILDE };
+/* psych_yaml additions (appended so the existing codes keep their values) */
+enum { YEP_SC_FOLDED = 7, YEP_SC_SQ_TAGGED = 8 };
 #define YEP_SC_MEMO_MIN 32u /* bytes; derive-below, memoize-above */
 
 /* U+0085 is a break (only its \\N escape is byte-stable), U+FEFF raw is
@@ -1430,6 +1515,541 @@ static wr_block_facts WR_NOINLINE wr_block_scan(const char* p, uint32_t n) {
     return f;
 }
 
+/* ---- Psych YAMLTree scalar-style parity (yeptris_emit_options.
+ * psych_yaml) --------------------------------------------------
+ * A string scalar's style is Psych's visit_String law
+ * (psych/visitors/yaml_tree.rb) followed by libyaml's analyze /
+ * select degradation (libyaml emitter.c). The helpers below answer
+ * the visit_String predicates over bytes; psych_str_route composes
+ * them and applies the degradation order:
+ *     PLAIN -> SQ when plain is not allowed
+ *     SQ    -> DQ when !single_quoted_allowed
+ *     LITERAL/FOLDED -> DQ when !block_allowed, in flow, or in a
+ *                       simple key
+ *     simple key + multiline (any break) -> DQ
+ */
+static int psych_word_byte(unsigned char c) {
+    /* Ruby [[:word:]] at a leading byte: ASCII alnum / '_', or a
+     * non-ASCII byte (a Unicode letter/digit start) */
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' ||
+           c >= 0x80;
+}
+
+/* /^[^[:word:]][^"]*$/ */
+static int psych_head_nonword(const char* p, uint32_t len) {
+    if (len == 0 || psych_word_byte((unsigned char)p[0])) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        if (p[i] == '"') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* /\A0[0-7]*[89]/ — the octal-looking-with-8/9 rule */
+static int psych_octalish(const char* p, uint32_t len) {
+    if (len < 2 || p[0] != '0') {
+        return 0;
+    }
+    uint32_t i = 1;
+    while (i < len && p[i] >= '0' && p[i] <= '7') {
+        i++;
+    }
+    return i < len && (p[i] == '8' || p[i] == '9');
+}
+
+static int psych_ieq(const char* p, uint32_t len, const char* lit) {
+    uint32_t n = (uint32_t)strlen(lit);
+    if (n != len) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)p[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (unsigned char)(a + 32);
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (unsigned char)(b + 32);
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* the visit_String prefix class: [[:alpha:]]_[:space:]!@#$%^&*(){}<>|/\~;= */
+static int psych_tok_class(unsigned char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80) {
+        return 1;
+    }
+    if (c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+        return 1;
+    }
+    switch (c) {
+    case '!':
+    case '@':
+    case '#':
+    case '$':
+    case '%':
+    case '^':
+    case '&':
+    case '*':
+    case '(':
+    case ')':
+    case '{':
+    case '}':
+    case '<':
+    case '>':
+    case '|':
+    case '/':
+    case '\\':
+    case '~':
+    case ';':
+    case '=':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* string.match?(%r{^[^\d.:-]?[[:alpha:]_\s!@#$%\^&*(){}<>|/\\~;=]+}) or /\n/ */
+static int psych_tok_first(const char* p, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) {
+        if (p[i] == '\n') {
+            return 1;
+        }
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (psych_tok_class((unsigned char)p[0])) {
+        return 1; /* the optional atom backtracks to empty */
+    }
+    unsigned char c = (unsigned char)p[0];
+    if ((c >= '0' && c <= '9') || c == '.' || c == ':' || c == '-') {
+        return 0;
+    }
+    return len > 1 && psych_tok_class((unsigned char)p[1]);
+}
+
+static int psych_is_hex(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* INTEGER_LEGACY = /^(?:[-+]?0b[_,]*[0-1][0-1_,]*|[-+]?0[_,]*[0-7][0-7_,]*
+ *   |[-+]?(?:0|[1-9](?:[0-9]|,[0-9]|_[0-9])*)|[-+]?0x[_,]*[0-9a-fA-F][0-9a-fA-F_,]*)$/ */
+static int psych_is_int_legacy(const char* p, uint32_t len) {
+    uint32_t i = 0;
+    if (i < len && (p[i] == '-' || p[i] == '+')) {
+        i++;
+    }
+    if (i >= len) {
+        return 0;
+    }
+    if (p[i] != '0') {
+        if (p[i] < '1' || p[i] > '9') {
+            return 0;
+        }
+        uint32_t j = i + 1;
+        while (j < len) {
+            if (p[j] >= '0' && p[j] <= '9') {
+                j++;
+                continue;
+            }
+            if ((p[j] == ',' || p[j] == '_') && j + 1 < len && p[j + 1] >= '0' && p[j + 1] <= '9') {
+                j += 2;
+                continue;
+            }
+            break;
+        }
+        return j == len;
+    }
+    if (i + 1 == len) {
+        return 1; /* "0" */
+    }
+    if (p[i + 1] == 'b') {
+        uint32_t j = i + 2;
+        while (j < len && (p[j] == ',' || p[j] == '_')) {
+            j++;
+        }
+        if (j >= len || (p[j] != '0' && p[j] != '1')) {
+            return 0;
+        }
+        j++;
+        while (j < len && (p[j] == '0' || p[j] == '1' || p[j] == ',' || p[j] == '_')) {
+            j++;
+        }
+        return j == len;
+    }
+    if (p[i + 1] == 'x') {
+        uint32_t j = i + 2;
+        while (j < len && (p[j] == ',' || p[j] == '_')) {
+            j++;
+        }
+        if (j >= len || !psych_is_hex((unsigned char)p[j])) {
+            return 0;
+        }
+        j++;
+        while (j < len && (psych_is_hex((unsigned char)p[j]) || p[j] == ',' || p[j] == '_')) {
+            j++;
+        }
+        return j == len;
+    }
+    /* old octal [-+]?0[_,]*[0-7][0-7_,]* */
+    uint32_t j = i + 1;
+    while (j < len && (p[j] == ',' || p[j] == '_')) {
+        j++;
+    }
+    if (j >= len || p[j] < '0' || p[j] > '7') {
+        return 0;
+    }
+    j++;
+    while (j < len && ((p[j] >= '0' && p[j] <= '7') || p[j] == ',' || p[j] == '_')) {
+        j++;
+    }
+    return j == len;
+}
+
+/* FLOAT = /^(?:[-+]?([0-9][0-9_,]*)?\.[0-9]*([eE][-+][0-9]+)?)$/ (a bare
+ * "." / "+." is returned as a String by tokenize's own guard) */
+static int psych_is_float(const char* p, uint32_t len) {
+    uint32_t i = 0;
+    if (i < len && (p[i] == '-' || p[i] == '+')) {
+        i++;
+    }
+    uint32_t int_len = 0;
+    if (i < len && p[i] >= '0' && p[i] <= '9') {
+        i++;
+        int_len = 1;
+        while (i < len && ((p[i] >= '0' && p[i] <= '9') || p[i] == '_' || p[i] == ',')) {
+            i++;
+            int_len++;
+        }
+    }
+    if (i >= len || p[i] != '.') {
+        return 0;
+    }
+    i++;
+    uint32_t frac_len = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9') {
+        i++;
+        frac_len++;
+    }
+    if (int_len == 0 && frac_len == 0) {
+        return 0; /* "." and "+." are strings */
+    }
+    if (i < len && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if (i >= len || (p[i] != '-' && p[i] != '+')) {
+            return 0;
+        }
+        i++;
+        uint32_t es = i;
+        while (i < len && p[i] >= '0' && p[i] <= '9') {
+            i++;
+        }
+        if (i == es) {
+            return 0;
+        }
+    }
+    return i == len;
+}
+
+/* sexagesimal ^[-+]?[0-9][0-9_]*(:[0-5]?[0-9]){1,2}$ and its float
+ * twin ending \.[0-9_]*$ */
+static int psych_is_sexagesimal(const char* p, uint32_t len) {
+    uint32_t i = 0;
+    if (i < len && (p[i] == '-' || p[i] == '+')) {
+        i++;
+    }
+    if (i >= len || p[i] < '0' || p[i] > '9') {
+        return 0;
+    }
+    i++;
+    while (i < len && ((p[i] >= '0' && p[i] <= '9') || p[i] == '_')) {
+        i++;
+    }
+    int groups = 0;
+    while (i < len && p[i] == ':') {
+        if (groups == 2) {
+            return 0;
+        }
+        i++;
+        if (i + 1 < len && p[i] >= '0' && p[i] <= '5' && p[i + 1] >= '0' && p[i + 1] <= '9') {
+            i += 2;
+        } else if (i < len && p[i] >= '0' && p[i] <= '9') {
+            i += 1;
+        } else {
+            return 0;
+        }
+        groups++;
+    }
+    if (groups == 0) {
+        return 0;
+    }
+    if (i < len && p[i] == '.') {
+        i++;
+        while (i < len && ((p[i] >= '0' && p[i] <= '9') || p[i] == '_')) {
+            i++;
+        }
+    }
+    return i == len;
+}
+
+/* TIME / date: the ISO date (YYYY-M(M)-D(D)) and the timestamp shape
+ * tokenize resolves to Time/Date (a non-String) */
+static int psych_is_time_or_date(const char* p, uint32_t len) {
+    uint32_t i = 0;
+    int neg = 0;
+    if (i < len && p[i] == '-') {
+        neg = 1;
+        i++;
+    }
+    uint32_t ds = i;
+    while (i < len && p[i] >= '0' && p[i] <= '9' && i - ds < 5) {
+        i++;
+    }
+    if (i - ds != 4 || i >= len || p[i] != '-') {
+        return 0;
+    }
+    i++;
+    int m = 0, ml = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9' && ml < 2) {
+        m = m * 10 + (p[i] - '0');
+        i++;
+        ml++;
+    }
+    if (ml == 0 || i >= len || p[i] != '-') {
+        return 0;
+    }
+    i++;
+    int dd = 0, dl = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9' && dl < 2) {
+        dd = dd * 10 + (p[i] - '0');
+        i++;
+        dl++;
+    }
+    if (dl == 0 || m < 1 || m > 12 || dd < 1 || dd > 31) {
+        return 0;
+    }
+    if (i == len) {
+        return !neg; /* the bare date (Date.strptime) */
+    }
+    /* timestamp: (T|t|\s+)HH:MM:SS(.frac)?(\s*(Z|[-+]\d{1,2}(:?\d\d)?))? */
+    if (p[i] == 'T' || p[i] == 't') {
+        i++;
+    } else if (p[i] == ' ' || p[i] == '\t') {
+        while (i < len && (p[i] == ' ' || p[i] == '\t')) {
+            i++;
+        }
+    } else {
+        return 0;
+    }
+    int hl = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9' && hl < 2) {
+        i++;
+        hl++;
+    }
+    if (hl == 0 || i + 5 >= len || p[i] != ':' || p[i + 3] != ':') {
+        return 0;
+    }
+    for (uint32_t k = 1; k <= 4; k++) {
+        if (k == 2) {
+            continue;
+        }
+        if (p[i + k] < '0' || p[i + k] > '9') {
+            return 0;
+        }
+    }
+    i += 6;
+    if (i < len && p[i] == '.') {
+        i++;
+        while (i < len && p[i] >= '0' && p[i] <= '9') {
+            i++;
+        }
+    }
+    while (i < len && (p[i] == ' ' || p[i] == '\t')) {
+        i++;
+    }
+    if (i == len) {
+        return 1;
+    }
+    if (p[i] == 'Z') {
+        return i + 1 == len;
+    }
+    if (p[i] == '+' || p[i] == '-') {
+        i++;
+        int tl = 0;
+        while (i < len && p[i] >= '0' && p[i] <= '9' && tl < 2) {
+            i++;
+            tl++;
+        }
+        if (tl == 0) {
+            return 0;
+        }
+        if (i < len && p[i] == ':') {
+            i++;
+        }
+        int ul = 0;
+        while (i < len && p[i] >= '0' && p[i] <= '9' && ul < 2) {
+            i++;
+            ul++;
+        }
+        return i == len && (ul == 0 || ul == 2);
+    }
+    return 0;
+}
+
+/* Psych::ScalarScanner#tokenize: "does the token stay a String?" */
+static int psych_tokenize_is_string(const char* p, uint32_t len) {
+    if (len == 0) {
+        return 0; /* nil */
+    }
+    if (psych_tok_first(p, len)) {
+        if (len > 5) {
+            return 1;
+        }
+        unsigned char c0 = (unsigned char)p[0];
+        unsigned char l0 = (c0 >= 'A' && c0 <= 'Z') ? (unsigned char)(c0 + 32) : c0;
+        if (l0 != 'y' && l0 != 't' && l0 != 'o' && l0 != 'n' && l0 != 'f' && l0 != '~') {
+            return 1;
+        }
+        if (len == 1 && p[0] == '~') {
+            return 0; /* nil */
+        }
+        if (psych_ieq(p, len, "null")) {
+            return 0;
+        }
+        if (psych_ieq(p, len, "yes") || psych_ieq(p, len, "true") || psych_ieq(p, len, "on")) {
+            return 0;
+        }
+        if (psych_ieq(p, len, "no") || psych_ieq(p, len, "false") || psych_ieq(p, len, "off")) {
+            return 0;
+        }
+        return 1;
+    }
+    if (psych_is_time_or_date(p, len)) {
+        return 0;
+    }
+    if (psych_ieq(p, len, ".inf") || psych_ieq(p, len, "+.inf") || psych_ieq(p, len, "-.inf") ||
+        psych_ieq(p, len, ".nan")) {
+        return 0;
+    }
+    if (len >= 2 && p[0] == ':') {
+        return 0; /* a Symbol */
+    }
+    if (psych_is_sexagesimal(p, len)) {
+        return 0;
+    }
+    if (psych_is_float(p, len)) {
+        return 0;
+    }
+    if (psych_is_int_legacy(p, len)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* libyaml's block_allowed for one scalar (analyze_scalar): non-empty
+ * content, no trailing space, no CR, no blank before a break, no
+ * special characters (the caller already routed specials to DQ). */
+static int psych_block_allowed(const char* p, uint32_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    unsigned char last = (unsigned char)p[len - 1];
+    if (last == ' ' || last == '\t') {
+        return 0;
+    }
+    wr_block_facts bf = wr_block_scan(p, len);
+    return bf.nonws && !bf.has_cr && !bf.space_break;
+}
+
+/* The Psych string-style route for one scalar (tag str, no explicit
+ * tag, psych_yaml set): visit_String selection, then libyaml's
+ * select_scalar_style degradation. */
+static uint8_t psych_str_route(yep_writer* w, const char* p, uint32_t len, int as_key) {
+    /* libyaml's special characters (TAB included) disarm every style
+     * but DQ; the engine's dq-forced scan covers everything but TAB */
+    if (yep_scan_dq_forced(p, len) || (len > 0 && memchr(p, '\t', len) != NULL)) {
+        return YEP_SC_DQ;
+    }
+    int has_nl = 0;
+    int internal_nl = 0; /* /\n(?!\Z)/: any newline not at the very end */
+    for (uint32_t i = 0; i < len; i++) {
+        if (p[i] == '\n') {
+            has_nl = 1;
+            if (i != len - 1) {
+                internal_nl = 1;
+            }
+        }
+    }
+    int multiline = has_nl;
+    uint8_t style;
+    if (len == 0) {
+        style = YEP_SC_SQ; /* tokenize("") -> nil */
+    } else if (internal_nl) {
+        style = YEP_SC_LITERAL;
+    } else if (len == 2 && p[0] == '<' && p[1] == '<') {
+        style = YEP_SC_SQ_TAGGED;
+    } else if (len == 1 && (p[0] == 'y' || p[0] == 'Y' || p[0] == 'n' || p[0] == 'N')) {
+        style = YEP_SC_DQ;
+    } else if (w->psych_line_width >= 0 && len > (uint32_t)w->psych_line_width) {
+        style = YEP_SC_FOLDED;
+    } else if (psych_head_nonword(p, len)) {
+        style = YEP_SC_DQ;
+    } else if (!psych_tokenize_is_string(p, len) || psych_octalish(p, len)) {
+        style = YEP_SC_SQ;
+    } else {
+        style = YEP_SC_PLAIN;
+    }
+    if (as_key && multiline) {
+        return YEP_SC_DQ; /* simple_key_context && multiline */
+    }
+    if (style == YEP_SC_PLAIN) {
+        int allowed = (len > 0 && yep_style_plain_safe(p, len));
+        if (allowed && w->in_flow) {
+            /* flow_plain_allowed: the flow indicators disarm PLAIN */
+            for (uint32_t i = 0; i < len; i++) {
+                switch (p[i]) {
+                case ',':
+                case '?':
+                case '[':
+                case ']':
+                case '{':
+                case '}':
+                case ':':
+                    allowed = 0;
+                    break;
+                default:
+                    break;
+                }
+                if (!allowed) {
+                    break;
+                }
+            }
+        }
+        if (!allowed) {
+            style = YEP_SC_SQ; /* block/flow plain not allowed */
+        }
+        if (len == 0 && (w->in_flow || as_key)) {
+            style = YEP_SC_SQ;
+        }
+    }
+    if (style == YEP_SC_SQ && !writer_sq_allowed(p, len)) {
+        style = YEP_SC_DQ;
+    }
+    if ((style == YEP_SC_LITERAL || style == YEP_SC_FOLDED) &&
+        (!psych_block_allowed(p, len) || w->in_flow || as_key)) {
+        style = YEP_SC_DQ;
+    }
+    return style;
+}
+
 /* The flow arm below is a per-byte switch ON PURPOSE (#904 item 4's
  * measured skip): the stopset SIMD kernel variant was measured at
  * ~+3% median on flow-json emit (the only shape that enters the arm;
@@ -1437,7 +2057,17 @@ static wr_block_facts WR_NOINLINE wr_block_scan(const char* p, uint32_t n) {
  * touching the hot derive path, and within run noise under a loaded
  * machine. PERF-LEDGER carries the numbers. */
 static uint8_t sc_route(yep_writer* w, const char* p, uint32_t len, int as_key, uint8_t sty_in,
-                        int has_tag, int no_exotic, int plain_fact) {
+                        int has_tag, int no_exotic, int plain_fact, int psych_str, int psych_null) {
+    /* psych_yaml: a string scalar (no explicit tag) takes Psych's
+     * visit_String style and libyaml's degradation, overriding the
+     * recorded/built style (the dump lane's Psych parity); a null
+     * scalar is Psych's empty scalar (nothing after "a:" / "-") */
+    if (w->psych_yaml && psych_str) {
+        return psych_str_route(w, p, len, as_key);
+    }
+    if (w->psych_yaml && psych_null) {
+        return YEP_SC_NOTHING;
+    }
     /* DQ-preservation rides the recorded style (#352 tail cell): a
      * scalar recorded double-quoted at parse stays double-quoted at
      * emit, and ANY rides the switch's default arm — for sty_in 3 and
@@ -1684,6 +2314,9 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
         return;
     }
     (void)0;
+    const int psych_str = w->psych_yaml && n->tag.len == 0 && n->tag_id == (uint8_t)YEPTRIS_TAG_STR;
+    const int psych_null =
+        w->psych_yaml && n->tag.len == 0 && n->tag_id == (uint8_t)YEPTRIS_TAG_NULL;
     uint8_t route;
     /* The memo pays only for LONG scalars: the derive cost scales with
      * len (safety walk, quote scans) while the memo is a fixed store +
@@ -1694,15 +2327,20 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
      * memoized long scalars, in visit order either way. */
     if (w->sc_dec != NULL && len >= YEP_SC_MEMO_MIN) {
         if (w->dry) {
-            route =
-                sc_route(w, p, len, as_key, n->style, n->tag.len > 0, n->no_exotic, n->plain_ok);
+            route = sc_route(w, p, len, as_key, n->style, n->tag.len > 0, n->no_exotic, n->plain_ok,
+                             psych_str, psych_null);
             w->sc_dec[w->sc_i] = route;
         } else {
             route = w->sc_dec[w->sc_i];
         }
         w->sc_i++;
     } else {
-        route = sc_route(w, p, len, as_key, n->style, n->tag.len > 0, n->no_exotic, n->plain_ok);
+        route = sc_route(w, p, len, as_key, n->style, n->tag.len > 0, n->no_exotic, n->plain_ok,
+                         psych_str, psych_null);
+    }
+    if (route == YEP_SC_SQ_TAGGED) {
+        wr_put(w, "!!str ", 6); /* Psych visit_String's '<<' tag */
+        route = YEP_SC_SQ;
     }
     switch (route) {
     case YEP_SC_NOTHING:
@@ -1768,6 +2406,9 @@ static void emit_scalar(yep_writer* w, const yep_dnode* n, int parent_col, int a
     }
     case YEP_SC_LITERAL:
         emit_literal(w, n, parent_col);
+        break;
+    case YEP_SC_FOLDED:
+        emit_folded(w, n, parent_col);
         break;
     default: {
         /* #1923: libyaml's double-quoted fold walk — the same block-width
@@ -2763,7 +3404,7 @@ static void emit_flow_n(yep_emitter* em, const yep_dnode* n) {
      * always renders flow (the catch-55 law), so no block walk can be
      * entered with the flag set. */
     w->flow_item = 0;
-    if (w->seg != NULL && !w->json && !w->canonical && w->doc_ascii == 1) {
+    if (w->seg != NULL && !w->json && !w->canonical && w->doc_ascii == 1 && !w->psych_yaml) {
         emit_flow_asm(em, n);
         return;
     }
@@ -2874,9 +3515,9 @@ static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int c
     const int doc_clean = w->doc_ascii == 1;
     const yep_dnode* kn0 = yep_dom_node(d, child);
     const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
-    if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments && vn0 != NULL &&
-        kn0->kind == 0 && kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
-        kn0->count == 0 && kn0->plain_ok) {
+    if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments && !w->psych_yaml &&
+        vn0 != NULL && kn0->kind == 0 && kn0->style == 1 && kn0->anchor.len == 0 &&
+        kn0->tag.len == 0 && kn0->count == 0 && kn0->plain_ok) {
         /* The member's OTHER arms — the general body's remaining simple
          * shapes, each proven by the exact predicates its own path
          * consults. They sit in their own branch ON PURPOSE: the plain
@@ -3144,8 +3785,10 @@ static void WR_NOINLINE emit_block_member(yep_emitter* em, uint32_t child, int c
          * trailing space — libyaml's null rendering (#290) */
         if (vn->kind == 0 || vn->kind == 3 || vn->flow || vn->count == 0) {
             int empty_plain = vn->kind == 0 && vn->style == 1 && vn->anchor.len == 0 &&
-                              vn->tag.len == 0 && wv(w, vn->value).len == 0 && !w->canonical &&
-                              !w->json;
+                              vn->tag.len == 0 &&
+                              (wv(w, vn->value).len == 0 ||
+                               (w->psych_yaml && vn->tag_id == (uint8_t)YEPTRIS_TAG_NULL)) &&
+                              !w->canonical && !w->json;
             if (!empty_plain) {
                 wr_byte(w, ' ');
             }
@@ -3210,7 +3853,8 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
      * route flags, the width and fold options, the document's purity) are
      * read once; oom and force_flow are re-read after every member. */
     int fast = doc_clean && !w->dry && w->sink == NULL && w->grow && !w->bounded && !w->oom &&
-               !w->canonical && !w->json && !w->force_flow && !w->preserve_comments;
+               !w->canonical && !w->json && !w->force_flow && !w->preserve_comments &&
+               !w->psych_yaml;
     while (fast) {
         const char* sv_input = w->sv_input;
         const char* sv_arena = w->sv_arena;
@@ -3503,7 +4147,7 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
         pair++;
         /* the member writer cannot touch the route facts read above; the
          * two it can set are re-read here */
-        fast = !w->oom && !w->force_flow;
+        fast = !w->oom && !w->force_flow && !w->psych_yaml;
     }
     while (child != UINT32_MAX) {
         /* #352: the flat plain member specialist — tiny scalar pairs
@@ -3535,10 +4179,10 @@ static void emit_block_map_n(yep_emitter* em, const yep_dnode* n, int content_co
         }
         const yep_dnode* kn0 = yep_dom_node(d, child);
         const yep_dnode* vn0 = yep_dom_node(d, kn0->next_sibling);
-        if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments && vn0 != NULL &&
-            kn0->kind == 0 && kn0->style == 1 && kn0->anchor.len == 0 && kn0->tag.len == 0 &&
-            kn0->count == 0 && vn0->kind == 0 && vn0->style == 1 && vn0->anchor.len == 0 &&
-            vn0->tag.len == 0 && vn0->count == 0) {
+        if (!w->canonical && !w->json && !w->force_flow && !w->preserve_comments &&
+            !w->psych_yaml && vn0 != NULL && kn0->kind == 0 && kn0->style == 1 &&
+            kn0->anchor.len == 0 && kn0->tag.len == 0 && kn0->count == 0 && vn0->kind == 0 &&
+            vn0->style == 1 && vn0->anchor.len == 0 && vn0->tag.len == 0 && vn0->count == 0) {
             yep_view kv = wv(w, kn0->value);
             yep_view vv = wv(w, vn0->value);
             /* the member's start column: after a written newline the
@@ -3666,8 +4310,8 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
                 wr_indent(w, content_col); /* the comment lines reset the cursor */
             }
         }
-        if (!w->canonical && !w->json && !w->preserve_comments && cn->kind == 0 && cn->style == 1 &&
-            cn->anchor.len == 0 && cn->tag.len == 0 && cn->count == 0) {
+        if (!w->canonical && !w->json && !w->preserve_comments && !w->psych_yaml && cn->kind == 0 &&
+            cn->style == 1 && cn->anchor.len == 0 && cn->tag.len == 0 && cn->count == 0) {
             /* the SCALAR item line in one write: the break, the indent, the
              * dash — and the value when its route is the general path's
              * PLAIN (the block member's plain arm's law: plain_ok, and
@@ -3745,7 +4389,9 @@ static void emit_block_seq_n(yep_emitter* em, const yep_dnode* n, int content_co
             wr_indent(w, content_col);
         }
         if (cn->kind == 0 && cn->style == 1 && cn->anchor.len == 0 && cn->tag.len == 0 &&
-            wv(w, cn->value).len == 0 && !w->canonical && !w->json) {
+            (wv(w, cn->value).len == 0 ||
+             (w->psych_yaml && cn->tag_id == (uint8_t)YEPTRIS_TAG_NULL)) &&
+            !w->canonical && !w->json) {
             wr_put(w, "-\n", 2); /* libyaml: a null item is a bare dash */
             idx++;
             child = cn->next_sibling;
@@ -4263,6 +4909,116 @@ static void emit_json_node_p(yep_emitter* em, const yep_dnode* n) {
     emit_canonical_scalar(w, n);
 }
 
+/* ---- Psych/libyaml canonical document (psych_yaml + canonical) ----
+ * libyaml's emitter with emitter->canonical set: every collection is
+ * a flow collection written one member per line at best_indent per
+ * nesting level, mappings use explicit "? key" / ": value" lines,
+ * every member and element carries a trailing comma, the closing
+ * bracket sits at the owner's column (root at 0), and every scalar is
+ * double-quoted — string scalars bare, typed scalars (int / float /
+ * bool) behind the non-specific "!" tag, null as `!!null ""`. Strings
+ * fold at best_width with the continuation re-indented one level past
+ * the entry column (libyaml's double-quoted fold walk, the same
+ * emit_dq_ex the block lanes ride). The libyaml yaml_emit_options
+ * canonical matrix (short/wrap/long/multiline/lead-multiline/
+ * special × indentation 2 / 4) pins the bytes. */
+static void emit_pc_node(yep_emitter* em, const yep_dnode* n, int indent_col);
+
+static void emit_pc_scalar(yep_emitter* em, const yep_dnode* n, int indent_col) {
+    yep_writer* w = &em->w;
+    if (n->kind == YEP_DOM_ALIAS) {
+        emit_alias_ex(em, n);
+        return;
+    }
+    if (n->tag.len > 0) {
+        emit_tag(w, n);
+    }
+    if (n->anchor.len > 0) {
+        emit_anchor_ex(em, n);
+    }
+    yep_view vdec = wv(w, n->value);
+    const char* p = (const char*)vdec.p;
+    uint32_t len = vdec.len;
+    int fold_col = indent_col + w->indent;
+    if (n->tag.len == 0) {
+        uint8_t tag = n->tag_id;
+        if (tag == YEPTRIS_TAG_NULL) {
+            wr_put(w, "!!null \"\"", 9);
+            return;
+        }
+        if (tag == YEPTRIS_TAG_INT || tag == YEPTRIS_TAG_FLOAT || tag == YEPTRIS_TAG_BOOL) {
+            /* typed scalars: non-specific "!" tag + double-quoted value
+             * ("! \"7\"" / "! \"true\"") */
+            wr_put(w, "! ", 2);
+            emit_dq_ex(w, p, len, fold_col, w->best_width);
+            return;
+        }
+    }
+    emit_dq_ex(w, p, len, fold_col, w->best_width);
+}
+
+static void emit_pc_node(yep_emitter* em, const yep_dnode* n, int indent_col) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    if (n == NULL) {
+        return;
+    }
+    if (n->kind == YEP_DOM_SCALAR || n->kind == YEP_DOM_ALIAS) {
+        emit_pc_scalar(em, n, indent_col);
+        return;
+    }
+    int map = n->kind == YEP_DOM_MAPPING;
+    if (n->tag.len > 0) {
+        emit_tag(w, n); /* writes its own trailing space */
+    }
+    if (n->anchor.len > 0) {
+        emit_anchor_ex(em, n); /* writes its own trailing space */
+    }
+    wr_byte(w, map ? '{' : '[');
+    if (n->count == 0) {
+        wr_byte(w, map ? '}' : ']');
+        return;
+    }
+    wr_byte(w, '\n');
+    int child_indent = indent_col + w->indent;
+    if (map) {
+        uint32_t c = n->first_child;
+        while (c != UINT32_MAX) {
+            const yep_dnode* kn = yep_dom_node(d, c);
+            if (kn == NULL) {
+                break;
+            }
+            const yep_dnode* vn =
+                kn->next_sibling != UINT32_MAX ? yep_dom_node(d, kn->next_sibling) : NULL;
+            wr_indent(w, child_indent);
+            wr_put(w, "? ", 2);
+            emit_pc_node(em, kn, child_indent);
+            wr_byte(w, '\n');
+            wr_indent(w, child_indent);
+            wr_put(w, ": ", 2);
+            if (vn != NULL) {
+                emit_pc_node(em, vn, child_indent);
+            } else {
+                wr_put(w, "!!null \"\"", 9); /* malformed pair: libyaml's empty null */
+            }
+            wr_put(w, ",\n", 2);
+            c = vn != NULL ? vn->next_sibling : UINT32_MAX;
+        }
+    } else {
+        for (uint32_t c = n->first_child; c != UINT32_MAX; c = yep_dom_node(d, c)->next_sibling) {
+            const yep_dnode* cn = yep_dom_node(d, c);
+            if (cn == NULL) {
+                break;
+            }
+            wr_indent(w, child_indent);
+            emit_pc_node(em, cn, child_indent);
+            wr_put(w, ",\n", 2);
+        }
+    }
+    wr_indent(w, indent_col);
+    wr_byte(w, map ? '}' : ']');
+}
+
 /* One YAML document of the set: the shared per-document body of the
  * combined emit and the multi-document stream writer (#2032). `multi`
  * forces the explicit start marker. */
@@ -4270,18 +5026,44 @@ static void emit_yaml_doc(yep_emitter* em, uint32_t i, int multi) {
     yep_writer* w = &em->w;
     const yep_dom* d = em->doc->dom;
     const yep_dnode* root = yep_dom_node(d, d->docs[i]);
+    if (w->yaml_version) {
+        /* the YAML directive line opens the document; a directive
+         * requires an explicit "---" marker (Psych's header option) */
+        wr_put(w, w->yaml_version == 12 ? "%YAML 1.2\n" : "%YAML 1.1\n", 10);
+    }
     if (w->preserve_comments) {
         (void)wr_cmt_leading(em, d->docs[i], 0);
     }
-    if (multi || w->explicit_doc_start) {
+    if (multi || w->explicit_doc_start || w->yaml_version) {
         /* libyaml parity: a scalar root rides the marker line
-         * ("--- 42"); collections take the marker alone */
-        wr_put(
-            w,
-            (w->explicit_doc_start && root != NULL && root->kind == YEP_DOM_SCALAR && !root->flow)
-                ? "--- "
-                : "---\n",
-            4);
+         * ("--- 42"); collections take the marker alone. Psych's
+         * canonical form puts even a scalar root on its own line. */
+        wr_put(w,
+               ((w->explicit_doc_start || w->yaml_version) && root != NULL &&
+                root->kind == YEP_DOM_SCALAR && !root->flow && !(w->psych_yaml && w->canonical) &&
+                !(w->psych_yaml && root->tag.len == 0 && root->tag_id == (uint8_t)YEPTRIS_TAG_NULL))
+                   ? "--- "
+                   : "---\n",
+               4);
+    }
+    if (w->psych_yaml && w->canonical) {
+        /* Psych/libyaml canonical document (emit_pc_node above) */
+        int saved_flow = w->in_flow;
+        w->in_flow = 1; /* flow emission: tag/anchor validity checks */
+        if (root != NULL) {
+            emit_pc_node(em, root, 0);
+        }
+        w->in_flow = saved_flow;
+        if (w->last != '\n') {
+            wr_byte(w, '\n');
+        }
+        if (w->preserve_comments) {
+            wr_cmt_trailing(em, d->docs[i]);
+        }
+        if (w->explicit_doc_end) {
+            wr_put(w, "...\n", 4);
+        }
+        return;
     }
     if (root != NULL && (root->kind == 1 || root->kind == 2) && !root->flow && !w->canonical &&
         root->count > 0 && (root->tag.len > 0 || root->anchor.len > 0)) {

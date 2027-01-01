@@ -26,5 +26,5 @@ jobs:
     uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
     with:
       binding: yeptris-rs
-      engine_ref: v0.6.129
+      engine_ref: v0.6.130
       report_only: true

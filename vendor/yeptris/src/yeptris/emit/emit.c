@@ -120,6 +120,35 @@ static int opts_explicit_doc_end(const yeptris_emit_options* opts) {
     return opts->explicit_doc_end != 0;
 }
 
+static int opts_yaml_version(const yeptris_emit_options* opts) {
+    /* size-versioned: 0 = no directive; only 11 / 12 spell one */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, yaml_version) + sizeof(int))) {
+        return 0;
+    }
+    return (opts->yaml_version == 11 || opts->yaml_version == 12) ? opts->yaml_version : 0;
+}
+
+static int opts_psych_yaml(const yeptris_emit_options* opts) {
+    /* size-versioned: OFF by default — every older caller keeps the
+     * engine's default scalar routing byte-for-byte */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, psych_yaml) + sizeof(int))) {
+        return 0;
+    }
+    return opts->psych_yaml != 0;
+}
+
+static int opts_psych_line_width(const yeptris_emit_options* opts) {
+    /* size-versioned: below -1 = line_width not given (the default
+     * libyaml behavior: no folded style selection) */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, psych_line_width) + sizeof(int))) {
+        return -2;
+    }
+    return opts->psych_line_width;
+}
+
 static yep_encoding opts_encoding(const yeptris_emit_options* opts) {
     /* size-versioned (#1951): the encoding field is the LAST appended
      * one — a caller compiled against the smaller struct keeps UTF-8,
@@ -202,6 +231,9 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.explicit_doc_end = opts_explicit_doc_end(opts);
+    em.w.yaml_version = opts_yaml_version(opts);
+    em.w.psych_yaml = opts_psych_yaml(opts);
+    em.w.psych_line_width = opts_psych_line_width(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -370,6 +402,9 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.explicit_doc_end = opts_explicit_doc_end(opts);
+    em.w.yaml_version = opts_yaml_version(opts);
+    em.w.psych_yaml = opts_psych_yaml(opts);
+    em.w.psych_line_width = opts_psych_line_width(opts);
     em.w.col = 0;
     em.w.sv_input = ((const yeptris_document*)handle)->dom->input_base;
     em.w.sv_arena = ((const yeptris_document*)handle)->dom->str;
@@ -432,7 +467,7 @@ static int yep_yaml_ytape_route(yeptris_document* doc, const yeptris_emit_option
     if (opts_canonical(opts) || opts_doc_marker(opts) || opts_width(opts) != 80 ||
         opts_indent(opts) != 2 || !opts_block_fold(opts) || opts_prefer_single_quotes(opts) ||
         opts_preserve_comments(opts) || opts_encoding(opts) != YEP_ENC_UTF8 ||
-        opts_explicit_doc_end(opts)) {
+        opts_explicit_doc_end(opts) || opts_yaml_version(opts) || opts_psych_yaml(opts)) {
         return 0;
     }
     int answered = 0;
@@ -480,6 +515,9 @@ static int yep_yaml_ytape_route(yeptris_document* doc, const yeptris_emit_option
         em.w.prefer_single_quotes = 0;
         em.w.preserve_comments = 0;
         em.w.explicit_doc_end = 0;
+        em.w.yaml_version = 0;
+        em.w.psych_yaml = 0;
+        em.w.psych_line_width = -2;
         em.w.col = 0;
         em.w.sv_input = t->input;
         em.w.sv_arena = NULL;
@@ -604,6 +642,9 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.explicit_doc_end = opts_explicit_doc_end(opts);
+    em.w.yaml_version = opts_yaml_version(opts);
+    em.w.psych_yaml = opts_psych_yaml(opts);
+    em.w.psych_line_width = opts_psych_line_width(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -797,6 +838,9 @@ static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, 
     em->w.prefer_single_quotes = 0;
     em->w.preserve_comments = 0;
     em->w.explicit_doc_end = 0; /* #2032: JSON serializers ignore the option */
+    em->w.yaml_version = 0;     /* JSON carries no YAML directive */
+    em->w.psych_yaml = 0;
+    em->w.psych_line_width = -2;
     em->w.col = 0;
     em->w.sv_input = NULL;
     em->w.sv_arena = NULL;
@@ -1032,6 +1076,9 @@ char* yep_serialize_json_pretty_ex(const yeptris_document* doc, size_t* len, con
     em.w.prefer_single_quotes = 0;
     em.w.preserve_comments = 0;
     em.w.explicit_doc_end = 0; /* #2032: JSON serializers ignore the option */
+    em.w.yaml_version = 0;     /* JSON carries no YAML directive */
+    em.w.psych_yaml = 0;
+    em.w.psych_line_width = -2;
     em.w.col = 0;
     em.w.sv_input = doc->dom->input_base;
     em.w.sv_arena = doc->dom->str;
@@ -1146,6 +1193,9 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
     em.w.explicit_doc_end = opts_explicit_doc_end(opts);
+    em.w.yaml_version = opts_yaml_version(opts);
+    em.w.psych_yaml = opts_psych_yaml(opts);
+    em.w.psych_line_width = opts_psych_line_width(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -1335,6 +1385,9 @@ YEPTRIS_API YeptrisStatus yeptris_ydoc_writer_document(yeptris_ydoc_writer* w, Y
     em.w.canonical = opts_canonical(e);
     em.w.explicit_doc_start = opts_doc_marker(e);
     em.w.explicit_doc_end = opts_explicit_doc_end(e);
+    em.w.yaml_version = opts_yaml_version(e);
+    em.w.psych_yaml = opts_psych_yaml(e);
+    em.w.psych_line_width = opts_psych_line_width(e);
     em.w.json = 0;
     em.w.json_compact = 0;
     em.w.json_pretty = 0;
