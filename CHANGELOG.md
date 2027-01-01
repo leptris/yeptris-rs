@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Psych yaml_emit_options parity — header, psych styles, folded blocks ([#269](https://github.com/leptris/yeptris-rs/pull/269)) by @[object]
+
+### Other
+
+- The engine at v0.6.130 (lockstep with C v0.6.130) by @[object]
+
 ### Fixed
 
 - Gate the JMES value layout asserts to 64-bit so 32-bit targets compile by @[object]
