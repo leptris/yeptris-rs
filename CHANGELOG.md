@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- 0.6.129 (lockstep with C v0.6.128 — vendor snapshot refresh) by @[object]
+- Sync vendored libyeptris comments after SOTA cleanup by @[object]
+
 ### Added
 
 - Expose the TOML parse face and the JMESPath query face (issue #237) by @[object]
