@@ -16,17 +16,21 @@
 #include "resolve/resolver.h" /* yep_tag_id + the resolver vtable (the tape
                                  replay's fused builders type through it) */
 
+#include "memory/bounded.h" /* the bounded-parse caps' arithmetic (SSOT) */
+
 /* The bounded-parse caps: each node consumes at least one input byte
  * (the grammar guarantees it), so len + 1024 is airtight for valid
  * documents; docs and anchors are sparser still. The arena copies
  * content the input already paid for (folds, tags, anchors) — generous
  * 128x covers pathological tag expansion while still bounding any
- * loop bug linearly in the input. */
+ * loop bug linearly in the input. The arithmetic lives in
+ * memory/bounded.h so the engine's tag-composition budget reads the
+ * same constants (docs/security.md). */
 static int cap_nodes(const yep_dom* d) {
-    return d->input_len == 0 || (size_t)d->ncount <= d->input_len + 1024;
+    return yep_bound_nodes_ok(d->input_len, d->ncount);
 }
 static int cap_arena(const yep_dom* d, uint32_t need) {
-    return d->input_len == 0 || (size_t)(d->str_len + need) <= d->input_len * 128 + (1u << 20);
+    return yep_bound_bytes_ok(d->input_len, d->str_len, need);
 }
 
 /* Doubling with the uint32 ceiling (the audit's wrap finding): the old
@@ -905,6 +909,67 @@ int dom_raw_scalar_text(yep_dom* d, const char* s, uint32_t n, uint8_t style, ui
     return dom_raw_scalar_place(d, sv, style, implicit, tag_id);
 }
 
+int dom_raw_pair(yep_dom* d, const unsigned char* kp, uint32_t kn, const unsigned char* vp,
+                 uint32_t vn, int v_borrowed, uint8_t v_style, uint8_t v_implicit,
+                 uint8_t v_tag_id) {
+    if (!dom_tape_room(d, 2)) {
+        return 0;
+    }
+    const uint32_t top = d->stack[d->depth - 1];
+    if (d->nodes[top].kind != YEP_DOM_MAPPING || d->map_pending_key[d->depth - 1]) {
+        return 0;
+    }
+    yep_sview ksv, vsv;
+    if (kn == 0) {
+        ksv.off = 0;
+        ksv.len = 0;
+    } else {
+        if (d->input_base == NULL ||
+            (size_t)((const char*)kp - d->input_base) + kn > d->input_len) {
+            return 0;
+        }
+        ksv.off = (uint32_t)((const char*)kp - d->input_base);
+        ksv.len = kn;
+    }
+    if (vn == 0) {
+        vsv.off = 0;
+        vsv.len = 0;
+    } else if (v_borrowed) {
+        if (d->input_base == NULL ||
+            (size_t)((const char*)vp - d->input_base) + vn > d->input_len) {
+            return 0;
+        }
+        vsv.off = (uint32_t)((const char*)vp - d->input_base);
+        vsv.len = vn;
+    } else {
+        char* dst = yep_dom_str_tail(d, vn);
+        if (dst == NULL) {
+            return 0;
+        }
+        memcpy(dst, vp, vn);
+        vsv = yep_dom_str_commit(d, vn);
+    }
+    const uint32_t kid = d->ncount;
+    const uint32_t vid = kid + 1;
+    yep_dnode knode = dom_tape_node(ksv, 0, YEP_STYLE_DOUBLE_QUOTED, 0, 0, 0);
+    yep_dnode vnode = dom_tape_node(vsv, 0, v_style, v_implicit, 0, v_tag_id);
+    knode.next_sibling = vid;
+    d->nodes[kid] = knode;
+    d->nodes[vid] = vnode;
+    d->ncount = vid + 1;
+    yep_dnode* p = &d->nodes[top];
+    if (p->count == 0) {
+        p->first_child = kid;
+    } else {
+        d->nodes[p->last_child].next_sibling = kid;
+    }
+    p->last_child = vid;
+    p->count += 2;
+    d->child_cache_id = UINT32_MAX;
+    d->child_cache_len = 0;
+    return 1;
+}
+
 int dom_tape_open(yep_dom* d, const yep_view* key, const int memo) {
     if (!dom_tape_room(d, 2) || d->depth >= YEP_DOM_MAX_DEPTH) {
         return 0;
@@ -1074,7 +1139,7 @@ int dom_reserve_total(yep_dom* d, uint32_t total) {
         return 1;
     }
     /* the bounded-parse cap, on the target: a node consumes an input byte */
-    if (d->input_len != 0 && (size_t)total > d->input_len + 1024) {
+    if (!yep_bound_nodes_ok(d->input_len, total)) {
         return 0;
     }
     const uint32_t cap = total > UINT32_MAX - 63u ? UINT32_MAX : (total + 63u) & ~63u;

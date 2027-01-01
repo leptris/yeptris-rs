@@ -382,6 +382,16 @@ static int drain_json_route(const char* yaml, size_t len, int schema_compat, yep
     if (!yep_json_document(yaml, len, &verr)) {
         return 1; /* not strict JSON: YAML flow, tags, or junk — engine */
     }
+    /* the strict-JSON charset gate (issue #2020): well-formed UTF-8 —
+     * JSON allows DEL and the noncharacters the YAML c-printable set
+     * excludes, so only well-formedness applies on this route (the
+     * parse_json entry's own law) */
+    if (yep_text_active()->gate_scan(yaml, len)) {
+        size_t uerr = 0;
+        if (!yep_utf8_validate((const unsigned char*)yaml, len, &uerr)) {
+            return -2; /* invalid encoding: PARSE-class on the value faces */
+        }
+    }
     const yep_allocator* sys = yep_system_allocator();
     yep_dom* dom = yep_dom_create(sys);
     if (dom == NULL) {
@@ -456,10 +466,23 @@ int yep_values_from_input(const char* yaml, size_t len, int schema_compat, yep_v
         if (looks_strict_json(data, data_len)) {
             int jrc = drain_json_route(data, data_len, schema_compat, out);
             if (jrc <= 0) {
-                prc_final = (jrc == 0) ? 0 : -1;
+                prc_final = (jrc == 0) ? 0 : (jrc == -1 ? -1 : -2);
                 break;
             }
             /* fall through: engine */
+        }
+        /* The YAML charset gate (issue #2020): the value faces feed the
+         * same engine as the parse routes and must refuse the same
+         * ill-formed UTF-8 / non-printable bytes the parse front-end
+         * refuses (raw NUL, C0 controls, DEL, C1 except NEL, U+FFFE and
+         * U+FFFF) — PARSE-class here, the value faces' documented
+         * failure class. Pure gate-safe ASCII skips the validator. */
+        if (yep_text_active()->gate_scan(data, data_len)) {
+            size_t gverr = 0;
+            if (!yep_printable_validate((const unsigned char*)data, data_len, &gverr)) {
+                prc_final = -2;
+                break;
+            }
         }
         /* Unicode breaks (NEL/LS/PS) normalize to '\n' BEFORE the
          * engine, exactly as the parse entry's front-end does
@@ -514,14 +537,26 @@ int yep_values_from_input(const char* yaml, size_t len, int schema_compat, yep_v
                          .on_block_item = NULL};
         /* strict JSON carries no anchors: no nametab reserve needed */
         yep_engine_front_done(eng);
-        if (yep_engine_run(eng, data, data_len, &sink) == 0 && transform(c, &store) == 0) {
+        int run_rc = yep_engine_run(eng, data, data_len, &sink);
+        yep_err_code ec = YEP_ERR_NONE;
+        if (run_rc != 0) {
+            const yep_error* ee = yep_engine_error(eng);
+            if (ee != NULL) {
+                ec = ee->code;
+            }
+        }
+        if (run_rc == 0 && transform(c, &store) == 0) {
             prc = 0;
-        } else if (c->oom) {
+        } else if (c->oom || ec == YEP_ERR_MEMORY) {
+            /* the ctx's own OOM or the engine's failure memory (incl. the
+             * bounded-parse cap's YEPTRIS_ERROR_MEMORY: the value faces
+             * report it as MEMORY like the parse route, not PARSE) */
             prc = -1;
         }
         yep_engine_destroy(eng);
         yep_rec_free(&store);
         if (prc != 0) {
+            prc_final = prc; /* -1 = MEMORY, -2 = the PARSE-class failures */
             yep_value_ctx_free(c);
             break;
         }

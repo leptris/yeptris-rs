@@ -126,8 +126,14 @@ YEPTRIS_API void yeptris_plan_result_free(yeptris_plan_result* r);
 
 /* Result accessors: rows, and per-column kind + typed arrays. The
  * arrays hold `rows` entries; NULL markers are the per-column u8
- * bitmap (1 = null/missing). String columns expose spans into the
- * tape's source. */
+ * bitmap (1 = null/missing). String columns expose two shapes:
+ *   - the tape leg's offs/lens are RAW spans into the tape's source
+ *     (JSON escapes intact; zero-copy, exactly the tape's STR spans);
+ *   - yeptris_plan_result_strs is the DOM leg's decoded (ptr,len)
+ *     view array (NULL on the tape leg);
+ *   - yeptris_plan_result_str_view is the DECODED view for either
+ *     leg (zero-copy when the span carries no escapes), the route-law
+ *     face (#2022 — both legs answer the same bytes). */
 YEPTRIS_API size_t yeptris_plan_result_rows(const yeptris_plan_result* r);
 YEPTRIS_API int yeptris_plan_result_kind(const yeptris_plan_result* r, size_t col);
 YEPTRIS_API const int64_t* yeptris_plan_result_ints(const yeptris_plan_result* r, size_t col);
@@ -144,6 +150,28 @@ typedef struct yeptris_plan_str {
 YEPTRIS_API const yeptris_plan_str* yeptris_plan_result_strs(const yeptris_plan_result* r,
                                                              size_t col);
 YEPTRIS_API const uint8_t* yeptris_plan_result_nulls(const yeptris_plan_result* r, size_t col);
+
+/* The DECODED content of string entry `entry` in column `col`
+ * (#2022). The entry index is the flat lane index: a row for a scalar
+ * column, `seq_offs[row] + k` for a list column (the index
+ * str_offs/str_lens/strs use). The same decoded bytes answer on BOTH
+ * legs — the route law: the tape leg resolves the JSON escapes a raw
+ * span carries ('\n', '\uXXXX' incl. surrogate pairs), the DOM leg
+ * answers the document's own decoded scalar.
+ *
+ * Zero-copy: a tape-leg entry whose span carries no escape sequence
+ * borrows the tape's source buffer (`owned == 0`, no allocation); a
+ * DOM-leg entry always borrows the document (`owned == 0`); an
+ * escaped tape span decodes into a heap buffer the view owns
+ * (`owned == 1`; release with yeptris_string_view_free). A null slot
+ * answers an empty borrowed view (p NULL, len 0) — check the row's
+ * nulls bitmap to tell null from empty.
+ *
+ * Statuses: YEPTRIS_OK, YEPTRIS_ERROR_ARG (NULL r/out, out-of-range
+ * col or entry, or a non-STR column), YEPTRIS_ERROR_MEMORY (the
+ * escaped decode allocation failed). On failure *out is zeroed. */
+YEPTRIS_API YeptrisStatus yeptris_plan_result_str_view(const yeptris_plan_result* r, size_t col,
+                                                       size_t entry, YeptrisStringView* out);
 
 /* #1947 list columns: for a list column the flat typed lanes above
  * hold sum(seq_lens) entries; per row, offs[row] is the first flat

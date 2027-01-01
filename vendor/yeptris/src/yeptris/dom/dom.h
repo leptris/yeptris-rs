@@ -25,6 +25,7 @@
 #include "common/nametab.h"
 #include "dom/mapindex.h"
 #include "memory/allocator.h"
+#include "memory/bounded.h" /* the bounded-parse caps (the DOM and the engine share them) */
 #include "memory/pool.h"
 #include "parse/events.h"
 
@@ -367,6 +368,17 @@ int dom_raw_scalar_span(yep_dom* d, const unsigned char* p, uint32_t n, int borr
                         uint8_t implicit, uint8_t tag_id);
 int dom_raw_scalar_text(yep_dom* d, const char* s, uint32_t n, uint8_t style, uint8_t implicit,
                         uint8_t tag_id);
+/* The CBOR decode's fused map-pair arm (#2018): a text key borrowed
+ * from the input window and one value scalar (borrowed input span or an
+ * arena text copy), two nodes linked as a pair under the mapping on the
+ * stack top in one round-trip — the dom_tape_pair shape for the codec
+ * sink, with explicit value style/implicit/tag (no facts, no resolver:
+ * CBOR's node ledger is the sink's). Declines untouched (0) when the
+ * frame is not a mapping with its key slot free, two nodes are not in
+ * hand, or the value's arena copy is refused. */
+int dom_raw_pair(yep_dom* d, const unsigned char* kp, uint32_t kn, const unsigned char* vp,
+                 uint32_t vn, int v_borrowed, uint8_t v_style, uint8_t v_implicit,
+                 uint8_t v_tag_id);
 
 /* Mutation-only facts (64-2a): the attached flag and node depth read
  * through lazily-grown side tables; parse-built nodes are unattached

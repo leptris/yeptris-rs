@@ -703,13 +703,13 @@ YEPTRIS_API YeptrisStatus yeptris_document_at_pointer(YeptrisDocument doc, const
     /* a document that still carries its lazy JSON tape answers from the
      * tape with no materialization; the mutex keeps a concurrent first
      * touch from dropping the tape under the walk */
-    yep_mutex_lock(&d->lazy_mu);
+    yep_lazy_mutex_lock(&d->lazy_mu);
     if (d->dom == NULL && d->lazy_kind == 0 && d->lazy_tape != NULL) {
         YeptrisStatus st = tape_at_pointer((const yeptris_json_tape*)d->lazy_tape, ptr, len, out);
-        yep_mutex_unlock(&d->lazy_mu);
+        yep_lazy_mutex_unlock(&d->lazy_mu);
         return st;
     }
-    yep_mutex_unlock(&d->lazy_mu);
+    yep_lazy_mutex_unlock(&d->lazy_mu);
     yep_dom* dom = yep_doc_dom(d);
     if (dom == NULL || dom->dcount == 0) {
         return YEPTRIS_ERROR_NOT_FOUND;

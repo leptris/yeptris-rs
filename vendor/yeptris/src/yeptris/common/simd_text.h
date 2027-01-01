@@ -210,6 +210,16 @@ typedef struct yep_text_kernels {
      * this — no idx array, no emission loop. */
     int (*json_stage1_masks)(const char* p, size_t len, struct yep_s1_block* blocks,
                              size_t* nblocks, unsigned* flags);
+
+    /* The JSON string-arm stop scan (issue #2016): offset of the first
+     * byte in the string-stop set — '"', '\\', or any C0 control
+     * (< 0x20) — plus, when reject_high != 0, any byte >= 0x80 (the
+     * clean_only route's high-byte reject). -1 when the buffer holds
+     * no stop. The fused tape walk's string arm accepts the span when
+     * the hit is '"' (nothing bad precedes it); every other hit (and
+     * -1) declines to the general escape/UTF-8 path. Bit-identical
+     * across ISAs (the differential suite pins it). */
+    ptrdiff_t (*json_str_find)(const char* s, size_t len, int reject_high);
 } yep_text_kernels;
 
 /* json_stage1 flag bits (accumulated across blocks; cleared by caller) */
@@ -291,6 +301,7 @@ void yep_text_count3_scalar(const char* s, size_t len, char c0, char c1, char c2
 void yep_text_copy_count3_scalar(char* dst, const char* src, size_t len, char c0, char c1, char c2,
                                  size_t* n0, size_t* n1, size_t* n2);
 ptrdiff_t yep_text_qbc_find_scalar(const char* s, size_t len);
+ptrdiff_t yep_text_json_str_find_scalar(const char* s, size_t len, int reject_high);
 ptrdiff_t yep_text_find_not_scalar(const char* s, size_t len, char c);
 ptrdiff_t yep_text_stopset_find_scalar(const yep_stopset* ss, const char* s, size_t len);
 ptrdiff_t yep_text_quote_scan_scalar(const char* s, size_t len, char q, int* has_escape);

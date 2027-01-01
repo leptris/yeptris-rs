@@ -176,6 +176,137 @@ int yep_scan_plain_safe(const char* p, uint32_t len);
  * would hide the byte from the dq verdict. */
 int yep_scan_scalar_facts(const char* p, uint32_t len, int* plain_ok);
 
+/* The same two facts for a caller that knows its input window (#2017):
+ * the direct ytape emit and its tree builder price every record's key
+ * and value, and the serialbench fixtures' spans are short (":host",
+ * "User 1", "secret") — a short span that failed the boring accept
+ * fell to the byte loop twice, at ~14 ns a call (the ygen small lane's
+ * largest cost after the parse). One MASKED word over a span up to 8
+ * bytes answers the common accept with the SAME rules the extern above
+ * applies for that length (the truth lives in scan.c's plain_safe_walk;
+ * this is its inlined shape, accepted only when every rule is
+ * vacuously satisfied — whitespace-free ends, the head switch, the
+ * interior control/high/':'/'#' adjacency and the document-marker
+ * prefix) and falls back to the extern for anything else (a rule
+ * triggered, a non-ASCII byte, a span over 8 bytes, or a window without
+ * 8 readable bytes). `end` bounds the load: a word may be read only
+ * while it sits inside [p, end) — the bytes past the span are the
+ * document's own input, never past the window.
+ *
+ * len < 8 takes the extern's BYTE-loop rules (exact adjacency, its
+ * eq8 blank mask); len == 8 takes the extern's SWAR-word rules
+ * verbatim — including the borrow-chain over-report in its ZDET
+ * blank/colon/hash masks (a blank lane falsely marks its upper
+ * neighbour, so "xxxx !#/" is not plain-safe) — because that IS the
+ * verdict the DOM route records for an 8-byte span. An accepted span
+ * is all printable ASCII, so *plain_ok = 1 and no-exotic = 1, exactly
+ * the extern's all-ASCII accept. */
+static inline int yep_scan_scalar_facts_bounded(const char* p, uint32_t len, const char* end,
+                                                int* plain_ok) {
+    if (len == 0) {
+        *plain_ok = 0;
+        return 1; /* the extern's empty verdict: not plain, clean */
+    }
+    if (len > 8u || (size_t)(end - p) < 8u) {
+        return yep_scan_scalar_facts(p, len, plain_ok);
+    }
+    /* the head law (plain_safe_walk's first checks) */
+    if (p[0] == ' ' || p[0] == '\t' || p[len - 1] == ' ' || p[len - 1] == '\t') {
+        return yep_scan_scalar_facts(p, len, plain_ok);
+    }
+    switch (p[0]) {
+    case ':':
+        break; /* a leading colon only indicates before a blank/EOL */
+    case '-':
+    case '?':
+        if (len == 1u || p[1] == ' ' || p[1] == '\t') {
+            return yep_scan_scalar_facts(p, len, plain_ok);
+        }
+        break;
+    case ',':
+    case '[':
+    case ']':
+    case '{':
+    case '}':
+    case '#':
+    case '&':
+    case '*':
+    case '!':
+    case '|':
+    case '>':
+    case '\'':
+    case '"':
+    case '%':
+    case '@':
+    case '`':
+        return yep_scan_scalar_facts(p, len, plain_ok);
+    default:
+        break;
+    }
+    /* the document-marker prefix (the extern's tail check) */
+    if (len >= 3u && (memcmp(p, "---", 3) == 0 || memcmp(p, "...", 3) == 0) &&
+        (len == 3u || p[3] == ' ' || p[3] == '\t' || p[3] == '\n' || p[3] == '\r')) {
+        return yep_scan_scalar_facts(p, len, plain_ok);
+    }
+    const uint64_t ONES = 0x0101010101010101ull;
+    const uint64_t FLAGS = YEP_SWAR_FLAGS;
+    uint64_t w;
+    memcpy(&w, p, 8);
+    if (len == 8u) {
+        /* the extern's SWAR word, verbatim (its borrow-chain masks are
+         * the verdict for an 8-byte span) */
+        if ((w & FLAGS) != 0) {
+            return yep_scan_scalar_facts(p, len, plain_ok); /* the word loop breaks to the bytes */
+        }
+#define YEP_BND_ZDET(x, ch)                                                                        \
+    ((((x) ^ (uint64_t)(ch) * ONES) - ONES) & ~((x) ^ (uint64_t)(ch) * ONES) & FLAGS)
+        const uint64_t blank = YEP_BND_ZDET(w, ' ') | YEP_BND_ZDET(w, '\t');
+        const uint64_t low = (w - ONES * 0x20u) & ~w & FLAGS;
+        if ((low | YEP_BND_ZDET(w, 0x7fu)) != 0) {
+            return yep_scan_scalar_facts(p, len, plain_ok);
+        }
+        const uint64_t colon = YEP_BND_ZDET(w, ':');
+        if (colon != 0 && (colon & ((blank >> 8) | ((uint64_t)0x80 << 56))) != 0) {
+            return yep_scan_scalar_facts(p, len, plain_ok); /* EOL after the span counts blank */
+        }
+        const uint64_t hash = YEP_BND_ZDET(w, '#');
+        if (hash != 0 && (hash & (blank << 8)) != 0) {
+            return yep_scan_scalar_facts(p, len, plain_ok);
+        }
+#undef YEP_BND_ZDET
+        *plain_ok = 1;
+        return 1;
+    }
+    /* len < 8: the extern's tail byte loop — exact per-lane adjacency */
+    const uint64_t lanes = ((((uint64_t)1 << (len * 8u)) - 1u) & FLAGS);
+    if ((w & lanes) & FLAGS) {
+        return yep_scan_scalar_facts(p, len, plain_ok); /* high byte: the byte loop's rules */
+    }
+    if ((((w - ONES * 0x20u) & ~w) & lanes & FLAGS) != 0 ||
+        (yep_swar_eq8(w, ONES * 0x7fu) & lanes) != 0) {
+        return yep_scan_scalar_facts(p, len, plain_ok); /* control / DEL / break / tab */
+    }
+    const uint64_t blank = yep_swar_eq8(w, ONES * ' ') | yep_swar_eq8(w, ONES * '\t');
+    const uint64_t colon = yep_swar_eq8(w, ONES * ':') & lanes;
+    if (colon != 0) {
+        /* a ':' at the span's last byte rejects (i+1 >= len); one followed
+         * by a blank rejects. The bytes past the span are the document's
+         * own — the last-lane flag keeps the rule inside it. */
+        const uint64_t last = (uint64_t)1 << (len * 8u - 1u);
+        if ((colon & last) != 0 || (colon & (blank >> 8)) != 0) {
+            return yep_scan_scalar_facts(p, len, plain_ok);
+        }
+    }
+    const uint64_t hash = yep_swar_eq8(w, ONES * '#') & lanes;
+    if (hash != 0 && (hash & (blank << 8)) != 0) {
+        /* '#' at lane 0 is the head switch's reject (handled above); an
+         * interior '#' preceded by a blank rejects */
+        return yep_scan_scalar_facts(p, len, plain_ok);
+    }
+    *plain_ok = 1;
+    return 1; /* all-ASCII printable accept: no-exotic by construction */
+}
+
 /* The JSON-clean fact (#739): 1 when the span carries no byte that
  * emit_dq_json escapes — '"' (0x22), '\\' (0x5c), or C0 (0x00-0x1f).
  * DEL and every non-ASCII byte ride raw in JSON, so they stay clean.

@@ -432,7 +432,7 @@ static void wr_pretty_indent(yep_writer* w, int depth) {
  * other SWAR helper in this file (the wr_span_ascii law): the word loop
  * must not widen a hot caller's frame — the walks that never quote sit
  * next to this code in the inlined emit body. */
-static uint32_t WR_NOINLINE wr_dq_clean_run(const char* p, uint32_t n) {
+uint32_t WR_NOINLINE wr_dq_clean_run(const char* p, uint32_t n) {
     const uint64_t ONES = 0x0101010101010101ull;
     uint32_t i = 0;
     while (i + 8 <= n) {

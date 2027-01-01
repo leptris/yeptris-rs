@@ -136,6 +136,31 @@ static ptrdiff_t yep_avx512_qbc_find(const char* s, size_t len) {
     return r < 0 ? r : (ptrdiff_t)i + r;
 }
 
+/* The JSON string-arm stop scan (#2016): qbc_find plus the optional
+ * high-byte stop (reject_high — the clean_only route's non-ASCII
+ * decline). The high class is VPMOVB2M's sign-bit mask, OR'd in when
+ * reject_high is set. */
+static ptrdiff_t yep_avx512_json_str_find(const char* s, size_t len, int reject_high) {
+    size_t i = 0;
+    const __m512i dq = _mm512_set1_epi8('"');
+    const __m512i bs = _mm512_set1_epi8('\\');
+    const __m512i c20 = _mm512_set1_epi8(0x20);
+    for (; i + YEP_AVX512_CHUNK <= len; i += YEP_AVX512_CHUNK) {
+        __m512i v = yep_avx512_load(s + i);
+        uint64_t bits = (uint64_t)_mm512_cmpeq_epi8_mask(v, dq) |
+                        (uint64_t)_mm512_cmpeq_epi8_mask(v, bs) |
+                        (uint64_t)_mm512_cmplt_epu8_mask(v, c20);
+        if (reject_high) {
+            bits |= (uint64_t)_mm512_movepi8_mask(v);
+        }
+        if (bits != 0) {
+            return (ptrdiff_t)(i + (size_t)yep_ctz64(bits));
+        }
+    }
+    ptrdiff_t r = yep_text_json_str_find_scalar(s + i, len - i, reject_high);
+    return r < 0 ? r : (ptrdiff_t)i + r;
+}
+
 static ptrdiff_t yep_avx512_quote_scan(const char* s, size_t len, char q, int* has_escape) {
     int esc = 0;
     size_t i = 0;
@@ -406,6 +431,7 @@ const yep_text_kernels yep_text_kernels_avx512 = {
     yep_avx512_qbc_find,       yep_avx512_gate_scan,
     yep_avx2_line_facts,       yep_text_json_chunk_avx2,
     yep_text_json_stage1_avx2, yep_text_json_stage1_masks_avx512,
+    yep_avx512_json_str_find,
 };
 
 #endif /* YEP_ARCH_X86 */

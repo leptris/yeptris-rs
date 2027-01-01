@@ -285,6 +285,89 @@ YEPTRIS_API yeptris_schema* yeptris_schema_compile(const char* bytes, size_t n);
 YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char* buf, size_t len,
                                                   yeptris_validate_report** out);
 
+/* The DOCUMENT face of the compiled economy (#2021): validates an
+ * already-parsed document (or stream — the multi-document path
+ * attribution applies, see STREAMS above) against the compiled schema.
+ * `doc` is not modified and the report borrows nothing from it; a NULL
+ * `doc` (or one holding no document) is the empty stream — valid, an
+ * empty report. Same statuses as yeptris_schema_validate:
+ * YEPTRIS_OK (valid; *out is a report), YEPTRIS_ERROR_SCHEMA
+ * (invalid: drain *out), YEPTRIS_ERROR_MEMORY (a lazy tree that failed
+ * to build, or an allocation failure), YEPTRIS_ERROR_ARG (NULL `s` or
+ * `out`). Memory: the caller owns *out; free it with
+ * yeptris_validate_report_free. */
+YEPTRIS_API YeptrisStatus yeptris_schema_validate_document(yeptris_schema* s, YeptrisDocument doc,
+                                                           yeptris_validate_report** out);
+
+#ifdef YEPTRIS_WITH_CBOR
+/* Validates a CBOR (RFC 8949) document against the compiled schema
+ * (#2021): CBOR is the JSON data model in binary, so the decoded
+ * document IS an instance — the same evaluator, the same report shape,
+ * the same instance-pointer paths and diagnostic codes as the YAML/JSON
+ * byte face. The bytes are ONE CBOR data item (trailing bytes are an
+ * error, YEPTRIS_ERROR_PARSE); `cbor_opts` is 0 or YEPTRIS_CBOR_STRICT
+ * (the deterministic-profile input gate — reject non-minimal lengths
+ * and non-text map keys), the decode options cbor.h documents.
+ *
+ * Statuses: as yeptris_schema_validate (OK / SCHEMA / MEMORY / ARG),
+ * plus the CBOR decode's own failures (PARSE, DEPTH, ENCODING) when the
+ * bytes are not a well-formed item — *out stays NULL there. A
+ * well-formed CBOR map with non-text keys is a schema miss on the key
+ * side (the diagnostic paths name the key's decimal index or fail the
+ * string-key keywords such as required/properties, the same verdict the
+ * YAML face gives a non-string key).
+ *
+ * Positions: a binary buffer has no lines — every diagnostic's offset
+ * is the CBOR byte offset of the offending item's content (0 for
+ * arena-materialized bytes), and line/col are 0. */
+YEPTRIS_API YeptrisStatus yeptris_schema_validate_cbor(yeptris_schema* s, const void* buf,
+                                                       size_t len, uint32_t cbor_opts,
+                                                       yeptris_validate_report** out);
+#endif /* YEPTRIS_WITH_CBOR */
+
+/* ---- the STREAMING / EARLY-FAIL face (#2021) ------------------------------
+ *
+ * The compiled schema's streaming twin: validates a single-document
+ * instance from the parser's EVENT stream and ABORTS THE PARSE at the
+ * first violation (early fail) — no DOM is built for the values that
+ * never complete. It runs the deterministic keyword subset:
+ *   type, const/enum (scalar-shaped members), minimum/maximum/
+ *   exclusiveMinimum/exclusiveMaximum/multipleOf,
+ *   minLength/maxLength/pattern/format,
+ *   properties/patternProperties/additionalProperties/required/
+ *   minProperties/maxProperties/dependentRequired, items/prefixItems/
+ *   minItems/maxItems, allOf, $ref (statically resolved), boolean
+ *   schemas.
+ * `yeptris_schema_streamable(s)` answers 1 when the compiled schema's
+ * root is in that subset. A schema that uses anything else (anyOf,
+ * oneOf, not, if/then/else, dependentSchemas, unevaluated*, uniqueItems,
+ * contains, propertyNames, $dynamicRef, a non-scalar const/enum, an
+ * unresolvable $ref, a same-location ref cycle) is NOT streamable: the
+ * stream face runs the eager route instead. The same fallback catches
+ * input shapes the event walk cannot reproduce incrementally (YAML
+ * aliases, complex mapping keys, a duplicate mapping key, a
+ * multi-document stream, an allocation failure). VERDICTS ARE ALWAYS
+ * THE EAGER EVALUATOR'S — the stream face only decides when the verdict
+ * is known.
+ *
+ * Statuses: as yeptris_schema_validate (OK / SCHEMA / PARSE / DEPTH /
+ * ENCODING / MEMORY / ARG), with one behavioural difference on a
+ * streamable schema: an invalid document's report holds the FIRST
+ * violation in document order (the parse aborted there) instead of the
+ * eager face's full enumeration. Diagnostics carry the same code rail,
+ * JSON-pointer paths and line/col/offset law.
+ *
+ * yeptris_schema_validate_stream returns YEPTRIS_ERROR_ARG on a NULL
+ * `s` or `out`. Memory: the caller owns *out; free it with
+ * yeptris_validate_report_free. */
+
+/* 1 when the compiled schema's root is streamable; 0 when the stream
+ * face falls back to the eager route (and for a NULL handle). */
+YEPTRIS_API int yeptris_schema_streamable(const yeptris_schema* s);
+
+YEPTRIS_API YeptrisStatus yeptris_schema_validate_stream(yeptris_schema* s, const char* buf,
+                                                         size_t len, yeptris_validate_report** out);
+
 YEPTRIS_API void yeptris_schema_free(yeptris_schema* s);
 
 /* ---- external documents, dialect vocabularies and format assertion (#1996)

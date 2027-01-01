@@ -18,6 +18,9 @@ extern const yep_text_kernels yep_text_kernels_avx512;
 #if defined(YEP_ARCH_AARCH64)
 extern const yep_text_kernels yep_text_kernels_neon;
 #endif
+#if defined(__wasm_simd128__)
+extern const yep_text_kernels yep_text_kernels_wasm;
+#endif
 
 static const yep_text_kernels* yep_text_pick(void) {
     yep_cpu_features cpu = yep_cpu_detect();
@@ -36,6 +39,9 @@ static const yep_text_kernels* yep_text_pick(void) {
     if (cpu.neon) {
         return &yep_text_kernels_neon;
     }
+#endif
+#if defined(__wasm_simd128__)
+    return &yep_text_kernels_wasm; /* the emscripten -msimd128 build */
 #endif
     return &yep_text_kernels_scalar;
 }

@@ -735,7 +735,7 @@ static void check_tag_schema(yep_vctx* c, uint32_t id, const yep_dnode* n) {
     if (v.units == NULL || v.units->n == 0) {
         return;
     }
-    yep_jsonschema_apply_subtree(v.units, c, id, v.cache, v.res, v.force_format);
+    yep_jsonschema_apply_subtree(v.units, c, id, v.cache, v.res, v.kw, v.force_format);
 }
 
 static void walk_children(yep_vctx* c, uint32_t first, const yep_resolver* fam, int json_family) {

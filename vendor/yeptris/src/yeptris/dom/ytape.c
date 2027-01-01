@@ -741,8 +741,8 @@ YEP_DOM_ARM static inline int yt_replay(yep_dom* d, const yep_ytape* t, uint32_t
              * length heuristic answers there (it is what the seed used) */
             uint64_t est = i == 0 ? (uint64_t)ytp_len_guess(t) + 64u
                                   : built + (built * rest) / i + (built * rest) / (4u * i) + 64u;
-            if (d->input_len != 0 && est > d->input_len + 1024) {
-                est = d->input_len + 1024; /* the bounded-parse cap */
+            if (d->input_len != 0 && est > (uint64_t)yep_bound_nodes(d->input_len)) {
+                est = (uint64_t)yep_bound_nodes(d->input_len); /* the bounded-parse cap */
             }
             (void)dom_reserve_total(d, est > UINT32_MAX ? UINT32_MAX : (uint32_t)est);
         }
@@ -1099,7 +1099,19 @@ typedef struct {
         uint32_t off, len, aid, tag;
     }* anchors;
     uint8_t* anchors_opened; /* per-aid: the anchored container's start event went out */
+    int max_depth;           /* the parse option's depth cap (0 = the DOM default 1000) */
+    int over;                /* the run crossed max_depth: bail to the engine's DEPTH shape */
 } yt_fused;
+
+/* The bounded-parse depth law on the fused routes: the parse option
+ * max_depth (default YEP_DOM_MAX_DEPTH) caps open collections; past it
+ * the runner bails and the engine owns the exact YEPTRIS_ERROR_DEPTH
+ * shape (issue #2020). */
+static void yt_f_depth_bump(yt_fused* F) {
+    if (++F->t->depth > F->max_depth) {
+        F->over = 1;
+    }
+}
 
 /* Frame model (engine-verified): st[] frames are the engine's *silent*
  * containers — one OPEN record per frame (or one key SCALAR for the
@@ -1223,7 +1235,7 @@ static void yt_f_start(yt_fused* F, yt_frame* fr) {
     fr->started = 1;
     (void)yt_put(F->t, yt_props(YTP_EVENT, 0, fr->kind == 1 ? 5u : 7u));
     yt_f_empty_span(F);
-    F->t->depth++;
+    yt_f_depth_bump(F);
     if (fr->kind == 0) {
         fr->phantom = 1;
     }
@@ -1262,7 +1274,7 @@ static void yt_f_open(yt_fused* F, yt_frame* fr, uint8_t open_form) {
     }
     fr->started = 0;
     fr->phantom = 0;
-    F->t->depth++;
+    yt_f_depth_bump(F);
 }
 
 /* The flat-map specialist (item 86): plain `key: value` lines at one
@@ -1654,7 +1666,7 @@ static int yt_f_run(yt_fused* F) {
                         if (!root_open) {
                             (void)yt_put(t, yt_props(YTP_EVENT, 0, 7u));
                             yt_f_empty_span(F);
-                            t->depth++;
+                            yt_f_depth_bump(F);
                             root_open = 1;
                             root_evented = 1;
                             st[0].started = 1;
@@ -2052,7 +2064,7 @@ static int yt_f_run(yt_fused* F) {
                             if (!root_open) {
                                 (void)yt_put(t, yt_props(YTP_EVENT, 0, 7u));
                                 yt_f_empty_span(F);
-                                t->depth++;
+                                yt_f_depth_bump(F);
                                 root_open = 1;
                                 root_evented = 1;
                                 st[0].started = 1;
@@ -2081,7 +2093,7 @@ static int yt_f_run(yt_fused* F) {
                         st[depth].own_map = 1;
                         st[depth].started = 1;
                         st[depth].anchored_first = 1;
-                        t->depth++;
+                        yt_f_depth_bump(F);
                     } else if (depth > 0 && st[depth].pending) {
                         uint8_t of = yt_f_open_form(&st[depth - 1], depth == 1, st[depth].indent);
                         yt_f_open(F, &st[depth], of);
@@ -2104,7 +2116,7 @@ static int yt_f_run(yt_fused* F) {
                     } else if (!root_open && depth == 0) {
                         (void)yt_put(t, yt_props(YTP_EVENT, 0, 7u));
                         yt_f_empty_span(F);
-                        t->depth++;
+                        yt_f_depth_bump(F);
                         root_open = 1;
                         root_evented = 1;
                         st[0].started = 1;
@@ -2517,7 +2529,9 @@ static int yt_f_run(yt_fused* F) {
     line_done:
         pos = next;
     line_done_keep: /* the specialist's stop line: reprocess it in place */
-        ;
+        if (F->over) {
+            return 1; /* over max_depth: the engine owns the DEPTH shape */
+        }
     }
     if (!root_open) {
         return 1; /* empty document: the engine owns it */
@@ -2534,6 +2548,9 @@ static int yt_f_run(yt_fused* F) {
             yt_f_close(F, st[depth].kind);
         }
         depth--;
+    }
+    if (F->over) {
+        return 1; /* over max_depth: the engine owns the DEPTH shape */
     }
     if (root_evented) {
         yt_f_close(F, 0); /* only an event-started root closes */
@@ -2565,11 +2582,8 @@ int ytap_flow_rooted(yep_ytape* t) {
     (void)yt_put(t, ((uint64_t)YTP_EV_COMPACT << 56) | 1u);
     (void)yt_put(t, ((uint64_t)YTP_EV_COMPACT << 56) | 3u);
     size_t close = 0;
-    int v = yt_flow_classify_record(t, p, open, len - open, &none, &none, 0,
-                                    1000 /* YEP_MAX_DEPTH: the engine's
-                                          * default limit (engine.c) */
-                                    ,
-                                    &close);
+    int md = t->max_depth > 0 ? t->max_depth : YEP_DOM_MAX_DEPTH;
+    int v = yt_flow_classify_record(t, p, open, len - open, &none, &none, 0, md, &close);
     if (v != 1) {
         t->count = (uint32_t)mark; /* unwind: the engine route owns it */
         t->depth = 0;
@@ -2598,6 +2612,7 @@ int ytap_fused_run(yep_ytape* t, const yep_resolver* resolver) {
     F->p = t->input;
     F->len = t->input_len;
     F->resolver = resolver;
+    F->max_depth = t->max_depth > 0 ? t->max_depth : YEP_DOM_MAX_DEPTH;
     size_t mark = t->count;
     int rc = yt_f_run(F);
     yep_pool* rpool = F->pool; /* capture before the runner frees */

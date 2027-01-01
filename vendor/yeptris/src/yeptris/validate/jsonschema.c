@@ -108,6 +108,9 @@ typedef struct {
     /* the compiled schema's identifier map (NULL: only bare "#/..."
      * pointers against the document root resolve) */
     const js_resources* res;
+    /* the compiled keyword plan (kwindex.c; NULL: the schema-DOM walk
+     * — the same verdicts, the pre-#2021 lookup) */
+    const js_kwidx* kw;
     /* the compile option forcing format assertion in every dialect
      * (0: vocabulary-driven — the format-assertion vocabulary only) */
     int force_format;
@@ -175,18 +178,28 @@ static yep_view sview(const js_ctx* j, uint32_t gid, const yep_dnode* n) {
     return yep_dom_view(d, n->value);
 }
 
-/* 1 when the resource owning `schema_id` has the vocabulary bit. */
+/* 1 when the resource owning `schema_id` has the vocabulary bit (the
+ * compiled plan's per-node mask; the crawl is the fallback). */
 static int vocab_has(const js_ctx* j, uint32_t schema_id, uint32_t bit) {
-    return (js_res_vocab(j->res, schema_id) & bit) != 0;
+    uint32_t voc =
+        j->kw != NULL ? js_kwidx_vocab(j->kw, schema_id) : js_res_vocab(j->res, schema_id);
+    return (voc & bit) != 0;
 }
 
-/* First pair of the mapping whose key bytes equal `name`; 1 + *val_out,
- * 0 absent. Only scalar keys match (collection keys never will). */
-static int kw_get(const js_ctx* j, uint32_t map_id, const char* name, uint32_t* val_out) {
+/* The keyword `kid`'s value node id: 1 + *val_out, 0 absent. The
+ * compiled plan answers in a mask test plus a tiny slab scan (only the
+ * mapping's PRESENT keywords are indexed; first occurrence wins —
+ * kw_get's law). Without a plan (kw NULL) the schema mapping is walked
+ * directly by the keyword's spelling — identical verdicts. */
+static int kw_get(const js_ctx* j, uint32_t map_id, uint32_t kid, uint32_t* val_out) {
+    if (j->kw != NULL) {
+        return js_kwidx_get(j->kw, map_id, kid, val_out);
+    }
     const yep_dnode* m = snode(j, map_id);
     if (m == NULL || m->kind != YEP_DOM_MAPPING) {
         return 0;
     }
+    const char* name = yep_js_kw_name(kid);
     size_t nl = strlen(name);
     uint32_t k = schild(map_id, m->first_child);
     while (k != UINT32_MAX) {
@@ -226,10 +239,10 @@ static int schema_truth(const js_ctx* j, uint32_t id, int* is_false) {
     return 0; /* an unreadable schema: ignored */
 }
 
-static int kw_schema(const js_ctx* j, uint32_t map_id, const char* name, uint32_t* schema_out,
+static int kw_schema(const js_ctx* j, uint32_t map_id, uint32_t kid, uint32_t* schema_out,
                      int* is_false_out) {
     uint32_t val;
-    if (!kw_get(j, map_id, name, &val) || val == UINT32_MAX) {
+    if (!kw_get(j, map_id, kid, &val) || val == UINT32_MAX) {
         return 0;
     }
     int is_false = 0;
@@ -928,9 +941,9 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
     {
         int is_dyn = 0;
         uint32_t ref_val = UINT32_MAX;
-        if (!kw_get(j, schema_id, "$ref", &ref_val) || ref_val == UINT32_MAX) {
+        if (!kw_get(j, schema_id, JS_KW_REF, &ref_val) || ref_val == UINT32_MAX) {
             is_dyn = 1;
-            if (!kw_get(j, schema_id, "$dynamicRef", &ref_val) || ref_val == UINT32_MAX) {
+            if (!kw_get(j, schema_id, JS_KW_DYNAMIC_REF, &ref_val) || ref_val == UINT32_MAX) {
                 is_dyn = 0;
                 ref_val = UINT32_MAX;
             }
@@ -947,7 +960,28 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                     return;
                 }
                 uint32_t target = UINT32_MAX;
-                if (!resolve_ref_ext(j, schema_id, rp, rl, is_dyn, &target)) {
+                /* a static $ref is resolved once at compile time (the
+                 * compiled plan's cache, #2021): the identifier-map
+                 * walk is a per-application cost only when uncached or
+                 * dynamic */
+                int cached = -1;
+                if (!is_dyn && j->kw != NULL) {
+                    if (js_kwidx_ref(j->kw, schema_id, &target) == 1) {
+                        cached = 1;
+                    } else if (js_kwidx_ref(j->kw, schema_id, &target) == 0) {
+                        cached = 0;
+                        target = UINT32_MAX;
+                    }
+                }
+                if (cached < 0) {
+                    if (resolve_ref_ext(j, schema_id, rp, rl, is_dyn, &target)) {
+                        cached = 1;
+                    } else {
+                        cached = 0;
+                        target = UINT32_MAX;
+                    }
+                }
+                if (cached == 0) {
                     yep_validate_emit(
                         &j->v, YEPTRIS_DIAG_REF, yep_validate_node_off(j->v.dom, inst_id),
                         "$ref \"%.*s\" does not resolve", (int)(rl > 64 ? 64 : rl), rp);
@@ -966,7 +1000,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
     /* type: a single word or a list of words (validation vocabulary) */
     if (vocab_has(j, schema_id, YEP_JS_VOC_VALIDATION)) {
         uint32_t tv;
-        if (kw_get(j, schema_id, "type", &tv) && tv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_TYPE, &tv) && tv != UINT32_MAX) {
             const yep_dnode* tn = snode(j, tv);
             const char* word = NULL;
             uint32_t wl = 0;
@@ -1014,7 +1048,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
     /* const / enum (validation vocabulary) */
     if (vocab_has(j, schema_id, YEP_JS_VOC_VALIDATION)) {
         uint32_t cv;
-        if (kw_get(j, schema_id, "const", &cv) && cv != UINT32_MAX && snode(j, cv) != NULL) {
+        if (kw_get(j, schema_id, JS_KW_CONST, &cv) && cv != UINT32_MAX && snode(j, cv) != NULL) {
             if (!yep_validate_node_equal(sdom(j, cv), YEP_JS_GID_NODE(cv), j->v.dom, inst_id, 0)) {
                 yep_validate_emit(&j->v, YEPTRIS_DIAG_CONST,
                                   yep_validate_node_off(j->v.dom, inst_id),
@@ -1022,7 +1056,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             }
         }
         uint32_t ev;
-        if (kw_get(j, schema_id, "enum", &ev) && ev != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_ENUM, &ev) && ev != UINT32_MAX) {
             const yep_dnode* en = snode(j, ev);
             if (en != NULL && en->kind == YEP_DOM_SEQUENCE) {
                 int found = 0;
@@ -1051,7 +1085,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
         int is_num = inst_number(j->v.dom, inst_id, &iv);
         if (is_num) {
             uint32_t mv;
-            if (kw_get(j, schema_id, "minimum", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MINIMUM, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && iv < b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MINIMUM,
@@ -1059,7 +1093,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "%g is less than the minimum %g", iv, b);
                 }
             }
-            if (kw_get(j, schema_id, "maximum", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MAXIMUM, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && iv > b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MAXIMUM,
@@ -1067,7 +1101,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "%g is greater than the maximum %g", iv, b);
                 }
             }
-            if (kw_get(j, schema_id, "exclusiveMinimum", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_EXCLUSIVE_MINIMUM, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && iv <= b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_EXCLUSIVE_MINIMUM,
@@ -1075,7 +1109,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "%g is not greater than %g", iv, b);
                 }
             }
-            if (kw_get(j, schema_id, "exclusiveMaximum", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_EXCLUSIVE_MAXIMUM, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && iv >= b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_EXCLUSIVE_MAXIMUM,
@@ -1083,7 +1117,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "%g is not less than %g", iv, b);
                 }
             }
-            if (kw_get(j, schema_id, "multipleOf", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MULTIPLE_OF, &mv) && mv != UINT32_MAX) {
                 double m;
                 if (schema_number(j, mv, &m)) {
                     /* integrality of iv/m, libm-free: NaN fails (q==q),
@@ -1115,7 +1149,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
         int is_str = inst_str_len(j->v.dom, inst_id, &sl);
         if (is_str) {
             uint32_t mv;
-            if (kw_get(j, schema_id, "minLength", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MIN_LENGTH, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && (double)sl < b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MIN_LENGTH,
@@ -1123,7 +1157,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "length %u is shorter than %g", sl, b);
                 }
             }
-            if (kw_get(j, schema_id, "maxLength", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MAX_LENGTH, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && (double)sl > b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MAX_LENGTH,
@@ -1132,7 +1166,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                 }
             }
             uint32_t pv;
-            if (kw_get(j, schema_id, "pattern", &pv) && pv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_PATTERN, &pv) && pv != UINT32_MAX) {
                 const char* pat = NULL;
                 uint32_t pl = 0;
                 if (schema_word(j, pv, &pat, &pl)) {
@@ -1159,7 +1193,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
      * otherwise. */
     {
         uint32_t fv;
-        if (kw_get(j, schema_id, "format", &fv) && fv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_FORMAT, &fv) && fv != UINT32_MAX) {
             uint32_t voc = js_res_vocab(j->res, schema_id);
             int asserted = j->force_format || (voc & YEP_JS_VOC_FORMAT_ASSERTION) != 0;
             if (asserted) {
@@ -1190,7 +1224,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
         int is_arr = inst_seq_count(j->v.dom, inst_id, &cnt);
         if (is_arr && vocab_has(j, schema_id, YEP_JS_VOC_VALIDATION)) {
             uint32_t mv;
-            if (kw_get(j, schema_id, "minItems", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MIN_ITEMS, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && (double)cnt < b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MIN_ITEMS,
@@ -1198,7 +1232,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                       "%u items is fewer than %g", cnt, b);
                 }
             }
-            if (kw_get(j, schema_id, "maxItems", &mv) && mv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_MAX_ITEMS, &mv) && mv != UINT32_MAX) {
                 double b;
                 if (schema_number(j, mv, &b) && (double)cnt > b) {
                     yep_validate_emit(&j->v, YEPTRIS_DIAG_MAX_ITEMS,
@@ -1208,7 +1242,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             }
             uint32_t uv;
             int uf = 0;
-            if (kw_schema(j, schema_id, "uniqueItems", &uv, &uf) && uf == 0) {
+            if (kw_schema(j, schema_id, JS_KW_UNIQUE_ITEMS, &uv, &uf) && uf == 0) {
                 check_unique(j, inst_id, yep_validate_node_off(j->v.dom, inst_id));
             }
         }
@@ -1220,7 +1254,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
              * indices are this object's ANNOTATION — kept when contains
              * holds, released when it fails. Applicator vocabulary. */
             uint32_t ctv;
-            if (kw_get(j, schema_id, "contains", &ctv) && ctv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_CONTAINS, &ctv) && ctv != UINT32_MAX) {
                 int ctf = 0;
                 if (snode(j, ctv) != NULL && schema_truth(j, ctv, &ctf)) {
                     uint32_t matches = 0;
@@ -1244,14 +1278,14 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                     double maxc = -1.0; /* unset */
                     uint32_t mc;
                     int have_minc = 0;
-                    if (kw_get(j, schema_id, "minContains", &mc) && mc != UINT32_MAX) {
+                    if (kw_get(j, schema_id, JS_KW_MIN_CONTAINS, &mc) && mc != UINT32_MAX) {
                         if (schema_number(j, mc, &minc)) {
                             have_minc = 1;
                         } else {
                             minc = 1.0; /* an unreadable qualifier: default */
                         }
                     }
-                    if (kw_get(j, schema_id, "maxContains", &mc) && mc != UINT32_MAX) {
+                    if (kw_get(j, schema_id, JS_KW_MAX_CONTAINS, &mc) && mc != UINT32_MAX) {
                         if (!schema_number(j, mc, &maxc)) {
                             maxc = -1.0;
                         }
@@ -1276,7 +1310,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
              * of items rides the same semantics */
             uint32_t prefix = 0;
             uint32_t pv;
-            if (kw_get(j, schema_id, "prefixItems", &pv) && pv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_PREFIX_ITEMS, &pv) && pv != UINT32_MAX) {
                 const yep_dnode* pn = snode(j, pv);
                 if (pn != NULL && pn->kind == YEP_DOM_SEQUENCE) {
                     uint32_t i = 0;
@@ -1302,7 +1336,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             }
             /* items: a single schema over the remaining elements; the
              * draft-07 array form counts as the prefix */
-            if (kw_get(j, schema_id, "items", &pv) && pv != UINT32_MAX) {
+            if (kw_get(j, schema_id, JS_KW_ITEMS, &pv) && pv != UINT32_MAX) {
                 const yep_dnode* pn = snode(j, pv);
                 int is_false = 0;
                 if (pn != NULL && pn->kind == YEP_DOM_SEQUENCE) {
@@ -1356,7 +1390,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
      * failed probe's window is released, `not` never annotates. */
     {
         uint32_t cv;
-        if (kw_get(j, schema_id, "allOf", &cv) && cv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_ALLOF, &cv) && cv != UINT32_MAX) {
             const yep_dnode* cn = snode(j, cv);
             if (cn != NULL && cn->kind == YEP_DOM_SEQUENCE) {
                 uint32_t ch = schild(cv, cn->first_child);
@@ -1367,7 +1401,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                 }
             }
         }
-        if (kw_get(j, schema_id, "anyOf", &cv) && cv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_ANYOF, &cv) && cv != UINT32_MAX) {
             const yep_dnode* cn = snode(j, cv);
             if (cn != NULL && cn->kind == YEP_DOM_SEQUENCE) {
                 int any = 0;
@@ -1391,7 +1425,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                 }
             }
         }
-        if (kw_get(j, schema_id, "oneOf", &cv) && cv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_ONEOF, &cv) && cv != UINT32_MAX) {
             const yep_dnode* cn = snode(j, cv);
             if (cn != NULL && cn->kind == YEP_DOM_SEQUENCE) {
                 uint32_t matches = 0;
@@ -1419,7 +1453,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                 }
             }
         }
-        if (kw_get(j, schema_id, "not", &cv) && cv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_NOT, &cv) && cv != UINT32_MAX) {
             js_eval nr = js_probe(j, cv, inst_id, depth);
             j->ep_len = nr.pmark; /* the not-schema never annotates outward */
             j->ei_len = nr.imark;
@@ -1437,13 +1471,13 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
      * then/else) is ignored. */
     {
         uint32_t ifv;
-        if (kw_get(j, schema_id, "if", &ifv) && ifv != UINT32_MAX) {
+        if (kw_get(j, schema_id, JS_KW_IF, &ifv) && ifv != UINT32_MAX) {
             int iff = 0;
             if (schema_truth(j, ifv, &iff)) {
                 uint32_t tv = UINT32_MAX, ev = UINT32_MAX;
                 int tf = 0, ef = 0;
-                int have_t = kw_schema(j, schema_id, "then", &tv, &tf);
-                int have_e = kw_schema(j, schema_id, "else", &ev, &ef);
+                int have_t = kw_schema(j, schema_id, JS_KW_THEN, &tv, &tf);
+                int have_e = kw_schema(j, schema_id, JS_KW_ELSE, &ev, &ef);
                 js_eval ir = js_probe(j, ifv, inst_id, depth);
                 if (ir.valid) { /* absorbed: the if's annotations count */
                     if (have_t) {
@@ -1469,7 +1503,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             const int voc_app = vocab_has(j, schema_id, YEP_JS_VOC_APPLICATOR);
             /* properties: known keys */
             uint32_t props = UINT32_MAX;
-            int have_props = voc_app && kw_get(j, schema_id, "properties", &props) &&
+            int have_props = voc_app && kw_get(j, schema_id, JS_KW_PROPERTIES, &props) &&
                              props != UINT32_MAX && snode(j, props) != NULL &&
                              snode(j, props)->kind == YEP_DOM_MAPPING;
             /* patternProperties: pattern -> schema over the KEY strings
@@ -1478,7 +1512,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             uint32_t pp_id = UINT32_MAX;
             if (voc_app) {
                 uint32_t ppid;
-                if (kw_get(j, schema_id, "patternProperties", &ppid) && ppid != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_PATTERN_PROPERTIES, &ppid) && ppid != UINT32_MAX) {
                     const yep_dnode* pnm = snode(j, ppid);
                     if (pnm != NULL && pnm->kind == YEP_DOM_MAPPING) {
                         pp_id = ppid;
@@ -1486,7 +1520,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                 }
             }
             uint32_t req;
-            if (voc_val && kw_get(j, schema_id, "required", &req) && req != UINT32_MAX) {
+            if (voc_val && kw_get(j, schema_id, JS_KW_REQUIRED, &req) && req != UINT32_MAX) {
                 const yep_dnode* rn = snode(j, req);
                 if (rn != NULL && rn->kind == YEP_DOM_SEQUENCE) {
                     uint32_t ch = schild(req, rn->first_child);
@@ -1564,7 +1598,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
              * (a different instance location: annotates nothing here) */
             if (voc_app) {
                 uint32_t pnv;
-                if (kw_get(j, schema_id, "propertyNames", &pnv) && pnv != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_PROPERTY_NAMES, &pnv) && pnv != UINT32_MAX) {
                     int pnf = 0;
                     if (snode(j, pnv) != NULL && schema_truth(j, pnv, &pnf)) {
                         check_property_names(j, pnv, inst_id, depth);
@@ -1574,7 +1608,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             /* min/maxProperties */
             if (voc_val) {
                 uint32_t mv;
-                if (kw_get(j, schema_id, "minProperties", &mv) && mv != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_MIN_PROPERTIES, &mv) && mv != UINT32_MAX) {
                     double b;
                     if (schema_number(j, mv, &b) && (double)pairs < b) {
                         yep_validate_emit(&j->v, YEPTRIS_DIAG_MIN_PROPERTIES,
@@ -1582,7 +1616,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
                                           "%u properties is fewer than %g", pairs, b);
                     }
                 }
-                if (kw_get(j, schema_id, "maxProperties", &mv) && mv != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_MAX_PROPERTIES, &mv) && mv != UINT32_MAX) {
                     double b;
                     if (schema_number(j, mv, &b) && (double)pairs > b) {
                         yep_validate_emit(&j->v, YEPTRIS_DIAG_MAX_PROPERTIES,
@@ -1594,7 +1628,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
             /* dependentRequired: name -> the names that must ride along */
             if (voc_val) {
                 uint32_t drv;
-                if (kw_get(j, schema_id, "dependentRequired", &drv) && drv != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_DEPENDENT_REQUIRED, &drv) && drv != UINT32_MAX) {
                     check_dependent_required(j, drv, inst_id, depth);
                 }
             }
@@ -1603,7 +1637,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
              * inner annotations join this object's set) */
             if (voc_app) {
                 uint32_t dsv;
-                if (kw_get(j, schema_id, "dependentSchemas", &dsv) && dsv != UINT32_MAX) {
+                if (kw_get(j, schema_id, JS_KW_DEPENDENT_SCHEMAS, &dsv) && dsv != UINT32_MAX) {
                     check_dependent_schemas(j, dsv, inst_id, depth);
                 }
             }
@@ -1611,7 +1645,7 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
              * the keys it APPLIED to are this object's annotation */
             uint32_t ap;
             int af = 0;
-            if (voc_app && kw_schema(j, schema_id, "additionalProperties", &ap, &af)) {
+            if (voc_app && kw_schema(j, schema_id, JS_KW_ADDITIONAL_PROPERTIES, &ap, &af)) {
                 /* k steps pair-to-pair: every visited node IS a key */
                 uint32_t k = n->first_child;
                 while (k != UINT32_MAX) {
@@ -1690,10 +1724,10 @@ static void js_apply_body(js_ctx* j, uint32_t schema_id, uint32_t inst_id, int d
     if (vocab_has(j, schema_id, YEP_JS_VOC_UNEVALUATED)) {
         uint32_t uv;
         int uf = 0;
-        if (kw_schema(j, schema_id, "unevaluatedProperties", &uv, &uf)) {
+        if (kw_schema(j, schema_id, JS_KW_UNEVALUATED_PROPERTIES, &uv, &uf)) {
             check_unevaluated_properties(j, uv, uf, inst_id, depth, pmark);
         }
-        if (kw_schema(j, schema_id, "unevaluatedItems", &uv, &uf)) {
+        if (kw_schema(j, schema_id, JS_KW_UNEVALUATED_ITEMS, &uv, &uf)) {
             check_unevaluated_items(j, uv, uf, inst_id, depth, imark);
         }
     }
@@ -1928,6 +1962,20 @@ static void check_unevaluated_items(js_ctx* j, uint32_t uv, int uf, uint32_t ins
 
 /* ---- the entry ----------------------------------------------------------- */
 
+/* The compile-time static $ref seam (internal.h, #2021): resolves the
+ * reference at `site` with no instance and no dynamic scope — the
+ * stream plan's expansion lowers $ref targets through this, the same
+ * resolver the evaluator uses. 1 + *out, 0 unresolvable. */
+int yep_js_resolve_ref_static(const js_units* units, const js_resources* res, uint32_t sroot,
+                              uint32_t site, const char* rp, uint32_t rl, uint32_t* out) {
+    js_ctx j;
+    memset(&j, 0, sizeof(j));
+    j.units = units;
+    j.res = res;
+    j.sroot = sroot;
+    return resolve_ref_ext(&j, site, rp, rl, 0, out);
+}
+
 /* Validates one instance document root against the schema root.
  * Returns 0 ok, -1 OOM. */
 static int js_validate_doc(js_ctx* j, uint32_t inst_root) {
@@ -1943,13 +1991,15 @@ static int js_validate_doc(js_ctx* j, uint32_t inst_root) {
  * internal.h's — the shared SSOT). */
 int yep_jsonschema_run(const js_units* units, const yep_dom* instance_dom,
                        const uint32_t* doc_roots, uint32_t doc_count, yeptris_validate_report* rep,
-                       const yep_re_cache* cache, const js_resources* res, int force_format) {
+                       const yep_re_cache* cache, const js_resources* res, const js_kwidx* kw,
+                       int force_format) {
     js_ctx j;
     memset(&j, 0, sizeof(j));
     j.units = units;
     j.sroot = units != NULL && units->n > 0 ? YEP_JS_GID(0, units->u[0].root) : UINT32_MAX;
     j.cache = cache;
     j.res = res;
+    j.kw = kw;
     j.force_format = force_format;
     j.v.dom = instance_dom;
     j.v.rep = rep;
@@ -1989,7 +2039,7 @@ int yep_jsonschema_run(const js_units* units, const yep_dom* instance_dom,
  * line/col resolution hold across the whole report. */
 int yep_jsonschema_apply_subtree(const js_units* units, yep_vctx* inst, uint32_t inst_root,
                                  const yep_re_cache* cache, const js_resources* res,
-                                 int force_format) {
+                                 const js_kwidx* kw, int force_format) {
     if (units == NULL || units->n == 0 || inst == NULL) {
         return 0;
     }
@@ -1999,6 +2049,7 @@ int yep_jsonschema_apply_subtree(const js_units* units, yep_vctx* inst, uint32_t
     j.sroot = YEP_JS_GID(0, units->u[0].root);
     j.cache = cache;
     j.res = res;
+    j.kw = kw;
     j.force_format = force_format;
     j.v = *inst; /* the caller's prefix, report, line index, guards */
     js_apply(&j, j.sroot, inst_root, 0);

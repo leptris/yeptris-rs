@@ -871,7 +871,7 @@ static YeptrisDocument mp_wrap(yep_dom* dom, const void* buf, const yep_allocato
         yep_dom_destroy(dom);
         return NULL;
     }
-    yep_mutex_init(&d->lazy_mu);
+    yep_lazy_mutex_init(&d->lazy_mu);
     d->dom = dom;
     d->sys = sys;
     d->schema = YEPTRIS_SCHEMA_12_CORE;

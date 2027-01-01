@@ -19,6 +19,26 @@
 #ifndef YEP_ATOMIC_H
 #define YEP_ATOMIC_H
 
+/* C++ translation units include this header through doc.h -> mutex.h
+ * (test_alloc_fail.cpp and other C++ tests): C11's _Atomic(T) is not a
+ * C++ keyword, so the C++ branch rides <atomic> (std::atomic has the
+ * same lock-free operations on every supported compiler, MSVC included). */
+#if defined(__cplusplus)
+#include <atomic>
+#define yep_atomic(T) std::atomic<T>
+#define yep_atomic_load(p, out) (*(out) = (p)->load(std::memory_order_acquire))
+#define yep_atomic_store(p, v) (p)->store(*(v), std::memory_order_release)
+static inline int yep_atomic_int_load(yep_atomic(int) * p) {
+    return p->load(std::memory_order_acquire);
+}
+static inline void yep_atomic_int_store(yep_atomic(int) * p, int v) {
+    p->store(v, std::memory_order_release);
+}
+static inline int yep_atomic_int_cas(yep_atomic(int) * p, int expected, int desired) {
+    return p->compare_exchange_strong(expected, desired, std::memory_order_acq_rel,
+                                      std::memory_order_acquire) != 0;
+}
+#else
 #if defined(__GNUC__) && !defined(__clang__) &&                                                    \
     (__GNUC__ < 4 || (__GNUC__ == 4 && __GNUC_MINOR__ < 9))
 #define YEP_ATOMIC_GCC_BUILTINS 1
@@ -45,5 +65,35 @@
 #define yep_atomic_load(p, out) (*(out) = atomic_load_explicit((p), memory_order_acquire))
 #define yep_atomic_store(p, v) atomic_store_explicit((p), *(v), memory_order_release)
 #endif
+
+/* Int atomics for the lazy document lock's one-time init protocol
+ * (issue #2016): load (acquire), store (release), and a strong
+ * compare-and-swap (acq_rel on success, acquire on failure) that
+ * returns nonzero when the swap happened. */
+#ifdef YEP_ATOMIC_GCC_BUILTINS
+static inline int yep_atomic_int_load(yep_atomic(int) * p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void yep_atomic_int_store(yep_atomic(int) * p, int v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline int yep_atomic_int_cas(yep_atomic(int) * p, int expected, int desired) {
+    return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE) != 0;
+}
+#else
+static inline int yep_atomic_int_load(yep_atomic(int) * p) {
+    return atomic_load_explicit(p, memory_order_acquire);
+}
+static inline void yep_atomic_int_store(yep_atomic(int) * p, int v) {
+    atomic_store_explicit(p, v, memory_order_release);
+}
+static inline int yep_atomic_int_cas(yep_atomic(int) * p, int expected, int desired) {
+    return atomic_compare_exchange_strong_explicit(p, &expected, desired, memory_order_acq_rel,
+                                                   memory_order_acquire) != 0;
+}
+#endif
+
+#endif /* __cplusplus */
 
 #endif /* YEP_ATOMIC_H */

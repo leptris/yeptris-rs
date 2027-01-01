@@ -183,6 +183,13 @@ static inline void wr_copy(char* q, const char* p, uint32_t n) {
 }
 void emit_dq_json_raw(yep_writer* w, const char* p, uint32_t n);
 
+/* The clean-run length of a double-quoted span (writer.c): the count of
+ * leading bytes that need no escape (no C0 control, '"', '\\', DEL or a
+ * high-byte lead of the normalize class). `n` means the whole span
+ * spells raw between quotes — the fast loop's DQ class and the direct
+ * ytape YAML emit (#2017) both read this one predicate. */
+uint32_t wr_dq_clean_run(const char* p, uint32_t n);
+
 /* The typed-token resolver the JSON write lanes share (#739 cut 4's
  * resolve-before-write contract): the spelling a (tag, span) pair takes
  * in JSON — null/true/false, a JSON-number int's source text, a float

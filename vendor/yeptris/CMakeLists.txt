@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(yeptris
-    VERSION 0.6.127
+    VERSION 0.6.128
     DESCRIPTION "Ultra-fast YAML 1.2 parser, emitter and streamer in C"
     LANGUAGES C CXX
 )
@@ -235,6 +235,29 @@ if(BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/src/include
         ${CMAKE_BINARY_DIR}/generated)
     yeptris_set_warnings(test_conformance)
+
+    # Three-axis conformance matrix (#2019): verdict / event / JSON value
+    # over the yaml-test-suite, gated against the committed baseline
+    # (test/conformance/matrix-baseline.json) — any pass -> fail is a
+    # named regression. The corpus is fetched on demand, so an absent
+    # one skips (77); the baseline is committed.
+    add_executable(test_conformance_matrix
+        test/conformance/matrix.c
+        test/conformance/suite.c
+        test/conformance/tree.c)
+    add_test(NAME conformance-matrix
+        COMMAND test_conformance_matrix
+                ${CMAKE_SOURCE_DIR}/test/conformance/data/yaml-test-suite/src
+                --baseline ${CMAKE_SOURCE_DIR}/test/conformance/matrix-baseline.json)
+    set_tests_properties(conformance-matrix PROPERTIES
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "YEP_STRICT=1")
+    target_link_libraries(test_conformance_matrix PRIVATE yeptris_static)
+    target_include_directories(test_conformance_matrix PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/yeptris
+        ${CMAKE_SOURCE_DIR}/src/include
+        ${CMAKE_BINARY_DIR}/generated)
+    yeptris_set_warnings(test_conformance_matrix)
 endif()
 
 if(YEPTRIS_BUILD_BENCHMARKS)

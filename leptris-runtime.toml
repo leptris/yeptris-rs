@@ -8,8 +8,8 @@
 # snapshot pin vendor/yeptris/ENGINE_REF must equal engine_version.
 
 engine_repo = "leptris/yeptris"
-engine_version = "0.6.127"
-package_version = "0.6.128"
+engine_version = "0.6.128"
+package_version = "0.6.129"
 runtime = "rust"
 
 [rust]

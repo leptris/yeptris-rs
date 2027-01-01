@@ -321,6 +321,154 @@ int js_refsite_find(const js_resources* r, uint32_t site_node, const char** base
  * overlong (out holds ""). */
 int js_uri_resolve(const char* base, const char* ref, size_t ref_len, char* out, size_t cap);
 
+/* ---- the compiled keyword plan (kwindex.c, issue #2021) ------------------
+ *
+ * The schema node's keyword set, lowered ONCE at compile time into a
+ * presence bitmask + the slab of present keyword -> value GLOBAL node
+ * ids + the node's resolved vocabulary mask. kw_get and vocab_has read
+ * this instead of walking the schema mapping's pairs per application.
+ * First-occurrence-wins matches kw_get's law; absent/unknown nodes read
+ * as "no keyword, standard vocabulary". */
+
+/* Keyword ids (the bit positions of js_kwunit.mask; the names live in
+ * kwindex.c's one table). Kept in a fixed order — append only. */
+typedef enum {
+    JS_KW_REF = 0,
+    JS_KW_DYNAMIC_REF,
+    JS_KW_TYPE,
+    JS_KW_CONST,
+    JS_KW_ENUM,
+    JS_KW_MINIMUM,
+    JS_KW_MAXIMUM,
+    JS_KW_EXCLUSIVE_MINIMUM,
+    JS_KW_EXCLUSIVE_MAXIMUM,
+    JS_KW_MULTIPLE_OF,
+    JS_KW_MIN_LENGTH,
+    JS_KW_MAX_LENGTH,
+    JS_KW_PATTERN,
+    JS_KW_FORMAT,
+    JS_KW_MIN_ITEMS,
+    JS_KW_MAX_ITEMS,
+    JS_KW_UNIQUE_ITEMS,
+    JS_KW_CONTAINS,
+    JS_KW_MIN_CONTAINS,
+    JS_KW_MAX_CONTAINS,
+    JS_KW_PREFIX_ITEMS,
+    JS_KW_ITEMS,
+    JS_KW_ALLOF,
+    JS_KW_ANYOF,
+    JS_KW_ONEOF,
+    JS_KW_NOT,
+    JS_KW_IF,
+    JS_KW_THEN,
+    JS_KW_ELSE,
+    JS_KW_PROPERTIES,
+    JS_KW_PATTERN_PROPERTIES,
+    JS_KW_ADDITIONAL_PROPERTIES,
+    JS_KW_REQUIRED,
+    JS_KW_PROPERTY_NAMES,
+    JS_KW_MIN_PROPERTIES,
+    JS_KW_MAX_PROPERTIES,
+    JS_KW_DEPENDENT_REQUIRED,
+    JS_KW_DEPENDENT_SCHEMAS,
+    JS_KW_UNEVALUATED_PROPERTIES,
+    JS_KW_UNEVALUATED_ITEMS,
+    JS_KW_COUNT
+} js_kw_id;
+
+/* One present keyword: the id and the value node's GLOBAL id. */
+typedef struct {
+    uint32_t gid;
+    uint8_t kw; /* js_kw_id */
+} js_kwslot;
+
+/* One schema unit's lowered keyword plan (arrays indexed by LOCAL node
+ * id; `n` is the unit DOM's node count). */
+typedef struct {
+    uint32_t n;
+    uint64_t* mask;  /* bit js_kw_id set when the keyword is present */
+    uint32_t* off;   /* slab start index per node */
+    uint8_t* cnt;    /* slab entries per node (<= JS_KW_COUNT) */
+    uint32_t* vocab; /* resolved YEP_JS_VOC_* mask per node */
+    js_kwslot* slab; /* all nodes' present keywords, in node order */
+    uint32_t slab_n;
+    /* the STREAM plan (#2021): per-node expansion (the layer list the
+     * streaming evaluator applies at one instance location: $ref
+     * targets, the node itself, allOf branches — each recursively
+     * flattened) for the nodes that are applied as schemas. exp_off
+     * indexes the kwidx-wide slab; exp_cnt 0 = not an applied schema
+     * node. sflag holds the build state (JS_SF_*). */
+    uint32_t* exp_off;
+    uint16_t* exp_cnt;
+    uint8_t* sflag;
+    /* the static $ref cache (#2021): a $ref site's target is a
+     * property of the schema text (no dynamic scope), so it is
+     * resolved once at compile time. ref_state: 0 none, 1 resolved
+     * (ref_target holds the GLOBAL target id), 2 unresolvable. */
+    uint32_t* ref_target;
+    uint8_t* ref_state;
+} js_kwunit;
+
+/* sflag bits (stream plan build) */
+#define JS_SF_EXPANDING 1u /* on the current expansion chain (a cycle) */
+#define JS_SF_DONE 2u      /* exp_off/exp_cnt final */
+#define JS_SF_FALSE 4u     /* a false-schema layer (the bool "false") */
+#define JS_SF_VISITED 8u   /* the subschema-position DFS reached the node */
+
+/* The stream plan's expansion slab entry ceiling and per-node layer cap
+ * (over either: the schema is not streamable — the stream face falls
+ * back to the eager route). */
+#define JS_EXP_MAX 256u
+#define JS_EXP_SLAB_MAX (1u << 20)
+
+typedef struct js_kwidx {
+    js_kwunit* u;
+    uint32_t n;
+    uint32_t* exp_slab; /* the expansion slab (GLOBAL node ids) */
+    uint32_t exp_n, exp_cap;
+    int exp_bad;         /* a non-streamable node / unresolved ref / cycle met */
+    int root_streamable; /* the root's verdict after the build */
+} js_kwidx;
+
+/* The constructor: lowers every unit's schema DOM. NULL on OOM (or no
+ * units). Immutable afterwards; freed with yep_js_kwidx_free. */
+js_kwidx* yep_js_kwidx_build(const js_units* units, const js_resources* res);
+void yep_js_kwidx_free(js_kwidx* k);
+
+/* The keyword's value GLOBAL node id: 1 + *val_out found, 0 absent. */
+int js_kwidx_get(const js_kwidx* k, uint32_t gid, uint32_t kid, uint32_t* val_out);
+
+/* The node's resolved vocabulary mask (the standard mask when the map
+ * is NULL or the node is unknown). */
+uint32_t js_kwidx_vocab(const js_kwidx* k, uint32_t gid);
+
+/* The keyword id's wire spelling (kwindex.c's one table; the fallback
+ * walk reads it when no index is attached). */
+const char* yep_js_kw_name(uint32_t kid);
+
+/* The streaming layer list of a schema node: copies the node's
+ * expansion into out[0..cap-1] and returns the count; 0 when the node
+ * is not an applied schema node or the schema is not streamable. */
+uint32_t js_kwidx_expand(const js_kwidx* k, uint32_t gid, uint32_t* out, uint32_t cap);
+
+/* 1 when the node is a false-schema layer (the schema text "false"). */
+int js_kwidx_is_false(const js_kwidx* k, uint32_t gid);
+
+/* 1 when the compiled schema's root is streamable (the stream face can
+ * run it incrementally; 0 -> the eager route owns it). */
+int js_kwidx_streamable(const js_kwidx* k);
+
+/* The cached static $ref target of a schema node: 1 resolved
+ * (*target_out set, != UINT32_MAX), 0 cached-unresolvable, -1 not
+ * cached (the caller resolves through the reference machinery). */
+int js_kwidx_ref(const js_kwidx* k, uint32_t gid, uint32_t* target_out);
+
+/* jsonschema.c's static $ref resolution (no instance, no dynamic
+ * scope): the compile-time seam the stream plan lowers refs through.
+ * 1 + *out, 0 unresolvable. */
+int yep_js_resolve_ref_static(const js_units* units, const js_resources* res, uint32_t sroot,
+                              uint32_t site, const char* rp, uint32_t rl, uint32_t* out);
+
 /* ---- the format assertion vocabulary (format.c, #1996) ------------------
  *
  * The published 2020-12 format attributes, each a syntactic check of
@@ -336,12 +484,14 @@ int yep_js_format_check(const char* name, size_t nlen, const char* s, size_t len
  * one-shot face). `res` is the compiled schema's identifier map (the
  * resources/anchors/ref-site bases the reference machinery resolves
  * through; NULL: none — every reference beyond a bare "#/..." pointer
- * stays unresolvable). `force_format` is the compile option forcing
- * format assertion in every dialect (0: vocabulary-driven). Returns 0,
- * -1 on OOM. */
+ * stays unresolvable). `kw` is the compiled keyword plan (kwindex.c;
+ * NULL falls back to the schema-DOM walk — identical verdicts).
+ * `force_format` is the compile option forcing format assertion in
+ * every dialect (0: vocabulary-driven). Returns 0, -1 on OOM. */
 int yep_jsonschema_run(const js_units* units, const yep_dom* instance_dom,
                        const uint32_t* doc_roots, uint32_t doc_count, yeptris_validate_report* rep,
-                       const yep_re_cache* cache, const js_resources* res, int force_format);
+                       const yep_re_cache* cache, const js_resources* res, const js_kwidx* kw,
+                       int force_format);
 
 /* The report constructor (validate.c owns the report machinery): a
  * fresh empty report, NULL on allocation failure. */
@@ -375,6 +525,7 @@ typedef struct {
     const js_units* units;     /* the schema units (unit 0 = the root schema) */
     const yep_re_cache* cache; /* retained pattern programs */
     const js_resources* res;   /* the identifier map */
+    const js_kwidx* kw;        /* the compiled keyword plan (kwindex.c) */
     int force_format;          /* compile option: format assertion in every dialect */
 } yep_schema_view;
 
@@ -392,7 +543,7 @@ void yep_schema_view_of(const yeptris_schema* s, yep_schema_view* out);
  * -1 on OOM (ctx.oom set; the walk unwinds). */
 int yep_jsonschema_apply_subtree(const js_units* units, yep_vctx* inst, uint32_t inst_root,
                                  const yep_re_cache* cache, const js_resources* res,
-                                 int force_format);
+                                 const js_kwidx* kw, int force_format);
 
 /* ---- the structured output face (#906 slice 5) ---------------------------
  *
