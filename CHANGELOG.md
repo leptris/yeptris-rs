@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Gate the JMES value layout asserts to 64-bit so 32-bit targets compile by @[object]
+
 ### Added
 
 - Expose the TOML parse face and the JMESPath query face (issue #237) by @[object]
