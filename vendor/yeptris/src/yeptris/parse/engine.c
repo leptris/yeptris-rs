@@ -200,6 +200,10 @@ struct yep_engine {
                           * close multi-line flows at the parent's
                           * column; the floor stays on for the
                           * strict 1.2 engine the suite runs */
+    /* yep_engine_run's whole-input UTF-8 charset gate (default 1; the
+     * stream boundary probe turns it off — see
+     * yep_engine_set_whole_charset_gate) */
+    int whole_charset_gate;
 };
 
 /* ------------------------------------------------------------ forwards */
@@ -4534,6 +4538,12 @@ void yep_engine_set_compat_grammar(yep_engine* e, int on) {
     }
 }
 
+void yep_engine_set_whole_charset_gate(yep_engine* e, int on) {
+    if (e != NULL) {
+        e->whole_charset_gate = on != 0;
+    }
+}
+
 void yep_engine_set_max_depth(yep_engine* e, int depth) {
     if (e != NULL && depth > 0) {
         e->max_depth = depth > YEP_MAX_DEPTH ? YEP_MAX_DEPTH : depth;
@@ -4598,6 +4608,7 @@ yep_engine* yep_engine_create(const yep_allocator* sys) {
     e->sys = sys;
     e->pool = pool;
     e->max_depth = YEP_MAX_DEPTH;
+    e->whole_charset_gate = 1;
     if (!yep_nametab_init(&e->anchors, sys)) {
         yep_free(e->sys, e);
         yep_pool_destroy(pool);
@@ -5502,7 +5513,7 @@ int yep_engine_run(yep_engine* e, const char* buf, size_t len, const yep_sink* s
             }
             data = (const char*)e->enc_buf;
             data_len = tlen;
-        } else if (!e_utf8_charset_gate(e, data, data_len)) {
+        } else if (e->whole_charset_gate && !e_utf8_charset_gate(e, data, data_len)) {
             return -1;
         }
     }

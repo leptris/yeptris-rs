@@ -8,6 +8,8 @@
 #define YEPTRIS_H
 
 #include <yeptris/api.h>
+#include <yeptris/capabilities.h>
+#include <yeptris/docstream.h>
 #include <yeptris/dom.h>
 #include <yeptris/emit.h>
 #include <yeptris/error.h>
@@ -24,6 +26,7 @@
 #include <yeptris/events.h>
 #include <yeptris/jmespath.h>
 #include <yeptris/json5.h>
+#include <yeptris/jsonl.h>
 #include <yeptris/jsonpath.h>
 #include <yeptris/parse.h>
 #include <yeptris/resolve.h>

@@ -133,6 +133,12 @@ typedef struct yep_writer {
      * hot fields; 0 = today's bytes exactly (the comment table is never
      * read, and the fused fast paths stay on). */
     int preserve_comments;
+    /* #2032: yeptris_emit_options.explicit_doc_end — close every YAML
+     * document with an explicit "...\n" line (libyaml's implicit=false
+     * document-end parity). Appended after the hot fields; 0 = today's
+     * bytes exactly. Ignored by the JSON lanes (their branch returns
+     * before the YAML document loop). */
+    int explicit_doc_end;
 } yep_writer;
 
 typedef struct yep_emitter {
@@ -143,6 +149,15 @@ typedef struct yep_emitter {
 
 /* One pass over the document set. dry=1 counts exactly. */
 size_t yep_emit_run(yep_emitter* em, int dry);
+
+/* #2032: emits document `index` of em->doc as the next document of a
+ * multi-document stream through the SAME YAML walk: the marker is forced
+ * (an explicit '---' line opens every stream document) and
+ * explicit_doc_end closes it with "...\n" when set. The per-run writer
+ * state is reset exactly as yep_emit_run does (sink/options/window are
+ * preserved). Returns w->flushed + w->len (the ydoc writer flushes the
+ * tail window itself). */
+size_t yep_emit_run_doc(yep_emitter* em, uint32_t index);
 
 /* The write primitives, shared with the marshal reader
  * (marshal/to_json.c — the move keeps ONE writer engine; #904 item 5).

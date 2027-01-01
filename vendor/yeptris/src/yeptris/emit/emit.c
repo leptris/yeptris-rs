@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../include/yeptris/docstream.h"
 #include "../../include/yeptris/emit.h"
 #include "../doc.h"
 #include "../dom/ytape.h"
@@ -109,6 +110,16 @@ static int opts_preserve_comments(const yeptris_emit_options* opts) {
     return opts->preserve_comments != 0;
 }
 
+static int opts_explicit_doc_end(const yeptris_emit_options* opts) {
+    /* size-versioned (#2032): the LAST appended field — a caller compiled
+     * against the older struct keeps today's bytes exactly (no "..."). */
+    if (opts == NULL ||
+        opts->size < (uint32_t)(offsetof(yeptris_emit_options, explicit_doc_end) + sizeof(int))) {
+        return 0;
+    }
+    return opts->explicit_doc_end != 0;
+}
+
 static yep_encoding opts_encoding(const yeptris_emit_options* opts) {
     /* size-versioned (#1951): the encoding field is the LAST appended
      * one — a caller compiled against the smaller struct keeps UTF-8,
@@ -190,6 +201,7 @@ YEPTRIS_API size_t yeptris_serialize_into_ex(YeptrisDocument handle,
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
+    em.w.explicit_doc_end = opts_explicit_doc_end(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -357,6 +369,7 @@ YEPTRIS_API size_t yeptris_serialize_into_trusted(YeptrisDocument handle,
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
+    em.w.explicit_doc_end = opts_explicit_doc_end(opts);
     em.w.col = 0;
     em.w.sv_input = ((const yeptris_document*)handle)->dom->input_base;
     em.w.sv_arena = ((const yeptris_document*)handle)->dom->str;
@@ -418,7 +431,8 @@ static int yep_yaml_ytape_route(yeptris_document* doc, const yeptris_emit_option
      * bytes are not the DOM walk's */
     if (opts_canonical(opts) || opts_doc_marker(opts) || opts_width(opts) != 80 ||
         opts_indent(opts) != 2 || !opts_block_fold(opts) || opts_prefer_single_quotes(opts) ||
-        opts_preserve_comments(opts) || opts_encoding(opts) != YEP_ENC_UTF8) {
+        opts_preserve_comments(opts) || opts_encoding(opts) != YEP_ENC_UTF8 ||
+        opts_explicit_doc_end(opts)) {
         return 0;
     }
     int answered = 0;
@@ -465,6 +479,7 @@ static int yep_yaml_ytape_route(yeptris_document* doc, const yeptris_emit_option
         em.w.block_fold = 1;
         em.w.prefer_single_quotes = 0;
         em.w.preserve_comments = 0;
+        em.w.explicit_doc_end = 0;
         em.w.col = 0;
         em.w.sv_input = t->input;
         em.w.sv_arena = NULL;
@@ -588,6 +603,7 @@ YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emi
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
+    em.w.explicit_doc_end = opts_explicit_doc_end(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -780,6 +796,7 @@ static void yep_json_emitter_init(yep_emitter* em, const yeptris_document* doc, 
     em->w.block_fold = 0;
     em->w.prefer_single_quotes = 0;
     em->w.preserve_comments = 0;
+    em->w.explicit_doc_end = 0; /* #2032: JSON serializers ignore the option */
     em->w.col = 0;
     em->w.sv_input = NULL;
     em->w.sv_arena = NULL;
@@ -1014,6 +1031,7 @@ char* yep_serialize_json_pretty_ex(const yeptris_document* doc, size_t* len, con
     em.w.block_fold = 0;
     em.w.prefer_single_quotes = 0;
     em.w.preserve_comments = 0;
+    em.w.explicit_doc_end = 0; /* #2032: JSON serializers ignore the option */
     em.w.col = 0;
     em.w.sv_input = doc->dom->input_base;
     em.w.sv_arena = doc->dom->str;
@@ -1127,6 +1145,7 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
     em.w.block_fold = opts_block_fold(opts);
     em.w.prefer_single_quotes = opts_prefer_single_quotes(opts);
     em.w.preserve_comments = opts_preserve_comments(opts);
+    em.w.explicit_doc_end = opts_explicit_doc_end(opts);
     em.w.col = 0;
     em.w.sv_input = handle ? ((const yeptris_document*)handle)->dom->input_base : NULL;
     em.w.sv_arena = handle ? ((const yeptris_document*)handle)->dom->str : NULL;
@@ -1199,4 +1218,203 @@ YEPTRIS_API size_t yeptris_serialize_stream(YeptrisDocument handle,
         yep_nametab_free(&em.canon_names);
     }
     return em.w.sink_aborted ? 0 : total;
+}
+
+/* ---- #2032: the incremental multi-document stream writer ----------------
+ *
+ * Each document rides the ONE writer walk through yep_emit_run_doc
+ * (emit/writer.c): the combined serializer's per-document body with the
+ * explicit '---' marker forced. The writer keeps the streaming emitter
+ * window and, for a non-UTF-8 stream, one persistent UTF-16 encoder, so
+ * the stream gets one BOM and the concatenated bytes are exactly the
+ * combined serialization's. */
+
+/* The UTF-8 counting trampoline: hands bytes to the caller's sink and
+ * counts the accepted bytes into the writer's stream total. */
+typedef struct {
+    yeptris_emit_sink sink;
+    void* ctx;
+    size_t* total;
+} yep_yw_count_ctx;
+
+static int yep_yw_count_sink(void* ctx, const char* bytes, size_t len) {
+    yep_yw_count_ctx* c = (yep_yw_count_ctx*)ctx;
+    if (c->sink(c->ctx, bytes, len) != 0) {
+        return 1; /* abort: the caller's sink refused the chunk */
+    }
+    *c->total += len;
+    return 0;
+}
+
+struct yeptris_ydoc_writer {
+    const yeptris_emit_options* emit; /* borrowed */
+    yeptris_emit_sink sink;
+    void* ctx;
+    yep_encoding enc; /* the emit options' output encoding */
+    char* window;     /* the streaming emitter window */
+    size_t window_cap;
+    yep_enc_sink encs;      /* valid when enc != YEP_ENC_UTF8 */
+    yep_yw_count_ctx count; /* valid when enc == YEP_ENC_UTF8 */
+    size_t total;           /* bytes delivered to the caller's sink so far */
+    YeptrisStatus failed;   /* sticky document() failure */
+    int finished;
+    YeptrisStatus finish_status;
+};
+
+YEPTRIS_API yeptris_ydoc_writer* yeptris_ydoc_writer_new(const YeptrisYdocWriteOptions* opts,
+                                                         yeptris_emit_sink sink, void* ctx) {
+    if (sink == NULL) {
+        return NULL;
+    }
+    const yeptris_emit_options* e = NULL;
+    if (opts != NULL &&
+        opts->size >= (uint32_t)(offsetof(YeptrisYdocWriteOptions, emit) + sizeof(opts->emit))) {
+        e = opts->emit;
+    }
+    struct yeptris_ydoc_writer* w = (struct yeptris_ydoc_writer*)calloc(1, sizeof(*w));
+    if (w == NULL) {
+        return NULL;
+    }
+    const yep_allocator* sys = yep_system_allocator();
+    w->emit = e;
+    w->sink = sink;
+    w->ctx = ctx;
+    w->enc = opts_encoding(e);
+    w->window_cap = YEP_EMIT_WATERMARK * 2u;
+    w->window = (char*)yep_alloc(sys, w->window_cap);
+    if (w->window == NULL) {
+        free(w);
+        return NULL;
+    }
+    if (w->enc != YEP_ENC_UTF8) {
+        w->encs.sink = sink;
+        w->encs.ctx = ctx;
+        yep_utf16_writer_init(&w->encs.enc, w->enc == YEP_ENC_UTF16BE);
+        w->encs.cap = yep_utf16_room(w->window_cap);
+        w->encs.buf = (unsigned char*)yep_alloc(sys, w->encs.cap);
+        if (w->encs.buf == NULL) {
+            yep_free(sys, w->window);
+            free(w);
+            return NULL;
+        }
+        w->encs.total = 0;
+    } else {
+        w->count.sink = sink;
+        w->count.ctx = ctx;
+        w->count.total = &w->total;
+    }
+    w->failed = YEPTRIS_OK;
+    return w;
+}
+
+YEPTRIS_API YeptrisStatus yeptris_ydoc_writer_document(yeptris_ydoc_writer* w, YeptrisDocument doc,
+                                                       size_t index) {
+    if (w == NULL || doc == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (w->finished) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (w->failed != YEPTRIS_OK) {
+        return w->failed;
+    }
+    yeptris_document* dh = (yeptris_document*)doc;
+    yep_dom* dom = yep_doc_dom(dh);
+    if (dom == NULL || index >= (size_t)dom->dcount) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    const yeptris_emit_options* e = w->emit;
+    yep_emitter em;
+    memset(&em, 0, sizeof(em));
+    em.doc = dh;
+    em.w.p = w->window;
+    em.w.cap = w->window_cap;
+    em.w.grow = 0;
+    em.w.bounded = 0;
+    em.w.oom = 0;
+    em.w.canonical = opts_canonical(e);
+    em.w.explicit_doc_start = opts_doc_marker(e);
+    em.w.explicit_doc_end = opts_explicit_doc_end(e);
+    em.w.json = 0;
+    em.w.json_compact = 0;
+    em.w.json_pretty = 0;
+    em.w.best_width = opts_width(e);
+    em.w.indent = opts_indent(e);
+    em.w.block_fold = opts_block_fold(e);
+    em.w.prefer_single_quotes = opts_prefer_single_quotes(e);
+    em.w.preserve_comments = opts_preserve_comments(e);
+    em.w.sv_input = dom->input_base;
+    em.w.sv_arena = dom->str;
+    em.w.doc_ascii = -1; /* derived once in the run */
+    em.w.resolver = dom->resolver;
+    em.w.sink = (w->enc != YEP_ENC_UTF8) ? yep_enc_sink_flush : yep_yw_count_sink;
+    em.w.sink_ctx = (w->enc != YEP_ENC_UTF8) ? (void*)&w->encs : (void*)&w->count;
+    em.w.watermark = YEP_EMIT_WATERMARK;
+    if (em.w.canonical && !yep_nametab_init(&em.canon_names, emit_sys(em.doc))) {
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    (void)yep_emit_run_doc(&em, (uint32_t)index);
+    YeptrisStatus st = YEPTRIS_OK;
+    if (em.w.sink_aborted) {
+        st = YEPTRIS_ERROR_IO;
+    } else if (em.w.oom) {
+        st = YEPTRIS_ERROR_MEMORY;
+    } else if (em.w.unserializable) {
+        st = YEPTRIS_ERROR_PARSE;
+    } else if (em.w.len > 0) {
+        int rc;
+        if (w->enc != YEP_ENC_UTF8) {
+            rc = yep_enc_sink_flush(&w->encs, w->window, em.w.len);
+        } else {
+            rc = yep_yw_count_sink(&w->count, w->window, em.w.len);
+        }
+        if (rc != 0) {
+            st = YEPTRIS_ERROR_IO;
+        }
+    }
+    if (w->enc != YEP_ENC_UTF8) {
+        w->total = w->encs.total;
+    }
+    if (em.canon_names.sys != NULL) {
+        yep_nametab_free(&em.canon_names);
+    }
+    if (st != YEPTRIS_OK) {
+        w->failed = st;
+    }
+    return st;
+}
+
+YEPTRIS_API YeptrisStatus yeptris_ydoc_writer_finish(yeptris_ydoc_writer* w, size_t* total) {
+    if (w == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (!w->finished) {
+        YeptrisStatus st = w->failed;
+        if (st == YEPTRIS_OK && w->enc != YEP_ENC_UTF8 && w->encs.enc.bom_pending) {
+            /* the empty-stream BOM: libyaml opens every non-UTF-8 stream
+             * with its BOM even when no document was written */
+            if (yep_enc_sink_flush(&w->encs, "", 0) != 0) {
+                st = YEPTRIS_ERROR_IO;
+            }
+            w->total = w->encs.total;
+        }
+        w->finish_status = st;
+        w->finished = 1;
+    }
+    if (total != NULL) {
+        *total = w->total;
+    }
+    return w->finish_status;
+}
+
+YEPTRIS_API void yeptris_ydoc_writer_free(yeptris_ydoc_writer* w) {
+    if (w == NULL) {
+        return;
+    }
+    const yep_allocator* sys = yep_system_allocator();
+    yep_free(sys, w->window);
+    if (w->enc != YEP_ENC_UTF8) {
+        yep_free(sys, w->encs.buf);
+    }
+    free(w);
 }

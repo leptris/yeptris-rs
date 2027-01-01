@@ -156,6 +156,13 @@ typedef enum {
  * are bridged by document order. Returns 0 (also when there is nothing to
  * record), or -1 on allocation failure (the document works, comments
  * simply are not recorded). */
+/* One raw-token span (#2032, YEPTRIS_JSON_F_RAW_TOKENS): byte offset into
+ * the document's input region + byte length. len == 0 marks a node with no
+ * raw token (collections). */
+typedef struct yep_raw_span {
+    uint32_t off, len;
+} yep_raw_span;
+
 typedef struct yep_dom {
     const yep_allocator* sys;
     /* Memory guard (the bounded-parse law): when input_len > 0 (set by
@@ -251,6 +258,12 @@ typedef struct yep_dom {
     struct yep_comment* comments;
     uint32_t ncomments;
     uint32_t ccap;
+    /* #2032 raw-token side table (YEPTRIS_JSON_F_RAW_TOKENS): allocated
+     * only when the strict-JSON face keeps raw lexemes; indexed by node
+     * id; NULL for every other document (zero cost on the normal route).
+     * LAST FIELDS on purpose: the hot fields above keep their layout. */
+    yep_raw_span* raw_spans;
+    uint32_t raw_cap;
 } yep_dom;
 
 int yep_dom_capture_comments(yep_dom* d);
@@ -507,6 +520,18 @@ int dom_on_block_item(void* ctx, const yep_block_value* v);
  * with yep_json_document; 0 on success, -1 OOM, -2 grammar surprise
  * (defensive). */
 int yep_dom_build_json(yep_dom* d, const char* buf, size_t len);
+
+/* #2032: records a scalar node's raw source-token span (offset into the
+ * dom's input region, byte length) in the raw side table, growing it on
+ * demand. Returns 1 ok (also when the table is already big enough), 0 on
+ * allocation failure (d->oom set). */
+int yep_dom_raw_set(yep_dom* d, uint32_t id, uint32_t off, uint32_t len);
+
+/* #2032: the builders' shared value wire (dom_set_value): assigns a
+ * scalar node's value view (borrowed input-window views stay zero-copy
+ * input offsets; anything else copies into the arena) and derives the
+ * emit fact bits from the span. */
+void yep_dom_assign_value(yep_dom* d, uint32_t id, const yep_view* v, int borrowed);
 
 /* Appends len bytes to the string arena; returns the ARENA-offset
  * encoding (input_base-relative encodings use yep_sv_input). */

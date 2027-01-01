@@ -6,6 +6,7 @@
 
 set(YEPTRIS_SOURCES
     yeptris/version.c
+    yeptris/capabilities.c
     yeptris/common/cpu.c
     yeptris/common/chartype.c
     yeptris/common/string_view.c
@@ -25,6 +26,8 @@ set(YEPTRIS_SOURCES
     yeptris/scan/scan.c
     yeptris/scan/comment.c
     yeptris/parse/scalars.c
+    yeptris/parse/keydup.c
+    yeptris/parse/strict_json.c
     yeptris/parse/engine.c
     yeptris/dom/dom.c
     yeptris/dom/ytape.c
@@ -33,9 +36,12 @@ set(YEPTRIS_SOURCES
     yeptris/dom/mutate.c
     yeptris/dom/comments.c
     yeptris/parse.c
+    yeptris/jsonl.c
     yeptris/json5/parse.c
     yeptris/batch.c
     yeptris/parse/stream_iter.c
+    yeptris/parse/stream_frame.c
+    yeptris/parse/ydoc_reader.c
     yeptris/build.c
     yeptris/events/capture.c
     yeptris/events/push.c
@@ -158,6 +164,8 @@ endif()
 set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/api.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/capabilities.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/docstream.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/dom.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/error.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/events.h
@@ -173,6 +181,7 @@ set(YEPTRIS_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/marshal.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/visit.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/json.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/jsonl.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/query.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/yeptris/jmespath.h

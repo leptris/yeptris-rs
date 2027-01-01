@@ -40,6 +40,10 @@ typedef struct yep_json_tok {
     int nshape;
     int64_t ival;
     double dval;
+    /* #2032 non-finite policy (cls 'a'): 0 none, 1 NaN, 2 Infinity
+     * (also +Infinity), 3 -Infinity — only delivered under
+     * YEP_JSON_NONFINITE_ACCEPT. */
+    int nonfinite;
 } yep_json_tok;
 
 /* Walker states (the reference machine in scan/json.c and the tape's
@@ -66,10 +70,29 @@ typedef struct yep_json_walk {
      * (TODO.restructure/81 stage 2: the strict build's walk IS the
      * validator; reject falls to yep_json_document's error path). */
     int strict;
+    /* #2032 strict-JSON options face:
+     * - allow_tabs: TAB is RFC 8259 whitespace (default 0 keeps the
+     *   walker's "let the general kernel judge tabs" routing);
+     * - nonfinite: YEP_JSON_NONFINITE_* policy (default REJECT keeps
+     *   every existing caller's verdict byte-identical);
+     * - err_at: the byte offset of the rejection (valid after REJECT);
+     * - nonfinite_at: the offset of a non-finite word rejected under
+     *   YEP_JSON_NONFINITE_REPORT (SIZE_MAX when none). */
+    int allow_tabs;
+    int nonfinite;
+    size_t err_at;
+    size_t nonfinite_at;
     uint8_t kind[YEP_JSON_WALK_DEPTH];   /* 0 seq, 1 map */
     uint8_t expect[YEP_JSON_WALK_DEPTH]; /* walker states */
     int depth;
 } yep_json_walk;
+
+/* The non-finite literal policy of the shared walker (#2032). */
+enum {
+    YEP_JSON_NONFINITE_REJECT = 0, /* legacy: a non-finite word is a syntax reject */
+    YEP_JSON_NONFINITE_ACCEPT = 1, /* deliver it as a value token (tok.nonfinite) */
+    YEP_JSON_NONFINITE_REPORT = 2, /* reject and record walker.nonfinite_at */
+};
 
 /* Opens over p[open] ('[' or '{'); call _next until DONE/REJECT. */
 void yep_json_walk_init(yep_json_walk* w, const char* p, size_t len, size_t open, int max_depth);
@@ -87,6 +110,11 @@ YEPTRIS_API int yep_json_number_scan(const char* p, size_t len, size_t* i, int* 
  * the text shape only (0 int / 1 float). The lazy tape's arm. */
 YEPTRIS_API int yep_json_number_shape(const char* p, size_t len, size_t* i, int* is_float);
 YEPTRIS_API int yep_json_literal(const char* p, size_t len, size_t* i, const char* word);
+/* The non-finite literal words at *i (#2032): NaN, Infinity, +Infinity,
+ * -Infinity. Returns 0 (none), 1 (NaN), 2 (Infinity / +Infinity),
+ * 3 (-Infinity); on a match *i advances past the word. The trailing
+ * delimiter is the literal rule (yep_json_literal). */
+YEPTRIS_API int yep_json_nonfinite(const char* p, size_t len, size_t* i);
 YEPTRIS_API int yep_json_string(const char* p, size_t len, size_t* i, size_t* close_out,
                                 int* has_esc);
 /* Stage 1 of the token-contract tape front: the structural indexer

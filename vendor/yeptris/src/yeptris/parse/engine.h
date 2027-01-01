@@ -71,6 +71,16 @@ void yep_engine_set_max_depth(yep_engine* e, int depth);
  * strict 1.2 engine the conformance suite runs keeps the floor). */
 void yep_engine_set_compat_grammar(yep_engine* e, int on);
 
+/* The whole-input UTF-8 charset gate yep_engine_run applies before any
+ * event (default on). The stream boundary probe (stream_frame.c) turns
+ * it OFF: the probe aborts at the first DOCUMENT_END on a buffer whose
+ * tail may hold later documents or a transport-truncated window, so a
+ * gate over the whole buffer fails an earlier document on bytes it
+ * never consumes (a valid document before an ill-formed UTF-8 one, or
+ * before a split multi-byte char in a chunked window). Each document's
+ * own slice parse answers ENCODING for the document that carries them. */
+void yep_engine_set_whole_charset_gate(yep_engine* e, int on);
+
 /* Byte offset the last run reached (into that run's buffer); used by
  * consumers that stop the engine at a boundary and resume. */
 size_t yep_engine_pos(const yep_engine* e);

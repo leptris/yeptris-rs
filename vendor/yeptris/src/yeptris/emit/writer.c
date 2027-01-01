@@ -4263,7 +4263,79 @@ static void emit_json_node_p(yep_emitter* em, const yep_dnode* n) {
     emit_canonical_scalar(w, n);
 }
 
-size_t yep_emit_run(yep_emitter* em, int dry) {
+/* One YAML document of the set: the shared per-document body of the
+ * combined emit and the multi-document stream writer (#2032). `multi`
+ * forces the explicit start marker. */
+static void emit_yaml_doc(yep_emitter* em, uint32_t i, int multi) {
+    yep_writer* w = &em->w;
+    const yep_dom* d = em->doc->dom;
+    const yep_dnode* root = yep_dom_node(d, d->docs[i]);
+    if (w->preserve_comments) {
+        (void)wr_cmt_leading(em, d->docs[i], 0);
+    }
+    if (multi || w->explicit_doc_start) {
+        /* libyaml parity: a scalar root rides the marker line
+         * ("--- 42"); collections take the marker alone */
+        wr_put(
+            w,
+            (w->explicit_doc_start && root != NULL && root->kind == YEP_DOM_SCALAR && !root->flow)
+                ? "--- "
+                : "---\n",
+            4);
+    }
+    if (root != NULL && (root->kind == 1 || root->kind == 2) && !root->flow && !w->canonical &&
+        root->count > 0 && (root->tag.len > 0 || root->anchor.len > 0)) {
+        /* count > 0: an EMPTY propertied collection takes
+         * emit_node's inline empty-form ("! &a {}") — the leading
+         * props line DUPLICATED it ("! &a\n! &a {}") and every
+         * round shed a line (the nightly's run 38167237445; the
+         * catch-56 law, root side) */
+        /* root block-collection props ride their own leading line;
+         * scalars and flow collections carry them inline */
+        if (root->tag.len > 0) {
+            yep_view tdec3 = wv(w, root->tag);
+            wr_tag_token(w, &tdec3);
+        }
+        if (root->anchor.len > 0 && !anchor_name_unspellable(w, root)) {
+            /* the r235 law: the lead line writes the name UNQUOTED
+             * and anchor names have no quoting -- a name the spell
+             * law rejects has no safe lead-line spelling. The r235
+             * nightly's riding-colon names ("&:" and the artifact's
+             * "&k:\"" — run 42739927952, crash-5de6f9ff) re-parsed
+             * as an anchored empty KEY of the follow-on collection
+             * (the anchor lost, s1 != s2, byte growth); the
+             * colon-tail law fails the serialize like every other
+             * anchor write path (the r228 "&: |" law) */
+            if (root->tag.len > 0) {
+                wr_byte(w, ' '); /* props need the separator */
+            }
+            yep_view adec3 = wv(w, root->anchor);
+            wr_byte(w, '&');
+            wr_put(w, (const char*)adec3.p, adec3.len);
+        }
+        wr_byte(w, '\n');
+    }
+    emit_node(em, d->docs[i], -2, 0); /* root content at column 0 */
+    seg_flush(w);                     /* belt and braces: the outermost flow collection
+                                       * already handed its line over */
+    if (w->preserve_comments) {
+        wr_cmt_trailing(em, d->docs[i]);
+    }
+    if (w->last != '\n') {
+        wr_byte(w, '\n');
+    }
+    if (w->explicit_doc_end) {
+        /* #2032: libyaml's implicit=false document end — "..." on its
+         * own line after the content's trailing newline. */
+        wr_put(w, "...\n", 4);
+    }
+}
+
+/* The shared run body: every field reset and the per-document loop.
+ * only_index >= 0 emits just that document (the stream writer's entry);
+ * force_marker makes the explicit '---' line unconditional (a
+ * single-document set written as a stream still opens with the marker). */
+static size_t yep_emit_run_sel(yep_emitter* em, int dry, int only_index, int force_marker) {
     yep_writer* w = &em->w;
     const yep_dom* d = em->doc->dom;
     /* the flow segment assembler's buffer: one line segment, shared by
@@ -4314,66 +4386,29 @@ size_t yep_emit_run(yep_emitter* em, int dry) {
         }
         return w->flushed + w->len;
     }
-    int multi = (d->dcount > 1) || w->canonical;
-    for (uint32_t i = 0; i < d->dcount; i++) {
-        const yep_dnode* root = yep_dom_node(d, d->docs[i]);
-        if (w->preserve_comments) {
-            (void)wr_cmt_leading(em, d->docs[i], 0);
-        }
-        if (multi || w->explicit_doc_start) {
-            /* libyaml parity: a scalar root rides the marker line
-             * ("--- 42"); collections take the marker alone */
-            wr_put(w,
-                   (w->explicit_doc_start && root != NULL && root->kind == YEP_DOM_SCALAR &&
-                    !root->flow)
-                       ? "--- "
-                       : "---\n",
-                   4);
-        }
-        if (root != NULL && (root->kind == 1 || root->kind == 2) && !root->flow && !w->canonical &&
-            root->count > 0 && (root->tag.len > 0 || root->anchor.len > 0)) {
-            /* count > 0: an EMPTY propertied collection takes
-             * emit_node's inline empty-form ("! &a {}") — the leading
-             * props line DUPLICATED it ("! &a\n! &a {}") and every
-             * round shed a line (the nightly's run 38167237445; the
-             * catch-56 law, root side) */
-            /* root block-collection props ride their own leading line;
-             * scalars and flow collections carry them inline */
-            if (root->tag.len > 0) {
-                yep_view tdec3 = wv(w, root->tag);
-                wr_tag_token(w, &tdec3);
+    int multi = (d->dcount > 1) || w->canonical || force_marker;
+    if (only_index >= 0) {
+        if ((uint32_t)only_index < d->dcount) {
+            emit_yaml_doc(em, (uint32_t)only_index, multi);
+            if (w->preserve_comments && (uint32_t)only_index + 1 == d->dcount) {
+                wr_cmt_footer(em);
             }
-            if (root->anchor.len > 0 && !anchor_name_unspellable(w, root)) {
-                /* the r235 law: the lead line writes the name UNQUOTED
-                 * and anchor names have no quoting -- a name the spell
-                 * law rejects has no safe lead-line spelling. The r235
-                 * nightly's riding-colon names ("&:" and the artifact's
-                 * "&k:\"" — run 42739927952, crash-5de6f9ff) re-parsed
-                 * as an anchored empty KEY of the follow-on collection
-                 * (the anchor lost, s1 != s2, byte growth); the
-                 * colon-tail law fails the serialize like every other
-                 * anchor write path (the r228 "&: |" law) */
-                if (root->tag.len > 0) {
-                    wr_byte(w, ' '); /* props need the separator */
-                }
-                yep_view adec3 = wv(w, root->anchor);
-                wr_byte(w, '&');
-                wr_put(w, (const char*)adec3.p, adec3.len);
-            }
-            wr_byte(w, '\n');
         }
-        emit_node(em, d->docs[i], -2, 0); /* root content at column 0 */
-        seg_flush(w);                     /* belt and braces: the outermost flow collection
-                                             already handed its line over */
+    } else {
+        for (uint32_t i = 0; i < d->dcount; i++) {
+            emit_yaml_doc(em, i, multi);
+        }
         if (w->preserve_comments) {
-            wr_cmt_trailing(em, d->docs[i]);
+            wr_cmt_footer(em);
         }
-        if (w->last != '\n') {
-            wr_byte(w, '\n');
-        }
-    }
-    if (w->preserve_comments) {
-        wr_cmt_footer(em);
     }
     return w->flushed + w->len;
+}
+
+size_t yep_emit_run(yep_emitter* em, int dry) {
+    return yep_emit_run_sel(em, dry, -1, 0);
+}
+
+size_t yep_emit_run_doc(yep_emitter* em, uint32_t index) {
+    return yep_emit_run_sel(em, 0, (int)index, 1);
 }

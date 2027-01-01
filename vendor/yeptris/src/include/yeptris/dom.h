@@ -54,6 +54,16 @@ YEPTRIS_API uint32_t yeptris_node_id(YeptrisNode node);
  * folded/escaped) — valid until yeptris_document_free. */
 YEPTRIS_API const char* yeptris_node_value(YeptrisNode node, size_t* len);
 
+/* Raw source lexeme of a scalar node parsed with YEPTRIS_JSON_F_RAW_TOKENS
+ * (json.h, #2032): the exact token bytes of the input (a JSON string
+ * includes its quotes and escapes untouched; a number its exact lexeme; a
+ * literal or accepted non-finite word its word). NULL and *len = 0 for
+ * collections, aliases, and any document parsed without the flag. Memory:
+ * borrowed from the input buffer (or the document-owned transcoded UTF-8
+ * buffer under BOM TRANSCODE); valid until yeptris_document_free. len may
+ * be NULL. */
+YEPTRIS_API const char* yeptris_node_raw(YeptrisNode node, size_t* len);
+
 YEPTRIS_API YeptrisScalarStyle yeptris_node_style(YeptrisNode node);
 
 /* Node properties; empty (NULL, 0) when absent. */

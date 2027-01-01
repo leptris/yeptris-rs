@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "common/port.h"
 #include "common/simd_text.h"
 #include "doc.h"
 #include "dom/dom.h"
@@ -12,6 +13,7 @@
 #include "memory/pool.h"
 #include "parse/engine.h"
 #include "parse/numbers.h"
+#include "parse/strict_json.h"
 #include "resolve/resolver.h"
 #include "scan/json.h"
 #include "tape_in.h"
@@ -145,8 +147,10 @@ yep_dom* yep_doc_dom(yeptris_document* doc) {
 /* The strict-JSON document fields (both constructors share them — the
  * eager wrapper and the #2016 single-slab lazy wrapper). Every field
  * the document struct carries is written here, so a new field lands in
- * one place. */
-static void yep_json_doc_fields(yeptris_document* doc, yep_dom* dom, const char* buf,
+ * one place. transcoded (#2032 BOM TRANSCODE) is the document-owned UTF-8
+ * copy when the face had to transcode, else NULL. */
+static void yep_json_doc_fields(yeptris_document* doc, yep_dom* dom, const char* orig,
+                                unsigned char* transcoded, size_t transcoded_len,
                                 const yep_allocator* sys) {
     doc->dom = dom;
     doc->sys = sys;
@@ -154,15 +158,16 @@ static void yep_json_doc_fields(yeptris_document* doc, yep_dom* dom, const char*
     doc->lazy_kind = 0;
     doc->lazy_input_ascii = 0;            /* #1490: the eager dom carries its own fact */
     doc->schema = YEPTRIS_SCHEMA_12_CORE; /* strict JSON is core by construction */
-    doc->transcoded = NULL;
-    doc->transcoded_len = 0;
-    doc->input = buf;
+    doc->transcoded = transcoded;         /* #2032: BOM TRANSCODE's owned UTF-8 copy */
+    doc->transcoded_len = transcoded_len;
+    doc->input = orig;
     doc->finish_pool = NULL;
 }
 
-static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t len,
-                                         const yep_allocator* sys, YeptrisStatus* status) {
-    (void)len;
+static YeptrisDocument yep_json_doc_wrap_ex(yep_dom* dom, const char* orig, size_t orig_len,
+                                            unsigned char* transcoded, size_t transcoded_len,
+                                            const yep_allocator* sys, YeptrisStatus* status) {
+    (void)orig_len;
     yeptris_document* doc = yep_alloc(sys, sizeof(yeptris_document));
     if (doc == NULL) {
         yep_dom_destroy(dom);
@@ -172,11 +177,16 @@ static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t l
         return NULL;
     }
     yep_lazy_mutex_init(&doc->lazy_mu);
-    yep_json_doc_fields(doc, dom, buf, sys);
+    yep_json_doc_fields(doc, dom, orig, transcoded, transcoded_len, sys);
     if (status != NULL) {
         *status = YEPTRIS_OK;
     }
     return (YeptrisDocument)doc;
+}
+
+static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t len,
+                                         const yep_allocator* sys, YeptrisStatus* status) {
+    return yep_json_doc_wrap_ex(dom, buf, len, NULL, 0, sys, status);
 }
 
 /* #2016: the small-document single slab. One allocation carries the
@@ -193,7 +203,9 @@ static size_t yep_slab_align(size_t n) {
     return (n + 15u) & ~(size_t)15u;
 }
 
-static YeptrisDocument yep_json_slab_doc(const char* buf, size_t len, YeptrisStatus* status) {
+static YeptrisDocument yep_json_slab_doc(const char* buf, size_t len, const char* orig,
+                                         unsigned char* transcoded, size_t transcoded_len,
+                                         YeptrisStatus* status) {
     const yep_allocator* sys = yep_system_allocator();
     size_t block = yep_json_tape_block_bytes(len);
     size_t esc_bytes = (len + 16u) / 8u + 1u;
@@ -217,7 +229,7 @@ static YeptrisDocument yep_json_slab_doc(const char* buf, size_t len, YeptrisSta
     }
     yeptris_document* doc = (yeptris_document*)(void*)slab;
     yeptris_json_tape* t = (yeptris_json_tape*)(void*)(slab + off_tape);
-    yep_json_doc_fields(doc, NULL, buf, sys);
+    yep_json_doc_fields(doc, NULL, orig, transcoded, transcoded_len, sys);
     yep_lazy_mutex_init(&doc->lazy_mu);
     doc->lazy_tape = t;
     doc->lazy_kind = 0;
@@ -243,6 +255,7 @@ const uint8_t* yep_lazy_esc_bits(const yeptris_json_tape* t) {
 
 YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, YeptrisStatus* status) {
     YeptrisStatus st = YEPTRIS_OK;
+    yep_sjson_err_clear(); /* #2032: a successful call clears the pending detail */
     if (buf == NULL && len != 0) {
         st = YEPTRIS_ERROR_ARG;
         goto jfail;
@@ -281,7 +294,7 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
              * sequence below owns the verdicts. */
             if (len <= YEP_JSON_SLAB_MAX) {
                 YeptrisStatus slab_st = YEPTRIS_OK;
-                YeptrisDocument h = yep_json_slab_doc(buf, len, &slab_st);
+                YeptrisDocument h = yep_json_slab_doc(buf, len, buf, NULL, 0, &slab_st);
                 if (h == NULL) {
                     st = slab_st;
                     goto jfail;
@@ -291,8 +304,8 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
                 /* span_overflow is not read here: ANY refusal falls to the
                  * strict sequence below, whose eager DOM build carries the
                  * 32-bit span a >= 16 MiB token needs (#1819) */
-                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL,
-                                                (uint8_t*)(t + 1)) == YEPTRIS_OK &&
+                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1),
+                                                0, NULL) == YEPTRIS_OK &&
                     !yep_tape_long_simple_key(t)) {
                     /* strict_nums=1: the arms validated the numbers at
                      * record time — the settle pass is gone (the profile's
@@ -327,8 +340,8 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
                  * pre-carved inline block, so a non-slab tape must enter the
                  * walk zeroed like every other caller's */
                 memset((uint8_t*)t, 0, sizeof(*t) + esc_bytes);
-                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL,
-                                                (uint8_t*)(t + 1)) == YEPTRIS_OK &&
+                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1),
+                                                0, NULL) == YEPTRIS_OK &&
                     !yep_tape_long_simple_key(t)) {
                     YeptrisDocument h = yep_json_doc_wrap(NULL, buf, len, sys, status);
                     if (h != NULL) {
@@ -352,6 +365,7 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
     if (!yep_json_document(buf, len, &verr)) {
         yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, verr,
                       "not strict JSON at byte %zu", verr);
+        yep_sjson_err_simple(YEPTRIS_JSON_ERR_SYNTAX, buf, verr); /* #2032 detail */
         st = YEPTRIS_ERROR_PARSE;
         goto jfail;
     }
@@ -362,6 +376,7 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
     if (gated && !yep_utf8_validate((const unsigned char*)buf, len, &uerr)) {
         yep_error_set(yep_error_tls(), YEP_ERR_ENCODING, 0, 0, uerr, "ill-formed UTF-8 at byte %zu",
                       uerr);
+        yep_sjson_err_simple(YEPTRIS_JSON_ERR_ENCODING, buf, uerr); /* #2032 detail */
         st = YEPTRIS_ERROR_ENCODING;
         goto jfail;
     }
@@ -388,11 +403,247 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
         }
         if (brc == -2) {
             yep_dom_destroy(dom);
-            return parse_impl(buf, len, NULL, 1, 0, status);
+            YeptrisDocument h = parse_impl(buf, len, NULL, 1, 0, status);
+            if (h == NULL) {
+                /* the engine owned the verdict (the >1024 simple-key law and
+                 * friends): mirror its position into the structured detail */
+                const yep_error* ee = yep_error_tls();
+                size_t off = ee->offset <= len ? ee->offset : 0;
+                yep_sjson_err_simple(ee->code == YEP_ERR_DEPTH      ? YEPTRIS_JSON_ERR_DEPTH
+                                     : ee->code == YEP_ERR_ENCODING ? YEPTRIS_JSON_ERR_ENCODING
+                                                                    : YEPTRIS_JSON_ERR_SYNTAX,
+                                     buf, off);
+            }
+            return h;
         }
         return yep_json_doc_wrap(dom, buf, len, sys, status);
     }
 jfail:
+    if (status != NULL) {
+        *status = st;
+    }
+    return NULL;
+}
+
+/* The fast route's duplicate-key context (#2032): the block is larger than
+ * Apple arm64's stack-probe threshold and the repo's concurrency contract
+ * is one document per thread, so it lives in thread-local storage
+ * (re-initialized per parse; its per-map state is reset as maps open). */
+static YEP_THREAD_LOCAL yep_dup_ctx g_json_dup;
+
+/* The strict-JSON options face (#2032): see json.h. The default route
+ * reuses yeptris_parse_json's lazy tape walk — the #2016 single-slab
+ * document for small inputs — with the duplicate-key detector riding the
+ * same walk; every other option combination, and every input the clean
+ * walk declines (tabs, non-ASCII, a duplicate, a custom depth limit),
+ * runs the general strict walker/builder (parse/strict_json.c), which
+ * owns the verdict and the structured detail. The two routes share the
+ * grammar and the duplicate semantics; only the fast one is allowed to
+ * be approximate, and only about speed — any rejection falls to the
+ * general route. */
+YEPTRIS_API YeptrisDocument yeptris_parse_json_ex(const char* data, size_t len,
+                                                  const YeptrisJsonParseOptions* opts,
+                                                  YeptrisStatus* status) {
+    YeptrisStatus st = YEPTRIS_OK;
+    unsigned char* transcoded = NULL;
+    size_t transcoded_len = 0;
+    yep_sjson_err_clear();
+    if (data == NULL && len != 0) {
+        st = YEPTRIS_ERROR_ARG;
+        goto fail;
+    }
+    yep_sjson_opts o;
+    if (opts == NULL) {
+        /* the common default: skip the options-gate call */
+        o.flags = 0;
+        o.max_depth = YEP_JSON_MAX_DEPTH;
+        o.max_bytes = (size_t)YEP_JSON_LEN_MAX;
+        o.bom_policy = (uint32_t)YEPTRIS_JSON_BOM_REJECT;
+    } else if (yep_sjson_opts_read(opts, &o) != YEPTRIS_OK) {
+        st = YEPTRIS_ERROR_ARG;
+        goto fail;
+    }
+    if ((size_t)len > o.max_bytes) {
+        YeptrisJsonError e;
+        memset(&e, 0, sizeof(e));
+        e.code = (uint32_t)YEPTRIS_JSON_ERR_LIMIT;
+        yep_sjson_err_set(&e);
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0,
+                      "document exceeds max_bytes (%zu)", o.max_bytes);
+        st = YEPTRIS_ERROR_LIMIT;
+        goto fail;
+    }
+    if ((size_t)len > (size_t)YEP_JSON_LEN_MAX) {
+        yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 0, 0, 0, YEP_JSON_LEN_REFUSED_MSG);
+        st = YEPTRIS_ERROR_ARG;
+        goto fail;
+    }
+    const char* base = data != NULL ? data : "";
+    size_t blen = len;
+    /* BOM policy (json.h). Every error offset and raw span then indexes
+     * the parsed buffer: the caller's input after the skipped BOM, or the
+     * document-owned transcoded UTF-8 buffer. */
+    {
+        yep_encoding enc = YEP_ENC_UNKNOWN;
+        /* a BOM's first byte is 0x00 (UTF-32BE), 0xEF (UTF-8), 0xFE (UTF-16BE)
+         * or 0xFF (UTF-16LE / UTF-32LE): any other first byte skips the sniff */
+        size_t bom = 0;
+        if (blen >= 2 && (base[0] == 0 || (unsigned char)base[0] == 0xEF ||
+                          (unsigned char)base[0] == 0xFE || (unsigned char)base[0] == 0xFF)) {
+            bom = yep_bom_sniff((const unsigned char*)base, blen, &enc);
+        }
+        if (o.bom_policy == (uint32_t)YEPTRIS_JSON_BOM_REJECT) {
+            if (bom != 0) {
+                YeptrisJsonError e;
+                memset(&e, 0, sizeof(e));
+                e.code = (uint32_t)YEPTRIS_JSON_ERR_BOM;
+                e.offset = 0;
+                e.line = 1;
+                e.col = 1;
+                yep_sjson_err_set(&e);
+                yep_error_set(yep_error_tls(), YEP_ERR_UNEXPECTED, 1, 1, 0,
+                              "byte-order mark is not JSON whitespace");
+                st = YEPTRIS_ERROR_PARSE;
+                goto fail;
+            }
+        } else if (o.bom_policy == (uint32_t)YEPTRIS_JSON_BOM_SKIP_UTF8) {
+            if (bom != 0 && enc == YEP_ENC_UTF8) {
+                base += bom;
+                blen -= bom;
+            }
+        } else { /* YEPTRIS_JSON_BOM_TRANSCODE */
+            if (bom != 0 && enc == YEP_ENC_UTF8) {
+                base += bom;
+                blen -= bom;
+            } else if (enc == YEP_ENC_UTF16LE || enc == YEP_ENC_UTF16BE || enc == YEP_ENC_UTF32LE ||
+                       enc == YEP_ENC_UTF32BE) {
+                size_t terr = 0;
+                int rc = yep_transcode_to_utf8(yep_system_allocator(), enc,
+                                               (const unsigned char*)(base + bom), blen - bom,
+                                               &transcoded, &transcoded_len, &terr);
+                if (rc != 0) {
+                    if (rc == -1) {
+                        st = YEPTRIS_ERROR_MEMORY;
+                        goto fail;
+                    }
+                    {
+                        YeptrisJsonError e;
+                        memset(&e, 0, sizeof(e));
+                        e.code = (uint32_t)YEPTRIS_JSON_ERR_ENCODING;
+                        e.offset = bom + terr;
+                        yep_sjson_err_set(&e);
+                        yep_error_set(yep_error_tls(), YEP_ERR_ENCODING, 0, 0, e.offset,
+                                      "ill-formed input encoding");
+                    }
+                    st = YEPTRIS_ERROR_ENCODING;
+                    goto fail;
+                }
+                base = (const char*)transcoded;
+                blen = transcoded_len;
+            }
+        }
+    }
+    /* Fast route: the default options take yeptris_parse_json's lazy tape
+     * walk (#2016: the single-slab document for small inputs) with the
+     * duplicate detector riding the same pass. */
+    if (o.flags == 0 && o.max_depth == YEP_JSON_MAX_DEPTH) {
+        size_t off = 0;
+        while (off < blen &&
+               (base[off] == ' ' || base[off] == '\t' || base[off] == '\n' || base[off] == '\r')) {
+            off++;
+        }
+        if (off < blen && (base[off] == '[' || base[off] == '{')) {
+            if (blen <= YEP_JSON_SLAB_MAX) {
+                /* the #2016 single-slab constructor: doc + tape + esc bits
+                 * + records in one allocation */
+                YeptrisStatus slab_st = YEPTRIS_OK;
+                YeptrisDocument h =
+                    yep_json_slab_doc(base, blen, data, transcoded, transcoded_len, &slab_st);
+                if (h == NULL) {
+                    st = slab_st;
+                    goto fail;
+                }
+                yeptris_document* doc = (yeptris_document*)h;
+                yeptris_json_tape* t = (yeptris_json_tape*)doc->lazy_tape;
+                yep_dup_ctx* dup = &g_json_dup;
+                yep_dup_ctx_init(dup);
+                YeptrisStatus wst = yep_tape_walk_lenient_fused(
+                    base, blen, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1), YEP_JSON_MAX_DEPTH, dup);
+                yep_dup_ctx_cleanup(dup);
+                if (wst == YEPTRIS_OK && !yep_tape_long_simple_key(t)) {
+                    if (status != NULL) {
+                        *status = YEPTRIS_OK;
+                    }
+                    return h;
+                }
+                yeptris_tape_free(t); /* release the aux chain; the slab is ours */
+                yep_lazy_mutex_destroy(&doc->lazy_mu);
+                yep_free(yep_system_allocator(), doc);
+            } else {
+                /* past the slab cap: the tape is its own allocation */
+                const yep_allocator* sys = yep_system_allocator();
+                const size_t esc_bytes = (blen + 16u) / 8u + 1u;
+                yeptris_json_tape* t = yep_alloc(sys, sizeof(*t) + esc_bytes);
+                if (t == NULL) {
+                    st = YEPTRIS_ERROR_MEMORY;
+                    goto fail;
+                }
+                memset((uint8_t*)t, 0, sizeof(*t) + esc_bytes);
+                yep_dup_ctx* dup = &g_json_dup;
+                yep_dup_ctx_init(dup);
+                YeptrisStatus wst = yep_tape_walk_lenient_fused(
+                    base, blen, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1), YEP_JSON_MAX_DEPTH, dup);
+                yep_dup_ctx_cleanup(dup);
+                if (wst == YEPTRIS_OK && !yep_tape_long_simple_key(t)) {
+                    YeptrisDocument h = yep_json_doc_wrap_ex(NULL, data, len, transcoded,
+                                                             transcoded_len, sys, status);
+                    if (h != NULL) {
+                        ((yeptris_document*)h)->lazy_tape = t;
+                        ((yeptris_document*)h)->lazy_kind = 0;
+                        ((yeptris_document*)h)->lazy_input_ascii = 1;
+                        return h;
+                    }
+                    yeptris_tape_free(t);
+                    yep_free(sys, t);
+                    st = YEPTRIS_ERROR_MEMORY;
+                    goto fail; /* fail frees transcoded (wrap left it to us) */
+                }
+                yeptris_tape_free(t);
+                yep_free(sys, t);
+            }
+        }
+    }
+    /* General route: validate + build + structured detail in one walk. */
+    {
+        const yep_allocator* sys = yep_system_allocator();
+        yep_dom* dom = yep_dom_create(sys);
+        if (dom == NULL) {
+            st = YEPTRIS_ERROR_MEMORY;
+            goto fail;
+        }
+        dom->input_base = base;
+        dom->input_len = blen;
+        int gated = blen > 0 && yep_text_active()->gate_scan(base, blen);
+        dom->input_ascii = !gated;
+        yep_dom_prepare_len(dom, blen);
+        YeptrisStatus rst = yep_sjson_run(base, blen, 0, gated, &o, dom);
+        if (rst != YEPTRIS_OK) {
+            yep_dom_destroy(dom);
+            st = rst;
+            goto fail;
+        }
+        YeptrisDocument h =
+            yep_json_doc_wrap_ex(dom, data, len, transcoded, transcoded_len, sys, status);
+        if (h == NULL) {
+            st = YEPTRIS_ERROR_MEMORY;
+            goto fail;
+        }
+        return h;
+    }
+fail:
+    if (transcoded != NULL) {
+        yep_free(yep_system_allocator(), transcoded);
+    }
     if (status != NULL) {
         *status = st;
     }
@@ -1082,6 +1333,31 @@ YEPTRIS_API const char* yeptris_node_value(YeptrisNode handle, size_t* len) {
         return NULL;
     }
     return view_out(node_view((yeptris_node*)handle, n->value), len);
+}
+
+/* #2032: the raw source-token span recorded by the strict-JSON face under
+ * YEPTRIS_JSON_F_RAW_TOKENS (json.h / dom.h). The side table exists only
+ * on such documents; every other document answers NULL / 0. */
+YEPTRIS_API const char* yeptris_node_raw(YeptrisNode handle, size_t* len) {
+    const yeptris_node* h = (const yeptris_node*)handle;
+    if (len != NULL) {
+        *len = 0;
+    }
+    if (h == NULL || h->doc == NULL) {
+        return NULL;
+    }
+    yep_dom* dom = h->doc->dom;
+    if (dom == NULL || dom->raw_spans == NULL || h->id >= dom->raw_cap) {
+        return NULL;
+    }
+    yep_raw_span r = dom->raw_spans[h->id];
+    if (r.len == 0) {
+        return NULL; /* collections (and any node with no raw token) */
+    }
+    if (len != NULL) {
+        *len = r.len;
+    }
+    return dom->input_base + r.off;
 }
 
 YEPTRIS_API YeptrisScalarStyle yeptris_node_style(YeptrisNode handle) {

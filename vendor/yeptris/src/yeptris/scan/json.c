@@ -519,6 +519,36 @@ int yep_json_literal(const char* p, size_t len, size_t* i, const char* word) {
     return 1;
 }
 
+/* The non-finite literal words (#2032): NaN, Infinity, +Infinity,
+ * -Infinity — the literal rule's trailing delimiter included. One table
+ * for the walker and the JSON pull face. */
+int yep_json_nonfinite(const char* p, size_t len, size_t* i) {
+    size_t k = *i;
+    if (k >= len) {
+        return 0;
+    }
+    static const struct {
+        const char* word;
+        int kind;
+    } words[] = {
+        {"NaN", 1},
+        {"Infinity", 2},
+        {"+Infinity", 2},
+        {"-Infinity", 3},
+    };
+    for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+        if (p[k] != words[w].word[0]) {
+            continue;
+        }
+        size_t j = k;
+        if (yep_json_literal(p, len, &j, words[w].word)) {
+            *i = j;
+            return words[w].kind;
+        }
+    }
+    return 0;
+}
+
 /* Strict-JSON quoted scalar: no raw breaks, only JSON escapes. The
  * qbc_find kernel (first '"', '\\', or C0) decides close/escape/
  * reject — one SIMD pass, no second scan. On success *i sits just
@@ -648,13 +678,35 @@ void yep_json_walk_init(yep_json_walk* w, const char* p, size_t len, size_t open
     w->kind[0] = (p[open] == '[') ? 0 : 1;
     w->expect[0] = w->kind[0] ? JW_KEY_OR_CLOSE : JW_VALUE_OR_CLOSE;
     w->strict = 0;
+    w->allow_tabs = 0;
+    w->nonfinite = YEP_JSON_NONFINITE_REJECT;
+    w->err_at = 0;
+    w->nonfinite_at = SIZE_MAX;
+}
+
+/* Whitespace before a token: the walker's own rule (a tab is handed to
+ * the general kernel) or RFC 8259's full set under allow_tabs (#2032).
+ * Returns 1 when a token byte follows, 0 at EOF. */
+static int jw_ws(yep_json_walk* w) {
+    if (!w->allow_tabs) {
+        return yep_json_ws(w->p, w->len, &w->i, &w->saw_tab) == 1;
+    }
+    const char* p = w->p;
+    size_t len = w->len;
+    size_t i = w->i;
+    while (i < len && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+        i++;
+    }
+    w->i = i;
+    return i < len;
 }
 
 yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
     const char* p = w->p;
     size_t len = w->len;
     for (;;) {
-        if (yep_json_ws(p, len, &w->i, &w->saw_tab) != 1) {
+        if (!jw_ws(w)) {
+            w->err_at = w->i;
             return YEP_JW_REJECT; /* EOF or a tab the general kernel judges */
         }
         size_t i = w->i;
@@ -664,12 +716,16 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
             if (w->kind[w->depth - 1] != want || (w->expect[w->depth - 1] != JW_VALUE_OR_CLOSE &&
                                                   w->expect[w->depth - 1] != JW_KEY_OR_CLOSE &&
                                                   w->expect[w->depth - 1] != JW_COMMA_OR_CLOSE)) {
+                w->err_at = i;
                 return YEP_JW_REJECT; /* mismatched or premature close */
             }
             t->at = i;
             t->end = i + 1;
             t->cls = c;
             t->has_escape = 0;
+            t->is_float = 0;
+            t->nshape = 0;
+            t->nonfinite = 0;
             w->depth--;
             w->i = i + 1;
             if (w->depth == 0) {
@@ -682,6 +738,7 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
         switch (w->expect[w->depth - 1]) {
         case JW_COLON:
             if (c != ':') {
+                w->err_at = i;
                 return YEP_JW_REJECT;
             }
             w->expect[w->depth - 1] = JW_VALUE;
@@ -689,6 +746,7 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
             continue;
         case JW_COMMA_OR_CLOSE:
             if (c != ',') {
+                w->err_at = i;
                 return YEP_JW_REJECT;
             }
             w->expect[w->depth - 1] = w->kind[w->depth - 1] ? JW_KEY : JW_VALUE;
@@ -699,28 +757,59 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
         }
         if (c == '{' || c == '[') {
             if (w->depth >= YEP_JSON_WALK_DEPTH || w->depth >= w->max_depth) {
+                w->err_at = i;
                 return YEP_JW_REJECT; /* the general kernel reports depth errors */
             }
             if (w->kind[w->depth - 1] == 1 &&
                 (w->expect[w->depth - 1] == JW_KEY_OR_CLOSE || w->expect[w->depth - 1] == JW_KEY) &&
                 w->strict) {
+                w->err_at = i;
                 return YEP_JW_REJECT; /* strict JSON: a container is not a map key */
             }
             t->at = i;
             t->end = i + 1;
             t->cls = c;
             t->has_escape = 0;
+            t->is_float = 0;
+            t->nshape = 0;
+            t->nonfinite = 0;
             w->kind[w->depth] = (c == '[') ? 0 : 1;
             w->expect[w->depth] = w->kind[w->depth] ? JW_KEY_OR_CLOSE : JW_VALUE_OR_CLOSE;
             w->depth++;
             w->i = i + 1;
             return YEP_JW_OK;
         }
+        int keypos = w->kind[w->depth - 1] == 1 && (w->expect[w->depth - 1] == JW_KEY_OR_CLOSE ||
+                                                    w->expect[w->depth - 1] == JW_KEY);
+        int nf = 0;
+        size_t nf_end = i;
+        if (w->nonfinite != YEP_JSON_NONFINITE_REJECT && !keypos &&
+            (c == 'N' || c == 'I' || c == '+' || c == '-')) {
+            size_t k = i;
+            nf = yep_json_nonfinite(p, len, &k);
+            if (nf != 0) {
+                if (w->nonfinite == YEP_JSON_NONFINITE_REPORT) {
+                    w->nonfinite_at = i;
+                    w->err_at = i;
+                    return YEP_JW_REJECT;
+                }
+                nf_end = k;
+            }
+        }
         t->at = i;
         t->has_escape = 0;
-        if (c == '"') {
+        t->is_float = 0;
+        t->nshape = 0;
+        t->nonfinite = 0;
+        if (nf != 0) {
+            w->i = nf_end;
+            t->cls = 'a';
+            t->end = nf_end;
+            t->nonfinite = nf;
+        } else if (c == '"') {
             size_t close;
             if (!yep_json_string(p, len, &w->i, &close, &t->has_escape)) {
+                w->err_at = w->i;
                 return YEP_JW_REJECT;
             }
             t->cls = '"';
@@ -735,6 +824,7 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
              * shape — the previous shape rode a second text walk and
              * value consumers (the tape) rescanned a third time */
             if (!yep_json_number_scan(p, len, &w->i, &t->nshape, &t->ival, &t->dval)) {
+                w->err_at = w->i;
                 return YEP_JW_REJECT;
             }
             t->cls = '#';
@@ -743,20 +833,24 @@ yep_jw_status yep_json_walk_next(yep_json_walk* w, yep_json_tok* t) {
         } else if (c == 't' || c == 'f' || c == 'n') {
             const char* word = (c == 't') ? "true" : (c == 'f') ? "false" : "null";
             if (!yep_json_literal(p, len, &w->i, word)) {
+                w->err_at = w->i;
                 return YEP_JW_REJECT;
             }
             t->cls = 'a';
             t->end = w->i;
         } else {
+            w->err_at = i;
             return YEP_JW_REJECT; /* YAML plain scalar / comment / indicator */
         }
         if (w->kind[w->depth - 1] == 1 && w->expect[w->depth - 1] == JW_KEY_OR_CLOSE) {
             if (w->strict && t->cls != '"') {
+                w->err_at = w->i;
                 return YEP_JW_REJECT; /* strict JSON: keys are strings */
             }
             w->expect[w->depth - 1] = JW_COLON;
         } else if (w->kind[w->depth - 1] == 1 && w->expect[w->depth - 1] == JW_KEY) {
             if (t->cls != '"') {
+                w->err_at = w->i;
                 return YEP_JW_REJECT; /* JSON map keys are strings only */
             }
             w->expect[w->depth - 1] = JW_COLON;

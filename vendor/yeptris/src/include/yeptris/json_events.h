@@ -81,6 +81,7 @@
 #include <yeptris/api.h>
 #include <yeptris/error.h>  /* YeptrisStatus */
 #include <yeptris/events.h> /* YeptrisEvent, YeptrisEventType */
+#include <yeptris/json.h>   /* YeptrisJsonParseOptions (#2032) */
 #include <yeptris/types.h>
 
 #ifdef __cplusplus
@@ -94,6 +95,47 @@ extern "C" {
  * last-error channel). A grammar/encoding rejection still returns a
  * puller — read yeptris_json_pull_status for the verdict. */
 YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new(const char* buf, size_t len);
+
+/* Same as yeptris_json_pull_new with strict-JSON options (json.h); the
+ * input verdict must match yeptris_parse_json_ex with the same opts (the
+ * route law): the same status, the same structured detail via
+ * yeptris_json_last_error (duplicate-key spans and path included), and a
+ * rejection yields no events. Defaults (NULL/zeroed opts): duplicate keys
+ * rejected, non-finite literals rejected, BOM rejected.
+ *
+ * Options beyond the verdict: YEPTRIS_JSON_F_ALLOW_NONFINITE accepts
+ * NaN/Infinity/-Infinity/+Infinity at value positions and emits them as
+ * SCALAR events (plain, implicit, value = the literal word as in the
+ * input); YEPTRIS_JSON_F_ALLOW_DUPLICATE_KEYS keeps duplicate pairs in
+ * event order; YEPTRIS_JSON_F_RAW_TOKENS is accepted (raw spans are always
+ * available through yeptris_json_pull_raw). BOM policy: REJECT fails with
+ * detail code YEPTRIS_JSON_ERR_BOM (offset 0); SKIP_UTF8 skips one leading
+ * UTF-8 BOM; TRANSCODE sniffs/transcodes UTF-16/32 into a puller-owned
+ * UTF-8 buffer (events' value pointers and yeptris_json_pull_raw offsets
+ * then index THAT buffer; freed by yeptris_json_pull_free). With a BOM
+ * skipped/stripped, offsets index the parsed buffer (the caller's buf + 3
+ * for a skipped UTF-8 BOM). max_bytes / max_depth behave as in
+ * yeptris_parse_json_ex (ERROR_LIMIT / ERROR_DEPTH verdicts on the puller).
+ * Invalid options (unknown flags, reserved != 0, out-of-range bom_policy):
+ * returns NULL with YEPTRIS_ERROR_ARG on the last-error channel.
+ *
+ * Memory: a BOM-less UTF-8 puller borrows buf exactly like
+ * yeptris_json_pull_new; under BOM TRANSCODE the puller owns the UTF-8
+ * copy until yeptris_json_pull_free. */
+YEPTRIS_API YeptrisJsonPullParser yeptris_json_pull_new_ex(const char* buf, size_t len,
+                                                           const YeptrisJsonParseOptions* opts);
+
+/* Raw source token span of the event most recently returned by
+ * yeptris_json_pull_next / _next_batch: for a SCALAR event, the exact
+ * token bytes in the input (strings include quotes and escapes; numbers /
+ * literals / non-finite words their lexeme). Returns 1 and sets off/len
+ * when available, 0 otherwise (non-scalar events, rejected input, or no
+ * event yet). For a puller created with BOM TRANSCODE the offsets index
+ * the puller-owned transcoded UTF-8 buffer (valid until
+ * yeptris_json_pull_free); otherwise they index the parsed input buffer
+ * (the caller's buf, + 3 when a UTF-8 BOM was skipped). off/len may be
+ * NULL individually. */
+YEPTRIS_API int yeptris_json_pull_raw(const YeptrisJsonPullParser pull, size_t* off, size_t* len);
 
 /* The next event (owned by the puller, valid until the next call), or
  * NULL once the stream is exhausted or when the input was rejected —
