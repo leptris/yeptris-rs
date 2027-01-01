@@ -99,6 +99,256 @@ impl SerializeOptions {
     }
 }
 
+/// The JSON parser option surface (Ruby json gem 3.3.2 `JSON.parse`
+/// parity, yeptris-rs#267).
+///
+/// The defaults are Ruby's: duplicate object keys are REJECTED
+/// (`allow_duplicate_key: false`), the non-finite literals `NaN`,
+/// `Infinity`, `-Infinity` are rejected (`allow_nan: false`), and
+/// container nesting is capped at Ruby's 100 — which accepts 101
+/// nested containers (Ruby's own off-by-one, pinned against json
+/// 3.3.2).
+///
+/// [`parse`] and [`from_slice`] keep the crate's historical lenient
+/// behaviour (duplicate keys fold last-value-wins, no nesting cap);
+/// [`parse_with`] is the Ruby-parity door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParseOptions {
+    allow_duplicate_key: bool,
+    allow_nan: bool,
+    max_nesting: usize,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions::new()
+    }
+}
+
+impl ParseOptions {
+    /// The Ruby `JSON.parse` defaults: reject duplicate keys, reject
+    /// `NaN`/`Infinity`/`-Infinity`, nesting cap 100.
+    pub const fn new() -> Self {
+        ParseOptions {
+            allow_duplicate_key: false,
+            allow_nan: false,
+            max_nesting: 100,
+        }
+    }
+
+    /// Ruby `allow_duplicate_key`: `false` (the default) rejects a
+    /// duplicate object key as a parse error; `true` keeps the
+    /// historical last-value-wins fold.
+    pub const fn allow_duplicate_key(mut self, on: bool) -> Self {
+        self.allow_duplicate_key = on;
+        self
+    }
+
+    /// Ruby `allow_nan`: `false` (the default) rejects the bare
+    /// `NaN`, `Infinity`, `-Infinity` literals; `true` accepts exactly
+    /// those three (Ruby takes no other spelling) and types them as
+    /// `f64` NaN / ±INFINITY.
+    pub const fn allow_nan(mut self, on: bool) -> Self {
+        self.allow_nan = on;
+        self
+    }
+
+    /// Ruby `max_nesting`: the container nesting cap; `0` disables the
+    /// check. Like Ruby, the cap accepts `max_nesting + 1` nested
+    /// containers (`max_nesting: 2` accepts `[1,[2,[3]]]`).
+    pub const fn max_nesting(mut self, depth: usize) -> Self {
+        self.max_nesting = depth;
+        self
+    }
+
+    pub const fn get_allow_duplicate_key(&self) -> bool {
+        self.allow_duplicate_key
+    }
+
+    pub const fn get_allow_nan(&self) -> bool {
+        self.allow_nan
+    }
+
+    pub const fn get_max_nesting(&self) -> usize {
+        self.max_nesting
+    }
+}
+
+/// The JSON generator option surface (Ruby json gem 3.3.2
+/// `JSON.generate` parity, yeptris-rs#267): the formatting knobs
+/// `indent`, `space`, `space_before`, `object_nl`, `array_nl`, the
+/// escaping switches `ascii_only` / `script_safe`, the non-finite
+/// policy `allow_nan` and the `max_nesting` guard.
+///
+/// The defaults are Ruby's `JSON.generate` defaults: every formatting
+/// string empty (byte-minimal compact output), `allow_nan` false (a
+/// non-finite float is an error, never `.nan`), `max_nesting` 100.
+/// [`GenerateOptions::pretty`] is Ruby `JSON.pretty_generate`'s
+/// preset. Unlike [`serialize`], the output carries NO trailing
+/// newline (Ruby's `JSON.generate` writes none; the crate's
+/// [`serialize`] root newline is its own historical law).
+///
+/// ```
+/// use yeptris::json::{self, GenerateOptions};
+/// use yeptris::Value;
+///
+/// let v = json::parse(r#"{"k": [1, 2]}"#).unwrap();
+/// assert_eq!(json::generate(&v).unwrap(), "{\"k\":[1,2]}");
+/// let pretty = GenerateOptions::pretty();
+/// assert_eq!(
+///     json::generate_with(&v, &pretty).unwrap(),
+///     "{\n  \"k\": [\n    1,\n    2\n  ]\n}"
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GenerateOptions {
+    indent: String,
+    space: String,
+    space_before: String,
+    object_nl: String,
+    array_nl: String,
+    ascii_only: bool,
+    script_safe: bool,
+    allow_nan: bool,
+    max_nesting: usize,
+}
+
+impl Default for GenerateOptions {
+    fn default() -> Self {
+        GenerateOptions::new()
+    }
+}
+
+impl GenerateOptions {
+    /// The Ruby `JSON.generate` defaults: compact output (every
+    /// formatting string empty), `allow_nan` false, `max_nesting` 100.
+    pub fn new() -> Self {
+        GenerateOptions {
+            indent: String::new(),
+            space: String::new(),
+            space_before: String::new(),
+            object_nl: String::new(),
+            array_nl: String::new(),
+            ascii_only: false,
+            script_safe: false,
+            allow_nan: false,
+            max_nesting: 100,
+        }
+    }
+
+    /// Ruby `JSON.pretty_generate`'s defaults: `indent: "  "`,
+    /// `space: " "`, `object_nl: "\n"`, `array_nl: "\n"`.
+    pub fn pretty() -> Self {
+        GenerateOptions::new()
+            .indent("  ")
+            .space(" ")
+            .object_nl("\n")
+            .array_nl("\n")
+    }
+
+    /// Ruby `indent`: the per-level indent unit (applies only when
+    /// `object_nl` / `array_nl` is non-empty).
+    pub fn indent(mut self, s: impl Into<String>) -> Self {
+        self.indent = s.into();
+        self
+    }
+
+    /// Ruby `space`: written after each `:` (Ruby writes none between
+    /// members).
+    pub fn space(mut self, s: impl Into<String>) -> Self {
+        self.space = s.into();
+        self
+    }
+
+    /// Ruby `space_before`: written between the key and its `:`.
+    pub fn space_before(mut self, s: impl Into<String>) -> Self {
+        self.space_before = s.into();
+        self
+    }
+
+    /// Ruby `object_nl`: written before every member and before the
+    /// closing `}` of a non-empty object.
+    pub fn object_nl(mut self, s: impl Into<String>) -> Self {
+        self.object_nl = s.into();
+        self
+    }
+
+    /// Ruby `array_nl`: written after `[`, after every `,` and before
+    /// the closing `]` of a non-empty array.
+    pub fn array_nl(mut self, s: impl Into<String>) -> Self {
+        self.array_nl = s.into();
+        self
+    }
+
+    /// Ruby `ascii_only`: escape every non-ASCII code point as
+    /// `\uXXXX` (lowercase hex, surrogate pairs above U+FFFF).
+    pub fn ascii_only(mut self, on: bool) -> Self {
+        self.ascii_only = on;
+        self
+    }
+
+    /// Ruby `script_safe`: escape `<` as `\u003c` when it opens an
+    /// unsafe HTML sequence (`<!--`, `<script`, `</script`,
+    /// case-insensitive on the tag names) — json 3.3.2's rule.
+    pub fn script_safe(mut self, on: bool) -> Self {
+        self.script_safe = on;
+        self
+    }
+
+    /// Ruby `allow_nan`: `false` (the default) makes a NaN / ±Infinity
+    /// float an error; `true` writes the bare `NaN` / `Infinity` /
+    /// `-Infinity` literals.
+    pub fn allow_nan(mut self, on: bool) -> Self {
+        self.allow_nan = on;
+        self
+    }
+
+    /// Ruby `max_nesting` (generator): the container nesting cap;
+    /// `0` disables it. The cap accepts `max_nesting` nested
+    /// containers (`max_nesting: 2` accepts two nested arrays, the
+    /// third errors).
+    pub fn max_nesting(mut self, depth: usize) -> Self {
+        self.max_nesting = depth;
+        self
+    }
+
+    pub fn get_indent(&self) -> &str {
+        &self.indent
+    }
+
+    pub fn get_space(&self) -> &str {
+        &self.space
+    }
+
+    pub fn get_space_before(&self) -> &str {
+        &self.space_before
+    }
+
+    pub fn get_object_nl(&self) -> &str {
+        &self.object_nl
+    }
+
+    pub fn get_array_nl(&self) -> &str {
+        &self.array_nl
+    }
+
+    pub fn get_ascii_only(&self) -> bool {
+        self.ascii_only
+    }
+
+    pub fn get_script_safe(&self) -> bool {
+        self.script_safe
+    }
+
+    pub fn get_allow_nan(&self) -> bool {
+        self.allow_nan
+    }
+
+    pub fn get_max_nesting(&self) -> usize {
+        self.max_nesting
+    }
+}
+
 impl Document<'_> {
     /// Parse JSON from bytes. The engine borrows the buffer — hold it
     /// while the [`Document`] lives.
@@ -147,6 +397,29 @@ impl Document<'_> {
         let bytes = self.serialize_json_with(options)?;
         String::from_utf8(bytes).map_err(|_| Error::from(ErrorKind::Internal))
     }
+
+    /// Parse JSON with the Ruby [`ParseOptions`] surface
+    /// (yeptris-rs#267): the options are enforced by the JSON fast
+    /// route, then the document is built from the parsed value. The
+    /// returned document owns its storage (the caller's bytes are not
+    /// borrowed).
+    pub fn parse_json_with<'a>(input: &'a [u8], options: &ParseOptions) -> Result<Document<'a>> {
+        let value = parse_bytes_with(input, options)?;
+        emit::build_document(&value)
+    }
+
+    /// Serialize the document as Ruby `JSON.generate` would, with the
+    /// default [`GenerateOptions`] (compact, no trailing newline, the
+    /// non-finite and nesting rules applied).
+    pub fn generate_json(&self) -> Result<String> {
+        self.generate_json_with(&GenerateOptions::new())
+    }
+
+    /// [`Document::generate_json`] with explicit [`GenerateOptions`].
+    pub fn generate_json_with(&self, options: &GenerateOptions) -> Result<String> {
+        let value = Value::from_document(self)?;
+        generate_with(&value, options)
+    }
 }
 
 /// Parse JSON text into a [`Value`].
@@ -159,6 +432,54 @@ impl Document<'_> {
 /// tape walk itself does not enforce (yeptris-rs#104).
 pub fn parse(s: &str) -> Result<Value> {
     parse_bytes(s.as_bytes())
+}
+
+/// [`parse`] with the Ruby `JSON.parse` option surface
+/// ([`ParseOptions`], yeptris-rs#267).
+pub fn parse_with(s: &str, options: &ParseOptions) -> Result<Value> {
+    parse_bytes_with(s.as_bytes(), options)
+}
+
+/// The byte form of [`parse_with`].
+///
+/// The option verdicts ride the fast tape walk: duplicate keys are
+/// refused while the mapping folds (`allow_duplicate_key: false`), the
+/// nesting cap is checked at every container open, and
+/// `allow_nan: true` rewrites the bare `NaN` / `Infinity` /
+/// `-Infinity` literals to sentinel strings the strict tape parses
+/// (the builder puts the non-finite value back; no other lenient
+/// spelling is admitted).
+///
+/// A shape the tape route declines (the >1022-character simple-key law
+/// or a tape-external corner) falls to the engine DOM route, which
+/// owns the grammar verdict; the nesting cap is re-checked on its
+/// value, while duplicate-key rejection is the fast route's alone on
+/// that corner (the DOM parse folds before the binding sees it).
+pub fn parse_bytes_with(src: &[u8], options: &ParseOptions) -> Result<Value> {
+    let rewritten;
+    let (parse_src, specials): (&[u8], &[Special]) = if options.allow_nan {
+        rewritten = rewrite_nonfinite(src);
+        (&rewritten.buf, &rewritten.spans)
+    } else {
+        (src, &[])
+    };
+    let tape_result = if options.allow_duplicate_key {
+        parse_tape_ex::<false>(parse_src, options.max_nesting, specials)
+    } else {
+        parse_tape_ex::<true>(parse_src, options.max_nesting, specials)
+    };
+    match tape_result {
+        Ok(v) => Ok(v),
+        Err(TapeErr::Definitive(e)) => Err(e),
+        Err(TapeErr::Fallback(_)) => {
+            let doc = Document::parse_json(src)?;
+            let value = Value::from_document(&doc)?;
+            if options.max_nesting != 0 {
+                check_nesting(&value, options.max_nesting)?;
+            }
+            Ok(value)
+        }
+    }
 }
 
 /// The byte-level entry ([`from_slice`]): the engine validates the
@@ -176,17 +497,153 @@ fn parse_bytes(src: &[u8]) -> Result<Value> {
     }
 }
 
+/// The fast route's failure classes: `Fallback` hands the bytes to the
+/// engine DOM route (its verdicts are the authority on grammar and the
+/// long-key law); `Definitive` is an option verdict the DOM route
+/// could not re-derive (duplicate key, nesting cap).
+enum TapeErr {
+    Fallback(Error),
+    Definitive(Error),
+}
+
 /// One strict tape parse plus the bulk host build. `Err` here is the
 /// FALLBACK signal — never surfaced directly ([`parse`]).
 fn parse_tape(src: &[u8]) -> Result<Value> {
+    parse_tape_ex::<false>(src, 0, &[]).map_err(|e| match e {
+        TapeErr::Fallback(err) | TapeErr::Definitive(err) => err,
+    })
+}
+
+/// [`parse_tape`] with the option checks: `REJECT_DUP` refuses a
+/// duplicate object key while the mapping folds; `max_nesting`
+/// (0 = off) caps container nesting; `specials` maps the rewritten
+/// non-finite sentinel spans back to their `f64` values.
+fn parse_tape_ex<const REJECT_DUP: bool>(
+    src: &[u8],
+    max_nesting: usize,
+    specials: &[Special],
+) -> std::result::Result<Value, TapeErr> {
     let mut tape = ffi::YeptrisJsonTape::ZEROED;
     let st = ffi::parse_json_tape(src, &mut tape);
     if st != ffi::YEPTRIS_OK {
-        return Err(Error::from_status(st));
+        return Err(TapeErr::Fallback(Error::from_status(st)));
     }
-    let out = build_value(src, &tape);
+    let out = build_value::<REJECT_DUP>(src, &tape, max_nesting, specials);
     ffi::tape_free(&mut tape);
     out
+}
+
+/// One replaced non-finite literal in the rewritten strict-JSON buffer:
+/// the span the sentinel token occupies and the value it stands for.
+struct Special {
+    off: u32,
+    len: u32,
+    value: f64,
+}
+
+struct Rewritten {
+    buf: Vec<u8>,
+    spans: Vec<Special>,
+}
+
+/// The strict-JSON string literal the non-finite rewrite substitutes;
+/// it parses as an ordinary STR record whose span the builder maps
+/// back through `specials` (a real string cannot collide: the mapping
+/// keys on the recorded source offset).
+const NONFINITE_SENTINEL: &[u8] = b"\"__yeptris_nonfinite__\"";
+
+/// Rewrites the bare Ruby `JSON.parse(allow_nan: true)` literals —
+/// `NaN`, `Infinity`, `-Infinity` — outside strings into
+/// [`NONFINITE_SENTINEL`], recording each sentinel's span. Every other
+/// byte is copied verbatim, so the strict tape stays the only grammar
+/// validator: `+Infinity`, `nan`, `Inf` and every other spelling still
+/// fail. Ruby takes no `-NaN`.
+fn rewrite_nonfinite(src: &[u8]) -> Rewritten {
+    let mut buf = Vec::with_capacity(src.len());
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < src.len() {
+        let c = src[i];
+        if in_str {
+            buf.push(c);
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            buf.push(c);
+            i += 1;
+            continue;
+        }
+        let rest = &src[i..];
+        let (tok_len, value) = if rest.starts_with(b"-Infinity") {
+            (9usize, f64::NEG_INFINITY)
+        } else if rest.starts_with(b"Infinity") {
+            (8usize, f64::INFINITY)
+        } else if rest.starts_with(b"NaN") {
+            (3usize, f64::NAN)
+        } else {
+            buf.push(c);
+            i += 1;
+            continue;
+        };
+        spans.push(Special {
+            // the tape's STR span is the content WITHOUT its quotes
+            off: (buf.len() + 1) as u32,
+            len: (NONFINITE_SENTINEL.len() - 2) as u32,
+            value,
+        });
+        buf.extend_from_slice(NONFINITE_SENTINEL);
+        i += tok_len;
+    }
+    Rewritten { buf, spans }
+}
+
+/// The nesting cap over an already-built value (the DOM fallback's
+/// re-check): a container at level `max_nesting + 1` still passes,
+/// the next one fails — the parser cap's own boundary.
+fn check_nesting(value: &Value, max_nesting: usize) -> Result<()> {
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((v, depth)) = stack.pop() {
+        match v {
+            Value::Sequence(items) => {
+                let d = depth + 1;
+                if d > max_nesting + 1 {
+                    return Err(Error::with_message(
+                        ErrorKind::Depth,
+                        format!("nesting of {} is too deep", d),
+                    ));
+                }
+                for item in items {
+                    stack.push((item, d));
+                }
+            }
+            Value::Mapping(map) => {
+                let d = depth + 1;
+                if d > max_nesting + 1 {
+                    return Err(Error::with_message(
+                        ErrorKind::Depth,
+                        format!("nesting of {} is too deep", d),
+                    ));
+                }
+                for (k, val) in &map.0 {
+                    stack.push((k, d));
+                    stack.push((val, d));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One builder frame. The pending key rides the map frame (a string
@@ -203,7 +660,12 @@ enum Frame {
 /// engine's bulk `yeptris_tape_convert` pass plus its two 8-byte-per-
 /// record output buffers were 8% of `json::parse` on the 2.3 MB
 /// record corpus, for numbers the walk already has in hand).
-fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
+fn build_value<const REJECT_DUP: bool>(
+    src: &[u8],
+    t: &ffi::YeptrisJsonTape,
+    max_nesting: usize,
+    specials: &[Special],
+) -> std::result::Result<Value, TapeErr> {
     debug_assert_eq!(t.rec_primary, 0); // the strict route is column-primary
     let n = t.count;
     let (kinds, offs, lens) = ffi::tape_cols(t);
@@ -222,6 +684,14 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
     for (i, ((&kind, &off), &len)) in records {
         match kind {
             ffi::YEP_T_SEQ_OPEN => {
+                // Ruby's parser cap: `max_nesting + 1` nested containers
+                // pass, the next open fails (json 3.3.2's own boundary)
+                if max_nesting != 0 && stack.len() > max_nesting {
+                    return Err(TapeErr::Definitive(Error::with_message(
+                        ErrorKind::Depth,
+                        format!("nesting of {} is too deep", stack.len() + 1),
+                    )));
+                }
                 // the matching CLOSE links from the off column; the
                 // record delta bounds the item count (upper), the hint
                 // stays small — amortized growth is cheaper than the
@@ -230,6 +700,12 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                 stack.push(Frame::Seq(Vec::with_capacity(hint)));
             }
             ffi::YEP_T_MAP_OPEN => {
+                if max_nesting != 0 && stack.len() > max_nesting {
+                    return Err(TapeErr::Definitive(Error::with_message(
+                        ErrorKind::Depth,
+                        format!("nesting of {} is too deep", stack.len() + 1),
+                    )));
+                }
                 // the matching CLOSE bounds the pair count (every pair
                 // occupies at least two records). A small bound means
                 // the map is flat enough for the bound to be the count
@@ -242,7 +718,9 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                 stack.push(Frame::Map(Mapping(Vec::with_capacity(hint)), None));
             }
             ffi::YEP_T_CLOSE => {
-                let frame = stack.pop().ok_or(ErrorKind::Internal)?;
+                let frame = stack
+                    .pop()
+                    .ok_or_else(|| TapeErr::Fallback(ErrorKind::Internal.into()))?;
                 let v = match frame {
                     Frame::Seq(items) => Value::Sequence(items),
                     // a pending key without its value cannot survive a
@@ -252,10 +730,29 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                         Value::Mapping(map)
                     }
                 };
-                place(&mut root, &mut stack, v)?;
+                place::<REJECT_DUP>(&mut root, &mut stack, v)?;
             }
             ffi::YEP_T_STR => {
                 let raw = &src[off as usize..off as usize + len as usize];
+                // a rewritten non-finite literal (Ruby allow_nan): the
+                // sentinel span maps back to its f64 value; it is a
+                // VALUE only (Ruby rejects NaN where a key belongs)
+                if !specials.is_empty() {
+                    if let Ok(si) = specials.binary_search_by_key(&off, |s| s.off) {
+                        let sp = &specials[si];
+                        if sp.len == len && sp.off == off {
+                            if let Some(Frame::Map(_, None)) = stack.last() {
+                                return Err(TapeErr::Fallback(ErrorKind::Parse.into()));
+                            }
+                            place::<REJECT_DUP>(
+                                &mut root,
+                                &mut stack,
+                                Value::Number(Number::F64(sp.value)),
+                            )?;
+                            continue;
+                        }
+                    }
+                }
                 // the key slot: the top frame is a map without a
                 // pending key (the walk's alternation guarantees it)
                 if let Some(Frame::Map(_, slot @ None)) = stack.last_mut() {
@@ -264,52 +761,75 @@ fn build_value(src: &[u8], t: &ffi::YeptrisJsonTape) -> Result<Value> {
                     // DOM face does — a violation defers the whole
                     // value to the DOM route, which owns the error
                     if raw.len() > 1022 && long_key_violates(raw) {
-                        return Err(ErrorKind::Parse.into());
+                        return Err(TapeErr::Fallback(ErrorKind::Parse.into()));
                     }
                     *slot = Some(Value::String(decode_json_str(raw)));
                     continue;
                 }
-                place(&mut root, &mut stack, Value::String(decode_json_str(raw)))?;
+                place::<REJECT_DUP>(&mut root, &mut stack, Value::String(decode_json_str(raw)))?;
             }
             ffi::YEP_T_INT => {
                 match int_span_value(&src[off as usize..off as usize + len as usize]) {
-                    Some(v) => place(&mut root, &mut stack, v)?,
+                    Some(v) => place::<REJECT_DUP>(&mut root, &mut stack, v)?,
                     // a strict INT span is `-?[0-9]+` and always types
-                    None => return Err(ErrorKind::Internal.into()),
+                    None => return Err(TapeErr::Fallback(ErrorKind::Internal.into())),
                 }
             }
             ffi::YEP_T_FLOAT => {
                 match float_span_value(&src[off as usize..off as usize + len as usize]) {
-                    Some(v) => place(&mut root, &mut stack, v)?,
-                    None => return Err(ErrorKind::Internal.into()),
+                    Some(v) => place::<REJECT_DUP>(&mut root, &mut stack, v)?,
+                    None => return Err(TapeErr::Fallback(ErrorKind::Internal.into())),
                 }
             }
-            ffi::YEP_T_TRUE => place(&mut root, &mut stack, Value::Bool(true))?,
-            ffi::YEP_T_FALSE => place(&mut root, &mut stack, Value::Bool(false))?,
-            ffi::YEP_T_NULL => place(&mut root, &mut stack, Value::Null)?,
+            ffi::YEP_T_TRUE => place::<REJECT_DUP>(&mut root, &mut stack, Value::Bool(true))?,
+            ffi::YEP_T_FALSE => place::<REJECT_DUP>(&mut root, &mut stack, Value::Bool(false))?,
+            ffi::YEP_T_NULL => place::<REJECT_DUP>(&mut root, &mut stack, Value::Null)?,
             // NUM (lenient) and CONT (>16 MiB spans) never reach a
             // strict-route tape; the DOM fallback re-decides
-            _ => return Err(ErrorKind::Internal.into()),
+            _ => return Err(TapeErr::Fallback(ErrorKind::Internal.into())),
         }
     }
     if !stack.is_empty() {
-        return Err(ErrorKind::Internal.into()); // unbalanced: impossible; defer
+        return Err(TapeErr::Fallback(ErrorKind::Internal.into())); // unbalanced: impossible; defer
     }
-    root.ok_or_else(|| ErrorKind::Internal.into())
+    root.ok_or_else(|| TapeErr::Fallback(ErrorKind::Internal.into()))
 }
 
-/// Place one value into its parent (or the root slot).
+/// Place one value into its parent (or the root slot). Under
+/// `REJECT_DUP` a duplicate object key is a definitive parse error
+/// (Ruby `allow_duplicate_key: false`); the default fold is the
+/// historical last-value-wins insert.
 #[inline]
-fn place(root: &mut Option<Value>, stack: &mut [Frame], v: Value) -> Result<()> {
+fn place<const REJECT_DUP: bool>(
+    root: &mut Option<Value>,
+    stack: &mut [Frame],
+    v: Value,
+) -> std::result::Result<(), TapeErr> {
     match stack.last_mut() {
         None => {
             if root.replace(v).is_some() {
-                return Err(ErrorKind::Internal.into()); // two roots: impossible
+                // two roots: impossible
+                return Err(TapeErr::Fallback(ErrorKind::Internal.into()));
             }
         }
         Some(Frame::Seq(items)) => items.push(v),
         Some(Frame::Map(map, pending)) => match pending.take() {
-            Some(k) => map.insert(k, v),
+            Some(k) => {
+                if REJECT_DUP {
+                    if let Err(k) = map.insert_checked(k, v) {
+                        let msg = match &k {
+                            Value::String(s) => format!("duplicate key \"{}\"", s),
+                            other => format!("duplicate key {:?}", other),
+                        };
+                        return Err(TapeErr::Definitive(Error::with_message(
+                            ErrorKind::Parse,
+                            msg,
+                        )));
+                    }
+                } else {
+                    map.insert(k, v);
+                }
+            }
             None => *pending = Some(v),
         },
     }
@@ -570,6 +1090,349 @@ fn engine_serialize(value: &Value, options: &SerializeOptions) -> Result<String>
     doc.serialize_json_string_with(options)
 }
 
+/// Serialize a [`Value`] as Ruby `JSON.generate` would with the default
+/// [`GenerateOptions`]: compact bytes, NO trailing newline, non-finite
+/// floats refused, nesting capped at Ruby's 100 (yeptris-rs#267).
+pub fn generate(value: &Value) -> Result<String> {
+    generate_with(value, &GenerateOptions::new())
+}
+
+/// [`generate`] with explicit [`GenerateOptions`] — Ruby
+/// `JSON.generate(obj, opts)` parity (json gem 3.3.2): the formatting
+/// strings (`indent`, `space`, `space_before`, `object_nl`,
+/// `array_nl`), `ascii_only`, `script_safe`, `allow_nan` and
+/// `max_nesting`.
+///
+/// One writer for every setting (the GemFmt context rides the
+/// recursion); the byte output matches json gem 3.3.2 case for case
+/// (pinned in the module tests against the gem's own outputs).
+pub fn generate_with(value: &Value, options: &GenerateOptions) -> Result<String> {
+    let fmt = GenFmt {
+        indent: options.indent.as_bytes(),
+        space: options.space.as_bytes(),
+        space_before: options.space_before.as_bytes(),
+        object_nl: options.object_nl.as_bytes(),
+        array_nl: options.array_nl.as_bytes(),
+        ascii_only: options.ascii_only,
+        script_safe: options.script_safe,
+        allow_nan: options.allow_nan,
+        max_nesting: options.max_nesting,
+    };
+    let mut out = Vec::with_capacity(256);
+    match write_value_gen(&mut out, value, 0, &fmt) {
+        Ok(()) => {}
+        Err(Halt::Tagged) => return Err(Error::not_representable("JSON")),
+        Err(halt) => return Err(halt.into_error()),
+    }
+    // Ruby JSON.generate writes no trailing newline (the crate's
+    // `serialize` root newline is its own historical law)
+    String::from_utf8(out).map_err(|_| Error::from(ErrorKind::Internal))
+}
+
+/// The Ruby-parity generator's formatting context, borrowed from
+/// [`GenerateOptions`].
+struct GenFmt<'a> {
+    indent: &'a [u8],
+    space: &'a [u8],
+    space_before: &'a [u8],
+    object_nl: &'a [u8],
+    array_nl: &'a [u8],
+    ascii_only: bool,
+    script_safe: bool,
+    allow_nan: bool,
+    max_nesting: usize,
+}
+
+impl GenFmt<'_> {
+    fn indent_at(&self, out: &mut Vec<u8>, level: usize) {
+        for _ in 0..level {
+            out.extend_from_slice(self.indent);
+        }
+    }
+}
+
+/// The Ruby `JSON.generate` walk (json gem 3.3.2 generator.c emission
+/// rules): object members carry `object_nl` + `indent * depth` before
+/// every member and before the closing `}`; arrays carry `array_nl`
+/// after `[`, after every `,` and before `]`; empty containers stay
+/// `{}` / `[]`; `space_before` sits between key and `:`; `space` after
+/// `:`.
+fn write_value_gen(
+    out: &mut Vec<u8>,
+    v: &Value,
+    depth: usize,
+    fmt: &GenFmt<'_>,
+) -> std::result::Result<(), Halt> {
+    match v {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => write_number_gen(out, *n, fmt)?,
+        Value::String(s) => write_json_str_gen(out, s, fmt),
+        Value::Sequence(items) => {
+            if depth >= WRITER_MAX_DEPTH {
+                return Err(Halt::Depth);
+            }
+            // Ruby's generator cap: opening a container at level
+            // depth + 1 fails when depth >= max_nesting
+            if fmt.max_nesting != 0 && depth >= fmt.max_nesting {
+                return Err(Halt::Nesting(depth + 1));
+            }
+            if items.is_empty() {
+                out.extend_from_slice(b"[]");
+                return Ok(());
+            }
+            out.push(b'[');
+            if !fmt.array_nl.is_empty() {
+                out.extend_from_slice(fmt.array_nl);
+            }
+            let child = depth + 1;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                    if !fmt.array_nl.is_empty() {
+                        out.extend_from_slice(fmt.array_nl);
+                    }
+                }
+                if !fmt.array_nl.is_empty() && !fmt.indent.is_empty() {
+                    fmt.indent_at(out, child);
+                }
+                write_value_gen(out, item, child, fmt)?;
+            }
+            if !fmt.array_nl.is_empty() {
+                out.extend_from_slice(fmt.array_nl);
+                if !fmt.indent.is_empty() {
+                    fmt.indent_at(out, depth);
+                }
+            }
+            out.push(b']');
+        }
+        Value::Mapping(map) => {
+            if depth >= WRITER_MAX_DEPTH {
+                return Err(Halt::Depth);
+            }
+            if fmt.max_nesting != 0 && depth >= fmt.max_nesting {
+                return Err(Halt::Nesting(depth + 1));
+            }
+            if map.0.is_empty() {
+                out.extend_from_slice(b"{}");
+                return Ok(());
+            }
+            out.push(b'{');
+            let child = depth + 1;
+            for (i, (k, val)) in map.0.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                if !fmt.object_nl.is_empty() {
+                    out.extend_from_slice(fmt.object_nl);
+                    if !fmt.indent.is_empty() {
+                        fmt.indent_at(out, child);
+                    }
+                }
+                match k {
+                    Value::String(s) => write_json_str_gen(out, s, fmt),
+                    Value::Number(n) => write_number_gen(out, *n, fmt)?,
+                    Value::Null => out.extend_from_slice(b"null"),
+                    Value::Bool(true) => out.extend_from_slice(b"true"),
+                    Value::Bool(false) => out.extend_from_slice(b"false"),
+                    // non-scalar keys have no JSON spelling (the
+                    // engine build refuses them with a bare PARSE)
+                    Value::Sequence(_) | Value::Mapping(_) => return Err(Halt::Parse),
+                    Value::Tagged(_) => return Err(Halt::Tagged),
+                }
+                if !fmt.space_before.is_empty() {
+                    out.extend_from_slice(fmt.space_before);
+                }
+                out.push(b':');
+                if !fmt.space.is_empty() {
+                    out.extend_from_slice(fmt.space);
+                }
+                write_value_gen(out, val, child, fmt)?;
+            }
+            if !fmt.object_nl.is_empty() {
+                out.extend_from_slice(fmt.object_nl);
+                if !fmt.indent.is_empty() {
+                    fmt.indent_at(out, depth);
+                }
+            }
+            out.push(b'}');
+        }
+        Value::Tagged(_) => return Err(Halt::Tagged),
+    }
+    Ok(())
+}
+
+/// One number under the Ruby generator's non-finite policy.
+fn write_number_gen(
+    out: &mut Vec<u8>,
+    n: Number,
+    fmt: &GenFmt<'_>,
+) -> std::result::Result<(), Halt> {
+    match n {
+        Number::F64(x) if !x.is_finite() => {
+            if !fmt.allow_nan {
+                let word = if x.is_nan() {
+                    "NaN"
+                } else if x > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                return Err(Halt::NonFinite(word));
+            }
+            if x.is_nan() {
+                out.extend_from_slice(b"NaN");
+            } else if x > 0.0 {
+                out.extend_from_slice(b"Infinity");
+            } else {
+                out.extend_from_slice(b"-Infinity");
+            }
+            Ok(())
+        }
+        // finite numbers: the crate's one spelling (ints straight
+        // digits, floats through the short float writer)
+        _ => {
+            write_number(out, n);
+            Ok(())
+        }
+    }
+}
+
+/// The Ruby-parity string writer: the crate's JSON escapes plus
+/// `ascii_only` (every non-ASCII code point as lowercase `\uXXXX`,
+/// surrogate pairs above U+FFFF) and `script_safe` (a `<` opening an
+/// unsafe HTML sequence — `<!--`, `<script`, `</script`, the tag names
+/// case-insensitive — as `\u003c`, json 3.3.2's own rule).
+fn write_json_str_gen(out: &mut Vec<u8>, s: &str, fmt: &GenFmt<'_>) {
+    out.push(b'"');
+    write_str_body_gen(out, s, fmt);
+    out.push(b'"');
+}
+
+fn write_str_body_gen(out: &mut Vec<u8>, s: &str, fmt: &GenFmt<'_>) {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < n {
+        let c = b[i];
+        let escape = c < 0x20
+            || c == b'"'
+            || c == b'\\'
+            || (fmt.ascii_only && c >= 0x80)
+            || (fmt.script_safe && c == b'<');
+        if !escape {
+            i += 1;
+            continue;
+        }
+        if start < i {
+            out.extend_from_slice(&b[start..i]);
+        }
+        match c {
+            b'"' => {
+                out.extend_from_slice(b"\\\"");
+                i += 1;
+            }
+            b'\\' => {
+                out.extend_from_slice(b"\\\\");
+                i += 1;
+            }
+            0x08 => {
+                out.extend_from_slice(b"\\b");
+                i += 1;
+            }
+            0x09 => {
+                out.extend_from_slice(b"\\t");
+                i += 1;
+            }
+            0x0a => {
+                out.extend_from_slice(b"\\n");
+                i += 1;
+            }
+            0x0c => {
+                out.extend_from_slice(b"\\f");
+                i += 1;
+            }
+            0x0d => {
+                out.extend_from_slice(b"\\r");
+                i += 1;
+            }
+            c if c < 0x20 => {
+                push_u_escape(out, u32::from(c));
+                i += 1;
+            }
+            b'<' if fmt.script_safe => {
+                if unsafe_html_tag(&b[i..]) {
+                    out.extend_from_slice(b"\\u003c");
+                } else {
+                    out.push(b'<');
+                }
+                i += 1;
+            }
+            _ => {
+                // a non-ASCII code point under ascii_only (the input
+                // is a valid UTF-8 &str, so the char decodes)
+                let ch = s[i..].chars().next().expect("a char starts here");
+                let cp = u32::from(ch);
+                if cp <= 0xFFFF {
+                    push_u_escape(out, cp);
+                } else {
+                    let x = cp - 0x10000;
+                    push_u_escape(out, 0xD800 + (x >> 10));
+                    push_u_escape(out, 0xDC00 + (x & 0x3FF));
+                }
+                i += ch.len_utf8();
+            }
+        }
+        start = i;
+    }
+    if start < n {
+        out.extend_from_slice(&b[start..]);
+    }
+}
+
+/// `\uXXXX`, lowercase hex (Ruby's escape spelling).
+fn push_u_escape(out: &mut Vec<u8>, cp: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.extend_from_slice(b"\\u");
+    out.push(HEX[((cp >> 12) & 0xF) as usize]);
+    out.push(HEX[((cp >> 8) & 0xF) as usize]);
+    out.push(HEX[((cp >> 4) & 0xF) as usize]);
+    out.push(HEX[(cp & 0xF) as usize]);
+}
+
+/// json 3.3.2's `script_safe` trigger at a string's `<`: an unsafe HTML
+/// opening — `<!--`, or `</script`, or `<script` (the tag names
+/// compared case-insensitively; the `<!--` marker case-exact, as in
+/// generator.c).
+fn unsafe_html_tag(rest: &[u8]) -> bool {
+    if rest.len() < 4 {
+        return false;
+    }
+    if rest.starts_with(b"<!--") {
+        return true;
+    }
+    let lower = |b: u8| b.to_ascii_lowercase();
+    if rest.len() >= 8
+        && rest[..8]
+            .iter()
+            .map(|&b| lower(b))
+            .eq(b"</script".iter().copied())
+    {
+        return true;
+    }
+    if rest.len() >= 7
+        && rest[..7]
+            .iter()
+            .map(|&b| lower(b))
+            .eq(b"<script".iter().copied())
+    {
+        return true;
+    }
+    false
+}
+
 /// The walk's halt, as a CODE: a tagged value is not an error at all,
 /// it is the hand-off to the engine route (which owns its spelling), and
 /// the two real refusals are kinds. An [`Error`] is 32 bytes (an
@@ -581,6 +1444,12 @@ enum Halt {
     Depth,
     Parse,
     Tagged,
+    /// The Ruby generator `max_nesting` cap: the container's level
+    /// (1-based) that crossed the cap.
+    Nesting(usize),
+    /// A non-finite float under `allow_nan: false`: the literal spelling
+    /// Ruby names in its message (`NaN`, `Infinity`, `-Infinity`).
+    NonFinite(&'static str),
 }
 
 impl Halt {
@@ -590,6 +1459,17 @@ impl Halt {
             Halt::Parse => ErrorKind::Parse.into(),
             // the hand-off is consumed by `serialize_with`
             Halt::Tagged => ErrorKind::Internal.into(),
+            Halt::Nesting(level) => Error::with_message(
+                ErrorKind::Depth,
+                format!(
+                    "nesting of {} is too deep. Did you try to serialize objects with circular references?",
+                    level
+                ),
+            ),
+            Halt::NonFinite(word) => Error::with_message(
+                ErrorKind::NotRepresentable,
+                format!("{} not allowed in JSON", word),
+            ),
         }
     }
 }
@@ -1238,6 +2118,36 @@ pub fn to_string_with<T: Serialize + ?Sized>(
     options: &SerializeOptions,
 ) -> Result<String> {
     serialize_with(
+        &crate::ser::to_value(value).map_err(|_| ErrorKind::Arg)?,
+        options,
+    )
+}
+
+/// [`from_str`] with the Ruby [`ParseOptions`] surface
+/// (yeptris-rs#267).
+pub fn from_str_with<T: DeserializeOwned>(
+    s: &str,
+    options: &ParseOptions,
+) -> std::result::Result<T, crate::DeserError> {
+    from_slice_with(s.as_bytes(), options)
+}
+
+/// The byte form of [`from_str_with`].
+pub fn from_slice_with<T: DeserializeOwned>(
+    s: &[u8],
+    options: &ParseOptions,
+) -> std::result::Result<T, crate::DeserError> {
+    let value = parse_bytes_with(s, options)?;
+    crate::de::from_value(&value)
+}
+
+/// Serialize a serde value as Ruby `JSON.generate` would with explicit
+/// [`GenerateOptions`] (yeptris-rs#267).
+pub fn to_string_generate_with<T: Serialize + ?Sized>(
+    value: &T,
+    options: &GenerateOptions,
+) -> Result<String> {
+    generate_with(
         &crate::ser::to_value(value).map_err(|_| ErrorKind::Arg)?,
         options,
     )
@@ -1931,5 +2841,283 @@ b""#,
         let dom = Document::parse_json(input.as_bytes());
         assert!(dom.is_err());
         assert!(parse(&input).is_err());
+    }
+
+    // ---- yeptris-rs#267: Ruby JSON.parse / JSON.generate options ----
+
+    /// The LutaML "main" fixture document (tests/fixtures/
+    /// json_generator_options/generate.rb): non-ASCII, script tags,
+    /// control escapes, empty containers.
+    fn options_main_json() -> &'static str {
+        r##"{"b":"café <x>/y","a":[1,true,null,1.5],"nested":{"z":"<>&","a":"line\nbreak"},"empty_obj":{},"empty_arr":[],"script":"a/b</script><!--x--><script>t</script>","unicode":"é<>&/\u2028\u2029\u0001\b\f"}"##
+    }
+
+    fn options_one_json() -> &'static str {
+        r#"{"a":[1,2],"b":{"c":3}}"#
+    }
+
+    #[test]
+    fn parse_options_duplicate_keys_follow_ruby() {
+        let dup = r#"{"a":1,"b":2,"a":3}"#;
+        // Ruby json 3.x default: duplicate object keys reject
+        let err = parse_with(dup, &ParseOptions::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Parse);
+        assert!(err.to_string().contains("duplicate key \"a\""), "{}", err);
+        assert_eq!(
+            parse_with(r#"{"a":{"x":1,"x":2},"b":"3"}"#, &ParseOptions::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Parse
+        );
+        // allow_duplicate_key: true -> last value wins, first position kept
+        let v = parse_with(dup, &ParseOptions::new().allow_duplicate_key(true)).unwrap();
+        assert_eq!(generate(&v).unwrap(), r#"{"a":3,"b":2}"#);
+        assert_eq!(
+            generate(
+                &parse_with(
+                    r#"{"a":{"x":1,"y":2,"x":3},"b":"4"}"#,
+                    &ParseOptions::new().allow_duplicate_key(true),
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            r#"{"a":{"x":3,"y":2},"b":"4"}"#
+        );
+        // the historical lenient parse still folds
+        assert_eq!(generate(&parse(dup).unwrap()).unwrap(), r#"{"a":3,"b":2}"#);
+        // a scalar-array document has nothing to reject
+        assert_eq!(
+            generate(&parse_with("[1,2,3]", &ParseOptions::new()).unwrap()).unwrap(),
+            "[1,2,3]"
+        );
+    }
+
+    #[test]
+    fn parse_options_nonfinite_follow_ruby() {
+        // default: NaN/Infinity/-Infinity rejected
+        for src in ["[NaN]", "[Infinity]", "[-Infinity]"] {
+            assert!(parse_with(src, &ParseOptions::new()).is_err(), "{src}");
+        }
+        // allow_nan: true accepts exactly the three Ruby literals
+        let opts = ParseOptions::new().allow_nan(true);
+        let v = parse_with("[NaN, Infinity, -Infinity]", &opts).unwrap();
+        let items = match &v {
+            Value::Sequence(s) => s,
+            other => panic!("{:?}", other),
+        };
+        match items[0] {
+            Value::Number(Number::F64(x)) => assert!(x.is_nan()),
+            ref other => panic!("{:?}", other),
+        }
+        match items[1] {
+            Value::Number(Number::F64(x)) => assert!(x.is_infinite() && x > 0.0),
+            ref other => panic!("{:?}", other),
+        }
+        match items[2] {
+            Value::Number(Number::F64(x)) => assert!(x.is_infinite() && x < 0.0),
+            ref other => panic!("{:?}", other),
+        }
+        // no other spelling is admitted
+        for bad in ["[+Infinity]", "[nan]", "[infinity]", "[Inf]", "[-NaN]"] {
+            assert!(parse_with(bad, &opts).is_err(), "{bad}");
+        }
+        // NaN inside a string is just text
+        assert_eq!(
+            generate(&parse_with(r#"["NaN","Infinity"]"#, &opts).unwrap()).unwrap(),
+            r#"["NaN","Infinity"]"#
+        );
+        // Ruby rejects NaN where a key belongs
+        assert!(parse_with("{NaN: 1}", &opts).is_err());
+        // allow_nan + allow_duplicate_key together
+        let both = ParseOptions::new()
+            .allow_nan(true)
+            .allow_duplicate_key(true);
+        assert_eq!(
+            generate_with(
+                &parse_with(r#"{"a":NaN,"a":1}"#, &both).unwrap(),
+                &GenerateOptions::new().allow_nan(true)
+            )
+            .unwrap(),
+            r#"{"a":1}"#
+        );
+        // parse_with(allow_nan) -> generate(allow_nan) round-trips the literals
+        let back = parse_with("[NaN, Infinity, -Infinity]", &opts).unwrap();
+        assert_eq!(
+            generate_with(&back, &GenerateOptions::new().allow_nan(true)).unwrap(),
+            "[NaN,Infinity,-Infinity]"
+        );
+    }
+
+    #[test]
+    fn parse_options_max_nesting_follows_ruby() {
+        let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let opts = ParseOptions::new();
+        assert!(parse_with(&nest(100), &opts).is_ok());
+        // Ruby json 3.3.2 accepts max_nesting + 1 nested containers
+        assert!(parse_with(&nest(101), &opts).is_ok());
+        assert_eq!(
+            parse_with(&nest(102), &opts).unwrap_err().kind(),
+            ErrorKind::Depth
+        );
+        let two = ParseOptions::new().max_nesting(2);
+        assert!(parse_with("[1,[2,[3]]]", &two).is_ok());
+        assert_eq!(
+            parse_with("[1,[2,[3,[4]]]]", &two).unwrap_err().kind(),
+            ErrorKind::Depth
+        );
+        // 0 disables Ruby's cap (the engine's own bound still applies)
+        assert!(parse_with(&nest(50), &ParseOptions::new().max_nesting(0)).is_ok());
+    }
+
+    #[test]
+    fn generate_options_match_ruby_json_gem() {
+        let main = parse(options_main_json()).unwrap();
+        // Ruby JSON.generate defaults: compact, raw UTF-8, no trailing newline
+        assert_eq!(
+            generate(&main).unwrap(),
+            "{\"b\":\"café <x>/y\",\"a\":[1,true,null,1.5],\"nested\":{\"z\":\"<>&\",\"a\":\"line\\nbreak\"},\"empty_obj\":{},\"empty_arr\":[],\"script\":\"a/b</script><!--x--><script>t</script>\",\"unicode\":\"é<>&/\u{2028}\u{2029}\\u0001\\b\\f\"}"
+        );
+        // ascii_only: every non-ASCII code point as lowercase \uXXXX
+        assert_eq!(
+            generate_with(&main, &GenerateOptions::new().ascii_only(true)).unwrap(),
+            "{\"b\":\"caf\\u00e9 <x>/y\",\"a\":[1,true,null,1.5],\"nested\":{\"z\":\"<>&\",\"a\":\"line\\nbreak\"},\"empty_obj\":{},\"empty_arr\":[],\"script\":\"a/b</script><!--x--><script>t</script>\",\"unicode\":\"\\u00e9<>&/\\u2028\\u2029\\u0001\\b\\f\"}"
+        );
+        // script_safe: only the unsafe HTML openings' `<` escape
+        assert_eq!(
+            generate_with(&main, &GenerateOptions::new().script_safe(true)).unwrap(),
+            "{\"b\":\"café <x>/y\",\"a\":[1,true,null,1.5],\"nested\":{\"z\":\"<>&\",\"a\":\"line\\nbreak\"},\"empty_obj\":{},\"empty_arr\":[],\"script\":\"a/b\\u003c/script>\\u003c!--x-->\\u003cscript>t\\u003c/script>\",\"unicode\":\"é<>&/\u{2028}\u{2029}\\u0001\\b\\f\"}"
+        );
+        // both switches compose (json 3.3.2's own bytes)
+        let both = GenerateOptions::new().script_safe(true).ascii_only(true);
+        assert_eq!(
+            generate_with(&main, &both).unwrap(),
+            "{\"b\":\"caf\\u00e9 <x>/y\",\"a\":[1,true,null,1.5],\"nested\":{\"z\":\"<>&\",\"a\":\"line\\nbreak\"},\"empty_obj\":{},\"empty_arr\":[],\"script\":\"a/b\\u003c/script>\\u003c!--x-->\\u003cscript>t\\u003c/script>\",\"unicode\":\"\\u00e9<>&/\\u2028\\u2029\\u0001\\b\\f\"}"
+        );
+
+        let one = parse(options_one_json()).unwrap();
+        assert_eq!(generate(&one).unwrap(), "{\"a\":[1,2],\"b\":{\"c\":3}}");
+        // indent alone (no object_nl/array_nl) does not format
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::new().indent("  ")).unwrap(),
+            "{\"a\":[1,2],\"b\":{\"c\":3}}"
+        );
+        // space only: after each colon, never after a comma
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::new().space(" ")).unwrap(),
+            "{\"a\": [1,2],\"b\": {\"c\": 3}}"
+        );
+        // pretty_generate's preset
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::pretty()).unwrap(),
+            "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 3\n  }\n}"
+        );
+        assert_eq!(
+            generate_with(&main, &GenerateOptions::pretty()).unwrap(),
+            "{\n  \"b\": \"café <x>/y\",\n  \"a\": [\n    1,\n    true,\n    null,\n    1.5\n  ],\n  \"nested\": {\n    \"z\": \"<>&\",\n    \"a\": \"line\\nbreak\"\n  },\n  \"empty_obj\": {},\n  \"empty_arr\": [],\n  \"script\": \"a/b</script><!--x--><script>t</script>\",\n  \"unicode\": \"é<>&/\u{2028}\u{2029}\\u0001\\b\\f\"\n}"
+        );
+        // the separated knobs
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::new().array_nl("\n")).unwrap(),
+            "{\"a\":[\n1,\n2\n],\"b\":{\"c\":3}}"
+        );
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::new().object_nl("\n")).unwrap(),
+            "{\n\"a\":[1,2],\n\"b\":{\n\"c\":3\n}\n}"
+        );
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::new().indent("  ").object_nl("\n")).unwrap(),
+            "{\n  \"a\":[1,2],\n  \"b\":{\n    \"c\":3\n  }\n}"
+        );
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::pretty().object_nl("\n\n")).unwrap(),
+            "{\n\n  \"a\": [\n    1,\n    2\n  ],\n\n  \"b\": {\n\n    \"c\": 3\n\n  }\n\n}"
+        );
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::pretty().indent("")).unwrap(),
+            "{\n\"a\": [\n1,\n2\n],\n\"b\": {\n\"c\": 3\n}\n}"
+        );
+        assert_eq!(
+            generate_with(&one, &GenerateOptions::pretty().indent("    ")).unwrap(),
+            "{\n    \"a\": [\n        1,\n        2\n    ],\n    \"b\": {\n        \"c\": 3\n    }\n}"
+        );
+        // the custom-format case from the LutaML fixture set
+        assert_eq!(
+            generate_with(
+                &one,
+                &GenerateOptions::new()
+                    .indent("  ")
+                    .object_nl("|")
+                    .array_nl("#")
+                    .space(" ")
+                    .space_before("^")
+            )
+            .unwrap(),
+            "{|  \"a\"^: [#    1,#    2#  ],|  \"b\"^: {|    \"c\"^: 3|  }|}"
+        );
+    }
+
+    #[test]
+    fn generate_options_nonfinite_follow_ruby() {
+        let mk = |x: f64| Value::Sequence(vec![Value::Number(Number::F64(x))]);
+        let e = generate_with(&mk(f64::NAN), &GenerateOptions::new()).unwrap_err();
+        assert_eq!(e.to_string(), "NaN not allowed in JSON");
+        let e = generate_with(&mk(f64::INFINITY), &GenerateOptions::new()).unwrap_err();
+        assert_eq!(e.to_string(), "Infinity not allowed in JSON");
+        let e = generate_with(&mk(f64::NEG_INFINITY), &GenerateOptions::new()).unwrap_err();
+        assert_eq!(e.to_string(), "-Infinity not allowed in JSON");
+        let v = Value::Sequence(vec![
+            Value::Number(Number::F64(f64::NAN)),
+            Value::Number(Number::F64(f64::INFINITY)),
+            Value::Number(Number::F64(f64::NEG_INFINITY)),
+        ]);
+        assert_eq!(
+            generate_with(&v, &GenerateOptions::new().allow_nan(true)).unwrap(),
+            "[NaN,Infinity,-Infinity]"
+        );
+    }
+
+    #[test]
+    fn generate_options_max_nesting_follows_ruby() {
+        let nest = |n: usize| {
+            let mut v = Value::Number(Number::I64(1));
+            for _ in 0..n {
+                v = Value::Sequence(vec![v]);
+            }
+            v
+        };
+        assert!(generate_with(&nest(100), &GenerateOptions::new()).is_ok());
+        let e = generate_with(&nest(101), &GenerateOptions::new()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Depth);
+        assert!(generate_with(&nest(101), &GenerateOptions::new().max_nesting(0)).is_ok());
+        assert!(generate_with(&nest(5), &GenerateOptions::new().max_nesting(5)).is_ok());
+        assert_eq!(
+            generate_with(&nest(6), &GenerateOptions::new().max_nesting(5))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Depth
+        );
+    }
+
+    #[test]
+    fn document_and_serde_surfaces_carry_the_options() {
+        assert!(Document::parse_json_with(br#"{"a":1,"a":2}"#, &ParseOptions::new()).is_err());
+        let doc = Document::parse_json_with(br#"{"a":1,"b":[2,3]}"#, &ParseOptions::new()).unwrap();
+        assert_eq!(doc.generate_json().unwrap(), r#"{"a":1,"b":[2,3]}"#);
+        assert_eq!(
+            doc.generate_json_with(&GenerateOptions::pretty()).unwrap(),
+            "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}"
+        );
+
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        struct P {
+            a: i64,
+        }
+        let v: P = from_str_with(r#"{"a":7}"#, &ParseOptions::new()).unwrap();
+        assert_eq!(v, P { a: 7 });
+        assert!(from_str_with::<P>(r#"{"a":1,"a":2}"#, &ParseOptions::new()).is_err());
+        assert_eq!(
+            to_string_generate_with(&v, &GenerateOptions::pretty()).unwrap(),
+            "{\n  \"a\": 7\n}"
+        );
     }
 }

@@ -54,6 +54,23 @@ impl Mapping {
             self.0.push((key, value));
         }
     }
+
+    /// [`Mapping::insert`] under the Ruby `allow_duplicate_key: false`
+    /// contract: a key that compares equal to one already present is
+    /// REFUSED (nothing changes; the offending key is handed back);
+    /// a fresh pair lands (`Ok(())`). The JSON option parser's
+    /// duplicate rejection rides it.
+    pub(crate) fn insert_checked(
+        &mut self,
+        key: Value,
+        value: Value,
+    ) -> std::result::Result<(), Value> {
+        if self.0.iter().any(|(k, _)| same_key(k, &key)) {
+            return Err(key);
+        }
+        self.0.push((key, value));
+        Ok(())
+    }
 }
 
 /// The duplicate-fold / lookup key test. `Value`'s derived `PartialEq`
