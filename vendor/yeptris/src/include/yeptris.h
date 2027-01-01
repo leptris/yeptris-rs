@@ -13,6 +13,7 @@
 #include <yeptris/error.h>
 #ifdef YEPTRIS_WITH_CBOR
 #include <yeptris/cbor.h>
+#include <yeptris/cddl.h>
 #endif
 #ifdef YEPTRIS_WITH_MSGPACK
 #include <yeptris/msgpack.h>

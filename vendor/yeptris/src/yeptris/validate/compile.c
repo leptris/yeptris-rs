@@ -27,7 +27,11 @@
 #include <string.h>
 
 #include <yeptris/dom.h>
+#include <yeptris/json.h>
 #include <yeptris/validate.h>
+#ifdef YEPTRIS_WITH_CBOR
+#include <yeptris/cbor.h>
+#endif
 
 #include "../common/error.h"
 #include "../doc.h"
@@ -48,6 +52,7 @@ struct yeptris_schema {
     uint32_t sroot;      /* unit 0's root (local node id) */
     yep_re_cache* cache; /* owned: pattern source -> compiled NFA; immutable after compile */
     js_resources* res;   /* owned: $id/$anchor/$dynamicAnchor map + ref-site bases + dialects */
+    js_kwidx* kw;        /* owned: the compiled keyword plan (kwindex.c, #2021) */
     int force_format;    /* compile option: format assertion in every dialect */
 };
 
@@ -349,8 +354,26 @@ yeptris_schema* yep_schema_compile_ex(const char* bytes, size_t n,
         return NULL;
     }
 
+    /* the compiled keyword plan (#2021): each schema node's present
+     * keywords and resolved vocabulary, lowered once — the evaluator
+     * reads this instead of walking the schema mapping per keyword */
+    js_kwidx* kw = yep_js_kwidx_build(&js, res);
+    if (kw == NULL) {
+        yep_js_resources_free(res);
+        yep_re_cache_free(cache);
+        schema_release_units(ubytes, udocs, parsed);
+        yep_free(sys, ubytes);
+        yep_free(sys, udocs);
+        yep_free(sys, units);
+        yep_error_set(yep_error_tls(), YEP_ERR_MEMORY, 0, 0, 0,
+                      "the schema's keyword plan failed to build");
+        *st = YEPTRIS_ERROR_MEMORY;
+        return NULL;
+    }
+
     yeptris_schema* s = yep_alloc(sys, sizeof(*s));
     if (s == NULL) {
+        yep_js_kwidx_free(kw);
         yep_js_resources_free(res);
         yep_re_cache_free(cache);
         schema_release_units(ubytes, udocs, parsed);
@@ -368,6 +391,7 @@ yeptris_schema* yep_schema_compile_ex(const char* bytes, size_t n,
     s->sroot = units[0].root;
     s->cache = cache;
     s->res = res;
+    s->kw = kw;
     s->junits.u = s->units;
     s->junits.n = unit_n;
     s->force_format = opts_force_format(opts);
@@ -405,6 +429,7 @@ void yep_schema_view_of(const yeptris_schema* s, yep_schema_view* out) {
     out->units = &s->junits;
     out->cache = s->cache;
     out->res = s->res;
+    out->kw = s->kw;
     out->force_format = s->force_format;
 }
 
@@ -413,6 +438,7 @@ YEPTRIS_API void yeptris_schema_free(yeptris_schema* s) {
         return;
     }
     const yep_allocator* sys = yep_system_allocator();
+    yep_js_kwidx_free(s->kw);
     yep_js_resources_free(s->res);
     yep_re_cache_free(s->cache);
     schema_release_units(s->bytes, s->docs, s->unit_n); /* DOMs and every pool under them */
@@ -429,11 +455,19 @@ YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char*
     }
     *out = NULL;
 
-    /* the instance stream (core12, the one-shot's exact parse) */
-    YeptrisParseOptions opts;
-    memset(&opts, 0, sizeof(opts));
+    /* the instance stream: strict JSON rides the JSON fast path (the
+     * JSON gate proves the input is pure JSON, and the tape-derived
+     * DOM carries the same values the YAML front-end builds for JSON
+     * text); anything else falls to the eager core12 parse — the
+     * face's own front-end, the same walk, the same diagnostics. */
     YeptrisStatus st = YEPTRIS_OK;
-    YeptrisDocument idoc = yeptris_parse_eager_ex(buf, len, &opts, &st);
+    YeptrisDocument idoc = len > 0 ? yeptris_parse_json(buf, len, &st) : NULL;
+    if (idoc == NULL) {
+        YeptrisParseOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        st = YEPTRIS_OK;
+        idoc = yeptris_parse_eager_ex(buf, len, &opts, &st);
+    }
     if (idoc == NULL) {
         if (st == YEPTRIS_OK) {
             /* an empty instance stream: nothing to invalidate */
@@ -461,7 +495,7 @@ YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char*
      * are immutable): the same walk, the same report shape, the
      * one-shot's verdicts */
     int rc = yep_jsonschema_run(&s->junits, idom, idom->docs, idom->dcount, r, s->cache, s->res,
-                                s->force_format);
+                                s->kw, s->force_format);
     yeptris_document_free(idoc);
     if (rc != 0) {
         yeptris_validate_report_free(r);
@@ -470,3 +504,65 @@ YEPTRIS_API YeptrisStatus yeptris_schema_validate(yeptris_schema* s, const char*
     *out = r;
     return r->count > 0 ? YEPTRIS_ERROR_SCHEMA : YEPTRIS_OK;
 }
+
+/* The document face (#2021): the already-parsed tree, the same walk
+ * and report law as the byte face (the parse simply happened outside).
+ * A NULL / empty document is the empty stream — valid, empty report. */
+YEPTRIS_API YeptrisStatus yeptris_schema_validate_document(yeptris_schema* s, YeptrisDocument doc,
+                                                           yeptris_validate_report** out) {
+    if (out == NULL || s == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    *out = NULL;
+    yep_dom* idom = doc != NULL ? yep_doc_dom((yeptris_document*)doc) : NULL;
+    if (doc != NULL && idom == NULL) {
+        return YEPTRIS_ERROR_MEMORY; /* a lazy tree that failed to build */
+    }
+    yeptris_validate_report* r = yep_validate_report_new();
+    if (r == NULL) {
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    if (idom == NULL) {
+        *out = r; /* the empty stream */
+        return YEPTRIS_OK;
+    }
+    int rc = yep_jsonschema_run(&s->junits, idom, idom->docs, idom->dcount, r, s->cache, s->res,
+                                s->kw, s->force_format);
+    if (rc != 0) {
+        yeptris_validate_report_free(r);
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    *out = r;
+    return r->count > 0 ? YEPTRIS_ERROR_SCHEMA : YEPTRIS_OK;
+}
+
+#ifdef YEPTRIS_WITH_CBOR
+/* The CBOR face (#2021): decode the item to the same DOM the YAML/JSON
+ * faces build (CBOR is the JSON data model in binary), run the same
+ * walk. The binary has no lines: the byte offset is kept, line/col are
+ * zeroed after the walk (a 0x0A byte inside a bytestring is not a
+ * newline). */
+YEPTRIS_API YeptrisStatus yeptris_schema_validate_cbor(yeptris_schema* s, const void* buf,
+                                                       size_t len, uint32_t cbor_opts,
+                                                       yeptris_validate_report** out) {
+    if (out == NULL || s == NULL || (buf == NULL && len != 0)) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    *out = NULL;
+    YeptrisStatus dst = YEPTRIS_OK;
+    YeptrisDocument idoc = yeptris_cbor_decode(buf, len, cbor_opts, &dst);
+    if (idoc == NULL) {
+        return dst != YEPTRIS_OK ? dst : YEPTRIS_ERROR_PARSE;
+    }
+    YeptrisStatus st = yeptris_schema_validate_document(s, idoc, out);
+    yeptris_document_free(idoc);
+    if (*out != NULL) {
+        yeptris_validate_report* r = *out;
+        for (uint32_t i = 0; i < r->count; i++) {
+            r->diags[i].line = 0;
+            r->diags[i].col = 0;
+        }
+    }
+    return st;
+}
+#endif /* YEPTRIS_WITH_CBOR */

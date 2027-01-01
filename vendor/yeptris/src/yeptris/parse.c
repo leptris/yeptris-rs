@@ -8,6 +8,7 @@
 #include "dom/ytape.h"
 #include "encoding/encoding.h"
 #include "memory/allocator.h"
+#include "memory/carve.h"
 #include "memory/pool.h"
 #include "parse/engine.h"
 #include "parse/numbers.h"
@@ -58,6 +59,16 @@ YEPTRIS_API YeptrisDocument yeptris_parse(const char* buf, size_t len, YeptrisSt
     return yeptris_parse_ex(buf, len, NULL, status);
 }
 
+/* #2016: the small-document single slab — the document, its lazy JSON
+ * tape, the tape's escape bits and the record carve in ONE allocation
+ * (the small-parse profile's 3 mallocs + 3 frees + mutex init were
+ * ~35-45% of the 0.19 us lane). 1 when `t` is embedded in its document's
+ * slab: its carve is inline-owned, so the document frees the slab once
+ * and must never yep_free() the tape pointer itself. */
+static int yep_json_tape_embedded(const yeptris_json_tape* t) {
+    return t != NULL && t->_block != NULL && yep_carve_is_inline((const yep_carve*)t->_block);
+}
+
 /* #342 slice 2: materialize the deferred tree on first access. The
  * gate-clean JSON route carries the parsed TAPE (simdjson's design:
  * its "DOM" is a tape) and pays dom_from_tape only when a consumer
@@ -71,7 +82,7 @@ yep_dom* yep_doc_dom(yeptris_document* doc) {
      * (readers get their happens-before through the lock), so the
      * plain field needs no atomics. Entry-level only: node walks ride
      * handles created after this returns. */
-    yep_mutex_lock(&doc->lazy_mu);
+    yep_lazy_mutex_lock(&doc->lazy_mu);
     if (doc->dom == NULL && doc->lazy_tape != NULL) {
         if (doc->lazy_kind == 1) {
             /* #378: the YAML record tape — replay through the eager
@@ -106,8 +117,16 @@ yep_dom* yep_doc_dom(yeptris_document* doc) {
             }
             if (dom != NULL && dom_from_tape(dom, t) == 0) {
                 doc->dom = dom;
-                yeptris_tape_free(t);
-                yep_free(doc->sys, t);
+                {
+                    /* #2016: an embedded (single-slab) tape's storage is the
+                     * document's own slab — release the tape's aux chain and
+                     * leave the base to yeptris_document_free */
+                    int embedded = yep_json_tape_embedded(t);
+                    yeptris_tape_free(t);
+                    if (!embedded) {
+                        yep_free(doc->sys, t);
+                    }
+                }
                 doc->lazy_tape = NULL;
             } else {
                 yep_dom_destroy(dom);
@@ -119,11 +138,28 @@ yep_dom* yep_doc_dom(yeptris_document* doc) {
         }
     }
     yep_dom* dom = doc->dom;
-    yep_mutex_unlock(&doc->lazy_mu);
+    yep_lazy_mutex_unlock(&doc->lazy_mu);
     return dom;
 }
 
-/* The strict-JSON document wrapper (both routes share it). */
+/* The strict-JSON document fields (both constructors share them — the
+ * eager wrapper and the #2016 single-slab lazy wrapper). Every field
+ * the document struct carries is written here, so a new field lands in
+ * one place. */
+static void yep_json_doc_fields(yeptris_document* doc, yep_dom* dom, const char* buf,
+                                const yep_allocator* sys) {
+    doc->dom = dom;
+    doc->sys = sys;
+    doc->lazy_tape = NULL;
+    doc->lazy_kind = 0;
+    doc->lazy_input_ascii = 0;            /* #1490: the eager dom carries its own fact */
+    doc->schema = YEPTRIS_SCHEMA_12_CORE; /* strict JSON is core by construction */
+    doc->transcoded = NULL;
+    doc->transcoded_len = 0;
+    doc->input = buf;
+    doc->finish_pool = NULL;
+}
+
 static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t len,
                                          const yep_allocator* sys, YeptrisStatus* status) {
     (void)len;
@@ -135,17 +171,60 @@ static YeptrisDocument yep_json_doc_wrap(yep_dom* dom, const char* buf, size_t l
         }
         return NULL;
     }
-    yep_mutex_init(&doc->lazy_mu);
-    doc->dom = dom;
-    doc->sys = sys;
-    doc->lazy_tape = NULL;
+    yep_lazy_mutex_init(&doc->lazy_mu);
+    yep_json_doc_fields(doc, dom, buf, sys);
+    if (status != NULL) {
+        *status = YEPTRIS_OK;
+    }
+    return (YeptrisDocument)doc;
+}
+
+/* #2016: the small-document single slab. One allocation carries the
+ * document, its lazy JSON tape (esc bits immediately after the struct —
+ * yep_lazy_esc_bits's layout), the record carve and the records. The
+ * slab is gated on YEP_JSON_SLAB_MAX because a document that later
+ * materializes its tree keeps the slab (records included) until
+ * yeptris_document_free; past the cap the separate carve releases its
+ * records at materialization as before. The harness is the serialbench
+ * json lanes: parse_json + document_free (the 0.19 us "small" doc). */
+#define YEP_JSON_SLAB_MAX 65536u
+
+static size_t yep_slab_align(size_t n) {
+    return (n + 15u) & ~(size_t)15u;
+}
+
+static YeptrisDocument yep_json_slab_doc(const char* buf, size_t len, YeptrisStatus* status) {
+    const yep_allocator* sys = yep_system_allocator();
+    size_t block = yep_json_tape_block_bytes(len);
+    size_t esc_bytes = (len + 16u) / 8u + 1u;
+    size_t off_tape = yep_slab_align(sizeof(yeptris_document));
+    size_t off_esc = off_tape + sizeof(yeptris_json_tape);
+    size_t off_carve = yep_slab_align(off_esc + esc_bytes);
+    size_t hdr = yep_carve_header_size();
+    if (block == 0 || off_esc < off_tape || off_carve < off_esc || off_carve > SIZE_MAX - hdr ||
+        off_carve + hdr > SIZE_MAX - block) {
+        if (status != NULL) {
+            *status = YEPTRIS_ERROR_MEMORY;
+        }
+        return NULL;
+    }
+    char* slab = (char*)yep_alloc(sys, off_carve + hdr + block);
+    if (slab == NULL) {
+        if (status != NULL) {
+            *status = YEPTRIS_ERROR_MEMORY;
+        }
+        return NULL;
+    }
+    yeptris_document* doc = (yeptris_document*)(void*)slab;
+    yeptris_json_tape* t = (yeptris_json_tape*)(void*)(slab + off_tape);
+    yep_json_doc_fields(doc, NULL, buf, sys);
+    yep_lazy_mutex_init(&doc->lazy_mu);
+    doc->lazy_tape = t;
     doc->lazy_kind = 0;
-    doc->lazy_input_ascii = 0;            /* #1490: the eager dom carries its own fact */
-    doc->schema = YEPTRIS_SCHEMA_12_CORE; /* strict JSON is core by construction */
-    doc->transcoded = NULL;
-    doc->transcoded_len = 0;
-    doc->input = buf;
-    doc->finish_pool = NULL;
+    doc->lazy_input_ascii = 1; /* the fused walk is clean_only: a high byte or tab rejects */
+    memset(t, 0, sizeof(*t));
+    t->_block = yep_carve_init_inline(slab + off_carve, block);
+    memset(slab + off_esc, 0, esc_bytes);
     if (status != NULL) {
         *status = YEPTRIS_OK;
     }
@@ -196,46 +275,77 @@ YEPTRIS_API YeptrisDocument yeptris_parse_json(const char* buf, size_t len, Yept
         }
         if (off < len && (buf[off] == '[' || buf[off] == '{')) {
             const yep_allocator* sys = yep_system_allocator();
-            /* the tape carries its per-record escape bits appended
-             * (#1935 remainder 2): yep_lazy_esc_bits derives them from
-             * the struct pointer, and the walk sets a bit for each STR
-             * record whose span holds a backslash so the serialize skips
-             * its per-string clean probe. ((len + 16) / 8 + 1) bytes,
-             * zeroed: the record count is bounded by len + 2. */
-            const size_t esc_bytes = (len + 16u) / 8u + 1u;
-            yeptris_json_tape* t = yep_alloc(sys, sizeof(*t) + esc_bytes);
-            if (t == NULL) {
-                st = YEPTRIS_ERROR_MEMORY;
-                goto jfail;
-            }
-            memset((uint8_t*)(t + 1), 0, esc_bytes);
-            /* span_overflow is not read here: ANY refusal falls to the
-             * strict sequence below, whose eager DOM build carries the
-             * 32-bit span a >= 16 MiB token needs (#1819) */
-            if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL, (uint8_t*)(t + 1)) ==
-                    YEPTRIS_OK &&
-                !yep_tape_long_simple_key(t)) {
-                /* strict_nums=1: the arms validated the numbers at
-                 * record time — the settle pass is gone (the profile's
-                 * 10% lane; the spans were cache-warm in the walk).
-                 * The simple-key law: a >1024 flow key cannot
-                 * re-serialize — the engine's clean error decides (run
-                 * 38143486175) */
-                YeptrisDocument h = yep_json_doc_wrap(NULL, buf, len, sys, status);
-                if (h != NULL) {
-                    ((yeptris_document*)h)->lazy_tape = t;
-                    ((yeptris_document*)h)->lazy_kind = 0;
-                    ((yeptris_document*)h)->lazy_input_ascii =
-                        1; /* the fused walk is clean_only: a high byte
-                            * or tab rejected to the strict route below */
+            /* #2016: a small document rides the single-slab constructor —
+             * doc + tape + esc bits + records in one allocation, freed in
+             * one call. A refused walk frees the slab and the strict
+             * sequence below owns the verdicts. */
+            if (len <= YEP_JSON_SLAB_MAX) {
+                YeptrisStatus slab_st = YEPTRIS_OK;
+                YeptrisDocument h = yep_json_slab_doc(buf, len, &slab_st);
+                if (h == NULL) {
+                    st = slab_st;
+                    goto jfail;
+                }
+                yeptris_document* doc = (yeptris_document*)h;
+                yeptris_json_tape* t = (yeptris_json_tape*)doc->lazy_tape;
+                /* span_overflow is not read here: ANY refusal falls to the
+                 * strict sequence below, whose eager DOM build carries the
+                 * 32-bit span a >= 16 MiB token needs (#1819) */
+                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL,
+                                                (uint8_t*)(t + 1)) == YEPTRIS_OK &&
+                    !yep_tape_long_simple_key(t)) {
+                    /* strict_nums=1: the arms validated the numbers at
+                     * record time — the settle pass is gone (the profile's
+                     * 10% lane; the spans were cache-warm in the walk).
+                     * The simple-key law: a >1024 flow key cannot
+                     * re-serialize — the engine's clean error decides (run
+                     * 38143486175) */
+                    if (status != NULL) {
+                        *status = YEPTRIS_OK;
+                    }
                     return h;
                 }
-                yeptris_tape_free(t); /* wrap failed (memory): below */
+                yeptris_tape_free(t); /* reject (incl. clean-route tabs and
+                                       * non-ASCII): release the aux chain,
+                                       * then the slab below */
+                yep_lazy_mutex_destroy(&doc->lazy_mu);
+                yep_free(sys, doc);
             } else {
-                yeptris_tape_free(t); /* reject (incl. clean-route tabs
-                                         and non-ASCII): below */
+                /* the tape carries its per-record escape bits appended
+                 * (#1935 remainder 2): yep_lazy_esc_bits derives them from
+                 * the struct pointer, and the walk sets a bit for each STR
+                 * record whose span holds a backslash so the serialize skips
+                 * its per-string clean probe. ((len + 16) / 8 + 1) bytes,
+                 * zeroed: the record count is bounded by len + 2. */
+                const size_t esc_bytes = (len + 16u) / 8u + 1u;
+                yeptris_json_tape* t = yep_alloc(sys, sizeof(*t) + esc_bytes);
+                if (t == NULL) {
+                    st = YEPTRIS_ERROR_MEMORY;
+                    goto jfail;
+                }
+                /* zero the struct too (#2016): tape_carve reads _block for the
+                 * pre-carved inline block, so a non-slab tape must enter the
+                 * walk zeroed like every other caller's */
+                memset((uint8_t*)t, 0, sizeof(*t) + esc_bytes);
+                if (yep_tape_walk_lenient_fused(buf, len, off, t, 1, 1, 0, NULL,
+                                                (uint8_t*)(t + 1)) == YEPTRIS_OK &&
+                    !yep_tape_long_simple_key(t)) {
+                    YeptrisDocument h = yep_json_doc_wrap(NULL, buf, len, sys, status);
+                    if (h != NULL) {
+                        ((yeptris_document*)h)->lazy_tape = t;
+                        ((yeptris_document*)h)->lazy_kind = 0;
+                        ((yeptris_document*)h)->lazy_input_ascii =
+                            1; /* the fused walk is clean_only: a high byte
+                                * or tab rejected to the strict route below */
+                        return h;
+                    }
+                    yeptris_tape_free(t); /* wrap failed (memory): below */
+                } else {
+                    yeptris_tape_free(t); /* reject (incl. clean-route tabs
+                                             and non-ASCII): below */
+                }
+                yep_free(sys, t);
             }
-            yep_free(sys, t);
         }
     }
     size_t verr = 0;
@@ -572,7 +682,13 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
     if (lazy) {
         /* #378: the recorder rides the SAME engine run — the fused
          * arms stay hot, the builders' node lane defers to replay */
-        if (ytap_init(&yt, data, data_len, 0) != 0) {
+        /* the parse option's depth cap reaches the fused tape routes
+         * too (issue #2020): 0 = the library default (1000) */
+        int tape_depth = 0;
+        if (opts != NULL && opts->max_depth > 0) {
+            tape_depth = opts->max_depth > YEP_DOM_MAX_DEPTH ? YEP_DOM_MAX_DEPTH : opts->max_depth;
+        }
+        if (ytap_init(&yt, data, data_len, tape_depth) != 0) {
             yep_free(sys, transcoded);
             st = YEPTRIS_ERROR_MEMORY;
             goto fail;
@@ -728,7 +844,7 @@ static YeptrisDocument parse_impl(const char* buf, size_t len, const YeptrisPars
     doc->lazy_input_ascii = 0; /* field-by-field ctor (#1490): set below
                                 * for the lazy tape (the eager dom carries
                                 * its own fact) */
-    yep_mutex_init(&doc->lazy_mu);
+    yep_lazy_mutex_init(&doc->lazy_mu);
     doc->sys = sys;
     doc->schema = (opts != NULL && opts->schema != YEPTRIS_SCHEMA_12_CORE) ? opts->schema
                                                                            : YEPTRIS_SCHEMA_12_CORE;
@@ -830,12 +946,17 @@ YEPTRIS_API void yeptris_document_free(YeptrisDocument handle) {
     if (doc->lazy_tape != NULL) { /* never materialized: free stays free */
         if (doc->lazy_kind == 1) {
             ytap_free((yep_ytape*)doc->lazy_tape);
+            yep_free(doc->sys, doc->lazy_tape);
         } else {
-            yeptris_tape_free((yeptris_json_tape*)doc->lazy_tape);
+            yeptris_json_tape* t = (yeptris_json_tape*)doc->lazy_tape;
+            int embedded = yep_json_tape_embedded(t); /* #2016: the slab owns it */
+            yeptris_tape_free(t);
+            if (!embedded) {
+                yep_free(doc->sys, t);
+            }
         }
-        yep_free(doc->sys, doc->lazy_tape);
     }
-    yep_mutex_destroy(&doc->lazy_mu);
+    yep_lazy_mutex_destroy(&doc->lazy_mu);
     yep_dom_destroy(doc->dom);
     yep_pool_destroy((yep_pool*)doc->finish_pool);
     yep_free(doc->sys, doc->transcoded);
@@ -853,10 +974,15 @@ void yep_doc_release_contents(yeptris_document* doc) {
     if (doc->lazy_tape != NULL) {
         if (doc->lazy_kind == 1) {
             ytap_free((yep_ytape*)doc->lazy_tape);
+            yep_free(doc->sys, doc->lazy_tape);
         } else {
-            yeptris_tape_free((yeptris_json_tape*)doc->lazy_tape);
+            yeptris_json_tape* t = (yeptris_json_tape*)doc->lazy_tape;
+            int embedded = yep_json_tape_embedded(t); /* #2016: the slab owns it */
+            yeptris_tape_free(t);
+            if (!embedded) {
+                yep_free(doc->sys, t);
+            }
         }
-        yep_free(doc->sys, doc->lazy_tape);
         doc->lazy_tape = NULL;
     }
     yep_dom_destroy(doc->dom);

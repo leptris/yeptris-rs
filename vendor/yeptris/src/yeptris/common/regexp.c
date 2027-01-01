@@ -1319,6 +1319,11 @@ typedef struct {
     uint16_t* stack; /* RE_MAX_INST * 2 + 2 */
     uint16_t (*ring)[RE_MAX_INST * 2];
     int* ring_n;
+    /* The frontier's live consumers (CHAR/BYTE pcs the closures marked
+     * at this frontier): the step iterates THIS list instead of scanning
+     * all RE_MAX_INST program slots per input position (#2021). */
+    uint16_t* cons;
+    int cons_n;
     int matched;
 } re_mach;
 
@@ -1365,8 +1370,14 @@ static void re_closure(re_mach* v, uint16_t seed, uint32_t pos) {
             if (ok) {
                 v->stack[st_n++] = in->x;
             }
+        } else if (in->op == RE_OP_CHAR || in->op == RE_OP_BYTE) {
+            /* a consumer: the step at `pos` evaluates it — record it in
+             * the frontier's list (each pc is marked once per (gen,pos),
+             * so the list carries no duplicates) */
+            if (v->cons_n < RE_MAX_INST) {
+                v->cons[v->cons_n++] = pc;
+            }
         }
-        /* CHAR/BYTE: consumers — the step at `pos` evaluates them */
     }
 }
 
@@ -1436,6 +1447,7 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
     uint16_t ring[5][RE_MAX_INST * 2];
     int ring_n[5] = {0, 0, 0, 0, 0};
     uint16_t stack[RE_MAX_INST * 2 + 2];
+    uint16_t cons[RE_MAX_INST];
     uint32_t gen = 1;
     memset(mark_tag, 0, sizeof(mark_tag)); /* gen 0 never matches: marks start at 1 */
     memset(ring_tag, 0, sizeof(ring_tag));
@@ -1462,6 +1474,8 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
     v.stack = stack;
     v.ring = ring;
     v.ring_n = ring_n;
+    v.cons = cons;
+    v.cons_n = 0;
 
     /* the initial closure at position 0 (MATCH reachable here is the
      * empty match) */
@@ -1469,8 +1483,17 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
     if (v.matched) {
         return 1;
     }
+    /* A program whose entry is `^` cannot match at a later start
+     * position: the unanchored restart at sp > 0 would only fail the
+     * BOL assert, so it is skipped (#2021). */
+    const int bol_entry = inst[entry].op == RE_OP_ASSERT && inst[entry].cls == RE_AS_BOL;
     for (uint32_t sp = 0; sp < s_len; sp++) {
         v.gen_at = sp;
+        /* a fresh frontier: last step's consumer list is spent (at sp 0
+         * the initial closure's list is the frontier's) */
+        if (sp > 0) {
+            v.cons_n = 0;
+        }
         /* the states that reached THIS position */
         int n0 = ring_n[0];
         for (int i = 0; i < n0; i++) {
@@ -1481,26 +1504,24 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
             }
         }
         /* the unanchored restart: the entry at every code-point boundary */
-        if (re_is_boundary(s, s_len, sp)) {
+        if (!bol_entry && sp > 0 && re_is_boundary(s, s_len, sp)) {
             re_closure(&v, (uint16_t)entry, sp);
             if (v.matched) {
                 return 1;
             }
         }
-        /* the consumers live at sp: everything the closures marked
-         * tag 2 at (gen, sp) */
+        /* the consumers live at sp: the frontier's list (CHAR/BYTE pcs
+         * the closures marked at (gen, sp)) */
         uint32_t len = 1;
         uint32_t cp = re_cp_at(s, s_len, sp, &len);
-        for (int pc = 0; pc < RE_MAX_INST; pc++) {
-            if (mark_tag[pc] != 2 || mark_gen[pc] != (uint8_t)gen || mark_pos[pc] != (uint8_t)sp) {
-                continue;
-            }
+        for (int ci = 0; ci < v.cons_n; ci++) {
+            int pc = cons[ci];
             const re_inst* in = &inst[pc];
             int hit = 0;
             uint32_t adv = 1;
             if (in->op == RE_OP_BYTE) {
                 hit = in->cls == (unsigned char)s[sp];
-            } else if (in->op == RE_OP_CHAR) {
+            } else {
                 if (ucls != NULL && ucls[in->cls] != NULL) {
                     hit = re_ranges_has(ucls[in->cls], ucls_n[in->cls], cp);
                     if (uneg != NULL && uneg[in->cls]) {
@@ -1521,8 +1542,6 @@ static int re_vm(const re_inst* inst, const uint8_t (*cls)[32], const uint32_t* 
                     }
                     adv = len;
                 }
-            } else {
-                continue;
             }
             if (hit) {
                 re_ring_push(&v, in->x, sp + adv);

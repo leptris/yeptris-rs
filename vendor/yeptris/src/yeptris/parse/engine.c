@@ -23,6 +23,7 @@
 #include "encoding/encoding.h"
 #include "engine.h"
 #include "memory/allocator.h"
+#include "memory/bounded.h" /* the bounded-parse caps (e_tag_alloc's budget) */
 #include "memory/pool.h"
 #include "parse/scalars.h"
 #include "resolve/resolver.h"
@@ -31,7 +32,6 @@
 #include <yeptris/resolve.h> /* YEPTRIS_TAG_* names (#168) */
 
 #define YEP_MAX_DEPTH 1000
-#define YEP_MAX_FOLD_LINES 8192
 #define YEP_MAX_SIMPLE_KEY                                                                         \
     1024 /* YAML 1.2: simple keys are one line,                                                    \
           * at most 1024 characters (libyaml parity) */
@@ -63,7 +63,13 @@ typedef struct e_alias_slot {
 
 struct yep_engine {
     const yep_allocator* sys;
-    yep_pool* pool; /* finish pool: folded/escaped scalar content */
+    yep_pool* pool;      /* finish pool: folded/escaped scalar content */
+    size_t tag_bytes;    /* finish-pool bytes spent on resolved-tag
+                          * compositions (e_tag_alloc; the bounded-parse
+                          * byte budget, memory/bounded.h) */
+    size_t stream_bytes; /* cumulative input bytes across this engine's
+                          * runs — the bounded-parse byte cap's basis
+                          * (one-shot: the whole input; step: the stream) */
     const char* p;
     size_t len;
     size_t pos;
@@ -116,8 +122,11 @@ struct yep_engine {
                          * uint32 key, the pad restores the geometry so the
                          * A/B isolates the logic from layout luck */
 
-    yep_fold_line fold[YEP_MAX_FOLD_LINES];
-    size_t fold_n;
+    yep_fold_line* fold; /* multi-line plain/block scalar content lines,
+                          * grown on demand (the fixed 8192-line array
+                          * failed a valid >8192-line folded scalar with
+                          * MEMORY; issue #2020) */
+    size_t fold_n, fold_cap;
 
     /* properties that belong to a value parsed on following lines */
     yep_view pend_anchor, pend_tag;
@@ -243,6 +252,31 @@ static int e_fail(yep_engine* e, yep_err_code code, size_t at) {
 static int e_fail_msg(yep_engine* e, yep_err_code code, size_t at, const char* msg) {
     yep_error_set(&e->err, code, e->line, e_col(e, at) + 1, at, "%s", msg);
     return -1;
+}
+
+/* Appends one fold line to the engine-owned array, growing it on demand
+ * (capacity survives resets and runs; freed at engine destroy). NULL
+ * with the error channel set on allocation failure. */
+static yep_fold_line* e_fold_push(yep_engine* e) {
+    if (e->fold_n == e->fold_cap) {
+        size_t ncap = e->fold_cap ? e->fold_cap * 2 : 64;
+        if (ncap > SIZE_MAX / sizeof(yep_fold_line)) {
+            e_fail(e, YEP_ERR_MEMORY, e->pos);
+            return NULL;
+        }
+        yep_fold_line* nf = yep_alloc(e->sys, ncap * sizeof(*nf));
+        if (nf == NULL) {
+            e_fail(e, YEP_ERR_MEMORY, e->pos);
+            return NULL;
+        }
+        if (e->fold_n > 0) {
+            memcpy(nf, e->fold, e->fold_n * sizeof(*nf));
+        }
+        yep_free(e->sys, e->fold);
+        e->fold = nf;
+        e->fold_cap = ncap;
+    }
+    return &e->fold[e->fold_n];
 }
 
 /* A simple key (no explicit '?') is limited to one line and 1024
@@ -988,14 +1022,14 @@ static int e_block_scalar(yep_engine* e, yep_event* ev, int parent_col) {
                 }
                 if ((int)li.indent >= content_indent) {
                     uint32_t from2 = li.offset + (uint32_t)content_indent;
-                    if (e->fold_n >= YEP_MAX_FOLD_LINES) {
-                        return e_fail(e, YEP_ERR_MEMORY, e->pos);
+                    yep_fold_line* fl = e_fold_push(e);
+                    if (fl == NULL) {
+                        return -1;
                     }
-                    e->fold[e->fold_n].content.p = e->p + from2;
-                    e->fold[e->fold_n].content.len = li.end > from2 ? li.end - from2 : 0;
-                    e->fold[e->fold_n].breaks_before =
-                        saw_content ? pending_breaks + 1 : pending_breaks;
-                    e->fold[e->fold_n].more_indented = 1;
+                    fl->content.p = e->p + from2;
+                    fl->content.len = li.end > from2 ? li.end - from2 : 0;
+                    fl->breaks_before = saw_content ? pending_breaks + 1 : pending_breaks;
+                    fl->more_indented = 1;
                     e->fold_n++;
                     saw_content = 1;
                     pending_breaks = 0;
@@ -1027,15 +1061,15 @@ static int e_block_scalar(yep_engine* e, yep_event* ev, int parent_col) {
             /* a blank line whose spaces extend past the content indent is
              * CONTENT (kept verbatim); otherwise it is a pure break */
             if (content_indent >= 0 && (int)li.indent > content_indent) {
-                if (e->fold_n >= YEP_MAX_FOLD_LINES) {
-                    return e_fail(e, YEP_ERR_MEMORY, e->pos);
+                yep_fold_line* fl = e_fold_push(e);
+                if (fl == NULL) {
+                    return -1;
                 }
-                e->fold[e->fold_n].content.p = e->p + li.offset + (uint32_t)content_indent;
-                e->fold[e->fold_n].content.len =
+                fl->content.p = e->p + li.offset + (uint32_t)content_indent;
+                fl->content.len =
                     li.end > li.offset + content_indent ? li.end - li.offset - content_indent : 0;
-                e->fold[e->fold_n].breaks_before =
-                    saw_content ? pending_breaks + 1 : pending_breaks;
-                e->fold[e->fold_n].more_indented = 1;
+                fl->breaks_before = saw_content ? pending_breaks + 1 : pending_breaks;
+                fl->more_indented = 1;
                 e->fold_n++;
                 saw_content = 1;
                 pending_breaks = 0;
@@ -1069,16 +1103,16 @@ static int e_block_scalar(yep_engine* e, yep_event* ev, int parent_col) {
             continue;
         }
         uint32_t from = li.offset + (uint32_t)content_indent;
-        if (e->fold_n >= YEP_MAX_FOLD_LINES) {
-            return e_fail(e, YEP_ERR_MEMORY, e->pos);
+        yep_fold_line* fl = e_fold_push(e);
+        if (fl == NULL) {
+            return -1;
         }
-        e->fold[e->fold_n].content.p = e->p + from;
-        e->fold[e->fold_n].content.len = li.end > from ? li.end - from : 0;
+        fl->content.p = e->p + from;
+        fl->content.len = li.end > from ? li.end - from : 0;
         /* leading blank lines belong to the block content */
-        e->fold[e->fold_n].breaks_before = saw_content ? pending_breaks + 1 : pending_breaks;
-        e->fold[e->fold_n].more_indented =
-            (int)li.indent > content_indent ||
-            (from < li.end && (e->p[from] == ' ' || e->p[from] == '\t'));
+        fl->breaks_before = saw_content ? pending_breaks + 1 : pending_breaks;
+        fl->more_indented = (int)li.indent > content_indent ||
+                            (from < li.end && (e->p[from] == ' ' || e->p[from] == '\t'));
         e->fold_n++;
         saw_content = 1;
         pending_breaks = 0;
@@ -1126,9 +1160,14 @@ static int e_plain_multiline(yep_engine* e, yep_span s0, uint32_t block_floor, y
      * decision — the rescan doubled every plain value's scan cost */
     e->fold_n = 0;
     {
-        e->fold[0].content.p = e->p + s0.start;
-        e->fold[0].content.len = s0.end - s0.start;
-        e->fold[0].breaks_before = 0;
+        yep_fold_line* f0 = e_fold_push(e);
+        if (f0 == NULL) {
+            return -1;
+        }
+        f0->content.p = e->p + s0.start;
+        f0->content.len = s0.end - s0.start;
+        f0->breaks_before = 0;
+        f0->more_indented = 0;
         e->fold_n = 1;
         if (s0.term == YEP_TERM_COMMENT) {
             e->pos = s0.end;
@@ -1199,12 +1238,14 @@ static int e_plain_multiline(yep_engine* e, yep_span s0, uint32_t block_floor, y
              * (the r102 nightly, yeptris#870). */
             continue;
         }
-        if (e->fold_n >= YEP_MAX_FOLD_LINES) {
-            return e_fail(e, YEP_ERR_MEMORY, e->pos);
+        yep_fold_line* fl = e_fold_push(e);
+        if (fl == NULL) {
+            return -1;
         }
-        e->fold[e->fold_n].content.p = e->p + s.start;
-        e->fold[e->fold_n].content.len = s.end - s.start;
-        e->fold[e->fold_n].breaks_before = breaks;
+        fl->content.p = e->p + s.start;
+        fl->content.len = s.end - s.start;
+        fl->breaks_before = breaks;
+        fl->more_indented = 0;
         e->fold_n++;
         breaks = 0;
         e->pos = s.end;
@@ -1248,6 +1289,29 @@ static int e_hex_val(unsigned char c) {
     return -1;
 }
 
+/* The bounded-parse byte budget for resolved-tag compositions (issue
+ * #2020; the formula lives in memory/bounded.h): a %TAG prefix repeated
+ * across many nodes composes one copy per node — O(input^2) bytes for a
+ * few-KiB input without a cap (a 452 KiB document reached 113 MiB and
+ * the peak scales with the prefix length). The DOM arena caps its own
+ * copies; the lazy tape route keeps the engine's finish-pool views, so
+ * the budget lives here on the same formula: 128 x the run's input
+ * + 1 MiB. Past it the parse fails YEPTRIS_ERROR_MEMORY — the status
+ * the eager DOM route already answers on the same document. */
+static char* e_tag_alloc(yep_engine* e, size_t n) {
+    if (!yep_bound_bytes_ok(e->stream_bytes, e->tag_bytes, n)) {
+        e_fail_msg(e, YEP_ERR_MEMORY, e->pos, "tag expansion exceeds the bounded-parse cap");
+        return NULL;
+    }
+    char* p = yep_pool_alloc(e->pool, n ? n : 1, 16);
+    if (p == NULL) {
+        e_fail_msg(e, YEP_ERR_MEMORY, e->pos, "tag resolution allocation failed");
+        return NULL;
+    }
+    e->tag_bytes += n;
+    return p;
+}
+
 /* Tags carry URI escapes (%XX) in every form (verbatim, !!, %TAG). */
 static yep_view e_tag_uri_decode(yep_engine* e, yep_view v) {
     const char* p = v.p;
@@ -1265,7 +1329,7 @@ static yep_view e_tag_uri_decode(yep_engine* e, yep_view v) {
     for (uint32_t i = 0; i + 2 < v.len; i++) {
         if (p[i] == '%' && e_hex_val((unsigned char)p[i + 1]) >= 0 &&
             e_hex_val((unsigned char)p[i + 2]) >= 0) {
-            char* out = yep_pool_alloc(e->pool, v.len, 16);
+            char* out = e_tag_alloc(e, v.len);
             if (out == NULL) {
                 return v;
             }
@@ -1321,7 +1385,7 @@ static yep_view e_resolve_tag_raw(yep_engine* e, yep_view tag) {
     if (tag.len >= 2 && tag.p[0] == '!' && tag.p[1] == '!' && best < 0) {
         static const char yns[] = "tag:yaml.org,2002:";
         size_t plen = sizeof(yns) - 1;
-        char* out = yep_pool_alloc(e->pool, plen + tag.len - 2, 16);
+        char* out = e_tag_alloc(e, plen + tag.len - 2);
         if (out == NULL) {
             return tag;
         }
@@ -1334,7 +1398,7 @@ static yep_view e_resolve_tag_raw(yep_engine* e, yep_view tag) {
         const yep_view* h = &e->tagmap[best].handle;
         const yep_view* pfx = &e->tagmap[best].prefix;
         size_t n = pfx->len + tag.len - h->len;
-        char* out = yep_pool_alloc(e->pool, n ? n : 1, 16);
+        char* out = e_tag_alloc(e, n);
         if (out == NULL) {
             return tag;
         }
@@ -1347,12 +1411,12 @@ static yep_view e_resolve_tag_raw(yep_engine* e, yep_view tag) {
     for (uint32_t k = 1; k + 1 < tag.len; k++) {
         if (tag.p[k] == '!') {
             yep_view h = {tag.p, k + 1};
-            char* m = yep_pool_alloc(e->pool, h.len, 16);
+            char* m = e_tag_alloc(e, h.len);
             if (m != NULL) {
                 memcpy(m, h.p, h.len);
                 yep_view hv = {m, h.len};
                 yep_view res = e_resolve_tag_raw(e, hv);
-                if (res.p == hv.p) {
+                if (res.p == hv.p && e->err.code == YEP_ERR_NONE) {
                     e->tag_undef = 1; /* e_props reports it */
                 }
             }
@@ -1363,7 +1427,11 @@ static yep_view e_resolve_tag_raw(yep_engine* e, yep_view tag) {
 }
 
 static yep_view e_resolve_tag(yep_engine* e, yep_view tag) {
-    return e_tag_uri_decode(e, e_resolve_tag_raw(e, tag));
+    yep_view raw = e_resolve_tag_raw(e, tag);
+    if (e->err.code != YEP_ERR_NONE) {
+        return raw; /* the bounded-parse cap or pool OOM: the caller sees e->err */
+    }
+    return e_tag_uri_decode(e, raw);
 }
 
 /* Parses &anchor / !tag runs at the cursor into *anchor / *tag. A node
@@ -1530,6 +1598,9 @@ static void e_props_ex(yep_engine* e, yep_view* anchor, yep_view* tag, int* have
             }
             yep_view raw = {e->p + start, (uint32_t)(e->pos - start)};
             *tag = e_resolve_tag(e, raw);
+            if (e->err.code != YEP_ERR_NONE) {
+                return; /* the bounded-parse cap or pool OOM: the caller sees e->err */
+            }
             if (e->tag_undef) {
                 e->tag_undef = 0;
                 e_fail(e, YEP_ERR_UNEXPECTED, start);
@@ -1971,13 +2042,15 @@ static int e_flow_node(yep_engine* e, yep_event* ev, int json_prev) {
         if (s.end == s.start && e->fold_n == 0) {
             return 0; /* empty token: separator/close comes next */
         }
-        if (e->fold_n >= YEP_MAX_FOLD_LINES) {
-            return e_fail(e, YEP_ERR_MEMORY, e->pos);
-        }
         if (s.end > s.start) {
-            e->fold[e->fold_n].content.p = e->p + s.start;
-            e->fold[e->fold_n].content.len = s.end - s.start;
-            e->fold[e->fold_n].breaks_before = (e->fold_n == 0) ? 0 : flow_breaks;
+            yep_fold_line* fl = e_fold_push(e);
+            if (fl == NULL) {
+                return -1;
+            }
+            fl->content.p = e->p + s.start;
+            fl->content.len = s.end - s.start;
+            fl->breaks_before = (e->fold_n == 0) ? 0 : flow_breaks;
+            fl->more_indented = 0;
             e->fold_n++;
         }
         if (s.term == YEP_TERM_EOL || s.term == YEP_TERM_COMMENT) {
@@ -5371,6 +5444,28 @@ void yep_engine_front_done(yep_engine* e) {
     e->front_done = 1;
 }
 
+/* The UTF-8 charset gate (issue #2020): well-formed UTF-8 and the YAML
+ * c-printable set — the law parse.c's parse_frontend has always applied
+ * to the DOM parse route. The one-shot event faces (push, pull,
+ * iterparse, the schema walk, the differential dumper) and the
+ * recorder's per-document slices ride the engine's own front-end, so
+ * the gate lives here too: every face must answer the parse route's
+ * YEPTRIS_ERROR_ENCODING on the same bad bytes (a raw NUL, DEL, C1
+ * control, surrogate or overlong sequence never reaches a sink). Pure
+ * gate-safe bytes (ASCII without controls) skip the validator. */
+static int e_utf8_charset_gate(yep_engine* e, const char* p, size_t len) {
+    if (len == 0 || !yep_text_active()->gate_scan(p, len)) {
+        return 1;
+    }
+    size_t verr = 0;
+    if (!yep_printable_validate((const unsigned char*)p, len, &verr)) {
+        yep_error_set(&e->err, YEP_ERR_ENCODING, 1, 1, verr,
+                      "ill-formed or non-printable UTF-8 at byte %zu", verr);
+        return 0;
+    }
+    return 1;
+}
+
 int yep_engine_run(yep_engine* e, const char* buf, size_t len, const yep_sink* sink) {
     /* the encoding front-end every raw byte-taking entry owns (push,
      * pull, schema, iterparse's first chunk, the libyaml differential):
@@ -5407,6 +5502,8 @@ int yep_engine_run(yep_engine* e, const char* buf, size_t len, const yep_sink* s
             }
             data = (const char*)e->enc_buf;
             data_len = tlen;
+        } else if (!e_utf8_charset_gate(e, data, data_len)) {
+            return -1;
         }
     }
     return engine_run_impl(e, data, data_len, sink, 1, 1);
@@ -5426,6 +5523,7 @@ void yep_engine_destroy(yep_engine* e) {
     yep_free(e->sys, e->anchor_placed);
     yep_free(e->sys, e->norm_buf);
     yep_free(e->sys, e->enc_buf);
+    yep_free(e->sys, e->fold);
     yep_pool_destroy(e->pool);
     yep_free(e->sys, e);
 }
@@ -5556,7 +5654,7 @@ static int step_bs_header(const char* p, size_t len, size_t i) {
  * scan re-reads them with context. */
 static size_t step_scan(yep_stepstate* st) {
     const char* p = st->buf;
-    size_t last_cut = 0;
+    size_t first_cut = 0;
     size_t hold = st->len;
     size_t i = st->scanned;
     for (; i < st->len; i++) {
@@ -5907,6 +6005,7 @@ static size_t step_scan(yep_stepstate* st) {
                          * without the state the fold's content
                          * poisons the quote/flow tracking (the
                          * nightly's run 38352718743). */
+                        int was_bs_open = st->bs_open;
                         if (!st->bs_open) {
                             size_t k2 = i + 3;
                             while (k2 < st->len && (p[k2] == ' ' || p[k2] == '\t')) {
@@ -5936,8 +6035,26 @@ static size_t step_scan(yep_stepstate* st) {
                             }
                             prev_pct = p[ls] == '%';
                         }
-                        if (st->saw_directive == 0 && i > 0 && !st->bs_open && !prev_pct) {
-                            last_cut = i; /* interior document boundary */
+                        if (first_cut == 0 && st->saw_directive == 0 && i > 0 && !was_bs_open &&
+                            !prev_pct) {
+                            /* the FIRST interior document boundary (issue
+                             * #2020): the cut set is then a function of the
+                             * bytes alone, never of how the transport split
+                             * them, so a whole-buffer feed and any chunked
+                             * feed parse and validate the same document
+                             * slices (fuzz_feed's transport-invariance law
+                             * under the per-slice charset gate). The cut at
+                             * THIS marker asks whether a block scalar was
+                             * already open (never: an open scalar's lines
+                             * are consumed earlier) — not whether this
+                             * marker's own line opens one ('--- |'): the
+                             * lookahead for that rides bytes a chunk
+                             * boundary may not have delivered yet, and the
+                             * whole-buffer scan saw '|' where the chunked
+                             * one saw '--- ' and cut where the whole scan
+                             * could not (nightly crash-124b6d9a, fuzz_feed
+                             * whole st=4 / chunked st=1) */
+                            first_cut = i;
                         }
                         st->saw_directive = 0; /* this --- owns the directives */
                     }
@@ -5946,7 +6063,7 @@ static size_t step_scan(yep_stepstate* st) {
         }
     }
     st->scanned = hold < st->len ? hold : st->len;
-    return last_cut;
+    return first_cut;
 }
 
 int yep_engine_step(yep_engine* e, const char* chunk, size_t len, int final, const yep_sink* sink) {
@@ -5967,7 +6084,14 @@ int yep_engine_step(yep_engine* e, const char* chunk, size_t len, int final, con
         memset(e->step, 0, sizeof(yep_stepstate));
     }
     yep_stepstate* st = e->step;
-    st->tok_start = 1; /* the buffer starts at a line start */
+    if (st->scanned == 0) {
+        st->tok_start = 1; /* a fresh buffer starts at a line start; a
+                            * resume keeps the carried scanner state
+                            * (forcing 1 opened a quote at a mid-plain '"'
+                            * on the next chunk and stalled every later
+                            * cut — the #2020 charset gate made the lost
+                            * cuts a visible whole/chunked divergence) */
+    }
     if (st->nctx.started == 0) {
         st->nctx.tok_start = 1; /* the stream's first walk: the same
                                  * fresh state the one-shot starts */
@@ -6022,10 +6146,19 @@ int yep_engine_step(yep_engine* e, const char* chunk, size_t len, int final, con
             return 0; /* the head may still complete a BOM: hold */
         }
     }
-    if (!final) {
+    /* The scanner's safe cuts drain complete documents. The final feed
+     * runs the same loop (issue #2020): the per-slice charset gate and
+     * the per-slice parse must not depend on where the transport split
+     * the bytes, so a whole-buffer feed and a chunked feed cut at the
+     * same markers and validate the same slices (fuzz_feed's
+     * whole/chunked equality). */
+    for (;;) {
         size_t cut = step_scan(st);
         if (cut == 0 || cut >= st->len) {
-            return 0; /* no complete document yet */
+            break;
+        }
+        if (!e_utf8_charset_gate(e, st->buf, cut)) {
+            return -1;
         }
         e->line_base = st->line_base;
         int rc = engine_run_impl(e, st->buf, cut, sink, !st->started, 0);
@@ -6037,15 +6170,32 @@ int yep_engine_step(yep_engine* e, const char* chunk, size_t len, int final, con
         memmove(st->buf, st->buf + cut, st->len - cut);
         st->len -= cut;
         st->scanned = 0;
-        /* the tail began at a --- line in a clean state */
+        /* the tail began at a --- line in a clean state: every scanner
+         * flag resets to its fresh-buffer value (bytes past the cut were
+         * scanned for the cut decision; none of that state describes the
+         * tail) — nctx is the normalizer's carried context and stays */
         st->in_flow = 0;
         st->quote = 0;
         st->in_verbatim = 0;
         st->in_comment = 0;
         st->saw_directive = 0;
-        return 0;
+        st->bs_open = 0;
+        st->bs_indent = 0;
+        st->word_led = 0;
+        st->at_break = 0;
+        st->tok_start = 1;
+    }
+    if (!final) {
+        return 0; /* no complete document yet */
     }
     /* final: parse everything that remains and close the stream */
+    if (!e_utf8_charset_gate(e, st->buf, st->len)) {
+        yep_free(e->sys, st->buf);
+        yep_free(e->sys, st);
+        e->step = NULL;
+        e->line_base = 0;
+        return -1;
+    }
     e->line_base = st->line_base;
     int rc = engine_run_impl(e, st->buf, st->len, sink, !st->started, 1);
     yep_free(e->sys, st->buf);
@@ -6075,6 +6225,7 @@ static int engine_run_impl(yep_engine* e, const char* buf, size_t len, const yep
     yep_norm_ctx* nctx = e->step != NULL ? &((yep_stepstate*)e->step)->nctx : NULL;
     e->p = e_normalize_breaks(e, buf, len, &norm_len, nctx);
     e->len = norm_len;
+    e->stream_bytes += norm_len; /* the bounded-parse cap's cumulative basis */
     e->pos = 0;
     e->line = 1 + e->line_base;
     e->line_base = 0;

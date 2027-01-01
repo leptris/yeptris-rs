@@ -40,6 +40,24 @@ typedef struct yep_carve yep_carve;
  * NULL on allocation failure. */
 yep_carve* yep_carve_reserve(size_t payload);
 
+/* The header's byte size (a multiple of YEP_CARVE_ALIGN, so the payload
+ * keeps the base's alignment): a caller that owns one contiguous slab
+ * (the small-JSON document route, #2016) reserves this much before the
+ * payload and wraps the storage with yep_carve_init_inline. */
+size_t yep_carve_header_size(void);
+
+/* Wraps CALLER-OWNED storage as a carve: `base` must be aligned for
+ * every type the payload carries (16-byte aligned on every 64-bit
+ * target malloc is) and hold at least yep_carve_header_size() + payload
+ * bytes. The payload follows the header exactly as a reserved carve's
+ * does. yep_carve_release frees the auxiliary chain but NEVER the base
+ * — the slab's owner frees it once (the document, in one call). */
+yep_carve* yep_carve_init_inline(void* base, size_t payload);
+
+/* Nonzero when the carve lives in caller-owned storage (release leaves
+ * the base alone). */
+int yep_carve_is_inline(const yep_carve* c);
+
 /* The payload base (NULL only for a NULL carve). */
 void* yep_carve_ptr(yep_carve* c);
 

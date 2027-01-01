@@ -935,23 +935,207 @@ static int dom_sink_int(void* dp, int negative, uint64_t mag, int is_key, const 
     return dom_place(d, id) == 0;
 }
 
+static uint32_t cbor_fmt_float(double dv, char* buf) {
+    if (dv != dv) {
+        memcpy(buf, "NaN", 3);
+        return 3;
+    }
+    if (dv > 1.7976931348623157e308) {
+        memcpy(buf, "Infinity", 8);
+        return 8;
+    }
+    if (dv < -1.7976931348623157e308) {
+        memcpy(buf, "-Infinity", 9);
+        return 9;
+    }
+    return (uint32_t)yep_d2s_shortest(dv, buf);
+}
+
 static int dom_sink_float(void* dp, double dv, int is_key, const char* tag, uint32_t tag_len) {
     char buf[48];
     (void)is_key;
-    uint32_t n;
-    if (dv != dv) {
-        memcpy(buf, "NaN", 3);
-        n = 3;
-    } else if (dv > 1.7976931348623157e308) {
-        memcpy(buf, "Infinity", 8);
-        n = 8;
-    } else if (dv < -1.7976931348623157e308) {
-        memcpy(buf, "-Infinity", 9);
-        n = 9;
-    } else {
-        n = (uint32_t)yep_d2s_shortest(dv, buf);
-    }
+    uint32_t n = cbor_fmt_float(dv, buf);
     return dom_sink_text(dp, buf, n, YEPTRIS_TAG_FLOAT, is_key, tag, tag_len);
+}
+
+/* ---- the fused definite-map pair (#2018) -----------------------------
+ *
+ * The #1935 sink arms build one scalar at a time; a definite map's hot
+ * shape is a text key and a scalar value back to back. This pair arm
+ * parses both plain scalars ahead (no tags, no containers, no
+ * indefinite lengths, no arena touch), then hands the DOM builder
+ * dom_raw_pair: two nodes composed whole and linked under the mapping
+ * in one round-trip, with the frame's pair counters stepped once. Any
+ * shape outside the plain set declines untouched and the ordinary
+ * grammar loop answers it — the bytes and the tree are the generic
+ * path's by construction. Strict mode skips the arm (its minimality
+ * gates live in cbor_arg). */
+
+typedef struct {
+    uint8_t kind; /* 0 = borrowed input span, 1 = rendered text in tmp */
+    uint8_t style;
+    uint8_t implicit;
+    uint8_t tag_id;
+    const unsigned char* p;
+    uint32_t n;
+    size_t next;
+} cbor_pscalar;
+
+static inline int cbor_plain_scalar(yep_cdec* c, size_t i, cbor_pscalar* out, char* tmp) {
+    const unsigned char* p = c->p;
+    if (i >= c->len) {
+        return 0;
+    }
+    uint8_t ib = p[i++];
+    uint8_t mt = ib >> 5;
+    uint8_t ai = ib & 0x1F;
+    if (mt == 4 || mt == 5 || mt == 6 || ai == 31 || ai >= 28) {
+        return 0;
+    }
+    uint64_t arg = ai;
+    if (ai >= 24) {
+        static const uint8_t nbytes[4] = {1, 2, 4, 8};
+        size_t nb = nbytes[ai - 24];
+        if (c->len - i < nb) {
+            return 0;
+        }
+        arg = 0;
+        for (size_t k = 0; k < nb; k++) {
+            arg = (arg << 8) | p[i + k];
+        }
+        i += nb;
+    }
+    out->p = NULL;
+    out->n = 0;
+    out->style = YEP_STYLE_PLAIN;
+    out->implicit = 1;
+    out->tag_id = 0;
+    switch (mt) {
+    case 0:
+        if (arg > (uint64_t)INT64_MAX) {
+            return 0; /* beyond int64: the generic float-text arm owns it */
+        }
+        out->kind = 1;
+        out->n = cbor_u64dec(arg, tmp);
+        out->p = (const unsigned char*)tmp;
+        out->tag_id = YEPTRIS_TAG_INT;
+        out->next = i;
+        return 1;
+    case 1:
+        if (arg > (uint64_t)INT64_MAX + 1) {
+            return 0;
+        }
+        out->kind = 1;
+        tmp[0] = '-';
+        out->n = 1 + cbor_u64dec(arg + 1, tmp + 1);
+        out->p = (const unsigned char*)tmp;
+        out->tag_id = YEPTRIS_TAG_INT;
+        out->next = i;
+        return 1;
+    case 2:
+    case 3:
+        if (arg > c->len - i) {
+            return 0;
+        }
+        if (mt == 3 && !yep_utf8_span_ok(p + i, (size_t)arg, p + c->len)) {
+            return 0; /* the generic path reports the encoding error */
+        }
+        out->kind = 0;
+        out->style = YEP_STYLE_DOUBLE_QUOTED;
+        out->implicit = 0;
+        out->p = p + i;
+        out->n = (uint32_t)arg;
+        out->next = i + (size_t)arg;
+        return 1;
+    default: /* 7 */
+        if (ai == 20) {
+            memcpy(tmp, "false", 5);
+            out->n = 5;
+            out->tag_id = YEPTRIS_TAG_BOOL;
+        } else if (ai == 21) {
+            memcpy(tmp, "true", 4);
+            out->n = 4;
+            out->tag_id = YEPTRIS_TAG_BOOL;
+        } else if (ai == 22) {
+            memcpy(tmp, "null", 4);
+            out->n = 4;
+            out->tag_id = YEPTRIS_TAG_NULL;
+        } else if (ai == 23) {
+            memcpy(tmp, "undefined", 9);
+            out->n = 9;
+        } else if (ai < 20) {
+            memcpy(tmp, "simple(", 7);
+            out->n = 7 + cbor_u64dec(ai, tmp + 7);
+            tmp[out->n++] = ')';
+        } else if (ai == 24) {
+            uint8_t v = p[i++];
+            if (v < 32) {
+                return 0;
+            }
+            memcpy(tmp, "simple(", 7);
+            out->n = 7 + cbor_u64dec(v, tmp + 7);
+            tmp[out->n++] = ')';
+        } else if (ai == 25) {
+            if (c->len - i < 2) {
+                return 0;
+            }
+            uint16_t h = (uint16_t)((p[i] << 8) | p[i + 1]);
+            i += 2;
+            out->n = cbor_fmt_float(cbor_half(h), tmp);
+            out->tag_id = YEPTRIS_TAG_FLOAT;
+        } else if (ai == 26) {
+            if (c->len - i < 4) {
+                return 0;
+            }
+            uint32_t w = ((uint32_t)p[i] << 24) | ((uint32_t)p[i + 1] << 16) |
+                         ((uint32_t)p[i + 2] << 8) | (uint32_t)p[i + 3];
+            i += 4;
+            float f;
+            memcpy(&f, &w, sizeof(f));
+            out->n = cbor_fmt_float((double)f, tmp);
+            out->tag_id = YEPTRIS_TAG_FLOAT;
+        } else { /* 27 */
+            if (c->len - i < 8) {
+                return 0;
+            }
+            uint64_t w = 0;
+            for (int k = 0; k < 8; k++) {
+                w = (w << 8) | p[i + (size_t)k];
+            }
+            i += 8;
+            double dv;
+            memcpy(&dv, &w, sizeof(dv));
+            out->n = cbor_fmt_float(dv, tmp);
+            out->tag_id = YEPTRIS_TAG_FLOAT;
+        }
+        out->kind = 1;
+        out->p = (const unsigned char*)tmp;
+        out->next = i;
+        return 1;
+    }
+}
+
+static int cbor_fused_pair(yep_cdec* c) {
+    yep_dom* d = (yep_dom*)c->s->ctx;
+    if (d == NULL || d->depth == 0 || d->oom || d->ncap - d->ncount < 2) {
+        return 0;
+    }
+    char kbuf[48], vbuf[48];
+    cbor_pscalar ks, vs;
+    if (!cbor_plain_scalar(c, c->i, &ks, kbuf)) {
+        return 0;
+    }
+    if (ks.kind != 0 || ks.style != YEP_STYLE_DOUBLE_QUOTED) {
+        return 0; /* only text keys: lenient non-text keys and strict gates use the grammar */
+    }
+    if (!cbor_plain_scalar(c, ks.next, &vs, vbuf)) {
+        return 0;
+    }
+    if (!dom_raw_pair(d, ks.p, ks.n, vs.p, vs.n, vs.kind == 0, vs.style, vs.implicit, vs.tag_id)) {
+        return 0;
+    }
+    c->i = vs.next;
+    return 1;
 }
 
 static const yep_cbor_sink yep_cbor_dom_sink_impl = {
@@ -1035,6 +1219,12 @@ static int cbor_decode_run(const unsigned char* p, size_t len, int strict, size_
             }
         }
         size_t parent = (size_t)(c.depth - 1);
+        if (c.dom && !c.strict && fr->is_map && fr->rem != YEP_CBOR_INDEF && fr->rem >= 2 &&
+            (fr->consumed & 1u) == 0 && cbor_fused_pair(&c)) {
+            c.frame[parent].consumed += 2;
+            c.frame[parent].rem -= 2;
+            continue;
+        }
         int st = cbor_item(&c);
         if (st == 0) {
             rc = (int)c.status;
@@ -1077,7 +1267,7 @@ static YeptrisDocument cbor_wrap(yep_dom* dom, const void* buf, const yep_alloca
         yep_dom_destroy(dom);
         return NULL;
     }
-    yep_mutex_init(&d->lazy_mu);
+    yep_lazy_mutex_init(&d->lazy_mu);
     d->dom = dom;
     d->sys = sys;
     d->schema = YEPTRIS_SCHEMA_12_CORE;
@@ -1202,7 +1392,7 @@ YEPTRIS_API YeptrisDocument yeptris_cbor_decode(const void* buf, size_t len, uin
         }
         return NULL;
     }
-    yep_mutex_init(&doc->lazy_mu);
+    yep_lazy_mutex_init(&doc->lazy_mu);
     doc->dom = dom;
     doc->sys = sys;
     doc->schema = YEPTRIS_SCHEMA_12_CORE; /* CBOR's model is the core schema */

@@ -1329,19 +1329,19 @@ YEPTRIS_API YeptrisStatus yeptris_document_jmespath_eval(YeptrisDocument doc,
     /* a document that still carries its lazy JSON tape answers on the
      * tape with no materialization; the lock keeps a concurrent first
      * touch from dropping the tape under the walk */
-    yep_mutex_lock(&d->lazy_mu);
+    yep_lazy_mutex_lock(&d->lazy_mu);
     if (d->dom == NULL && d->lazy_kind == 0 && d->lazy_tape != NULL) {
         const yeptris_json_tape* t = (const yeptris_json_tape*)d->lazy_tape;
         YeptrisStatus st = yq_eval_tape(t, expr, out);
-        yep_mutex_unlock(&d->lazy_mu);
+        yep_lazy_mutex_unlock(&d->lazy_mu);
         return st;
     }
-    yep_mutex_unlock(&d->lazy_mu);
+    yep_lazy_mutex_unlock(&d->lazy_mu);
     yep_dom* dom = yep_doc_dom(d);
     if (dom == NULL) {
-        yep_mutex_lock(&d->lazy_mu);
+        yep_lazy_mutex_lock(&d->lazy_mu);
         int pending = d->lazy_tape != NULL;
-        yep_mutex_unlock(&d->lazy_mu);
+        yep_lazy_mutex_unlock(&d->lazy_mu);
         if (pending) {
             yep_error_set(yep_error_tls(), YEP_ERR_JMESPATH, 0, 0, 0, "out of memory");
             return YEPTRIS_ERROR_MEMORY;

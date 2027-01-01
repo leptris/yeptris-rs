@@ -55,11 +55,13 @@ set(YEPTRIS_SOURCES
     yeptris/validate/validate.c
     yeptris/validate/compile.c
     yeptris/validate/resources.c
+    yeptris/validate/kwindex.c
     yeptris/validate/jsonschema.c
     yeptris/validate/registry.c
     yeptris/validate/output.c
     yeptris/validate/format.c
     yeptris/validate/stream.c
+    yeptris/validate/jsstream.c
     yeptris/tape.c
     yeptris/plan.c
 
@@ -71,6 +73,7 @@ set(YEPTRIS_SOURCES
     yeptris/emit/style.c
     yeptris/emit/writer.c
     yeptris/emit/tape_json.c
+    yeptris/emit/ytape_emit.c
     yeptris/emit/emit.c
     yeptris/emit/float/print.c
     yeptris/emit/float/dragon.c
@@ -89,7 +92,8 @@ set(YEPTRIS_SOURCES
 
 if(YEPTRIS_WITH_CBOR)
     list(APPEND YEPTRIS_SOURCES yeptris/cbor/decode.c yeptris/cbor/encode.c
-        yeptris/cbor/from_marshal.c yeptris/cbor/diag.c yeptris/cbor/diag_parse.c)
+        yeptris/cbor/from_marshal.c yeptris/cbor/diag.c yeptris/cbor/diag_parse.c
+        yeptris/cddl/parse.c yeptris/cddl/validate.c)
 endif()
 
 if(YEPTRIS_WITH_MSGPACK)
@@ -141,6 +145,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$" OR
 elseif((CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
     CMAKE_OSX_ARCHITECTURES MATCHES "arm64") AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
     list(APPEND YEPTRIS_SOURCES yeptris/common/simd_text_neon.c)
+endif()
+
+# wasm SIMD128 TU (issue #2016): the emscripten build compiles it with
+# -msimd128 (__wasm_simd128__) to expose the wasm kernel table; without
+# the flag the TU is guard-empty and the dispatch stays scalar. The
+# yeptris-ts bundle globs the sources and picks the file up either way.
+if(EMSCRIPTEN)
+    list(APPEND YEPTRIS_SOURCES yeptris/common/simd_text_wasm.c)
 endif()
 
 set(YEPTRIS_PUBLIC_HEADERS

@@ -217,6 +217,31 @@ static ptrdiff_t yep_neon_qbc_find(const char* s, size_t len) {
     return r < 0 ? r : (ptrdiff_t)i + r;
 }
 
+/* The JSON string-arm stop scan (#2016): qbc_find plus the optional
+ * high-byte stop (reject_high — the clean_only route's non-ASCII
+ * decline). The high class is the unsigned v >= 0x80 compare, masked
+ * by an all-ones selector when reject_high is set so the chunk loop
+ * stays branchless. */
+static ptrdiff_t yep_neon_json_str_find(const char* s, size_t len, int reject_high) {
+    size_t i = 0;
+    const uint8x16_t dq = vdupq_n_u8('"');
+    const uint8x16_t bs = vdupq_n_u8('\\');
+    const uint8x16_t k20 = vdupq_n_u8(0x20);
+    const uint8x16_t k80 = vdupq_n_u8(0x80);
+    const uint8x16_t hsel = vdupq_n_u8(reject_high ? 0xFF : 0);
+    for (; i + YEP_NEON_CHUNK <= len; i += YEP_NEON_CHUNK) {
+        uint8x16_t v = yep_neon_load(s + i);
+        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, dq), vceqq_u8(v, bs)), vcltq_u8(v, k20));
+        m = vorrq_u8(m, vandq_u8(vcgeq_u8(v, k80), hsel));
+        uint16_t bits = yep_neon_bits(m);
+        if (bits != 0) {
+            return (ptrdiff_t)(i + (size_t)__builtin_ctz((uint32_t)bits));
+        }
+    }
+    ptrdiff_t r = yep_text_json_str_find_scalar(s + i, len - i, reject_high);
+    return r < 0 ? r : (ptrdiff_t)i + r;
+}
+
 static ptrdiff_t yep_neon_quote_scan(const char* s, size_t len, char q, int* has_escape) {
     int esc = 0;
     size_t i = 0;
@@ -818,6 +843,7 @@ const yep_text_kernels yep_text_kernels_neon = {
     yep_text_json_chunk_neon,
     yep_text_json_stage1_neon,
     yep_text_json_stage1_masks_neon,
+    yep_neon_json_str_find,
 };
 
 #endif /* YEP_ARCH_AARCH64 */

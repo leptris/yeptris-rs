@@ -143,6 +143,9 @@ YEPTRIS_API YeptrisStatus yeptris_push_parse(const char* buf, size_t len, yeptri
     if (err_code == YEP_ERR_MEMORY) {
         return YEPTRIS_ERROR_MEMORY;
     }
+    if (err_code == YEP_ERR_ENCODING) {
+        return YEPTRIS_ERROR_ENCODING; /* the pull face's mapping (issue #2020) */
+    }
     if (err_code == YEP_ERR_NONE) {
         yep_error_set(yep_error_tls(), YEP_ERR_ABORTED, p.abort_line, p.abort_col, 0,
                       "parse aborted by the event callback at %u:%u", p.abort_line, p.abort_col);

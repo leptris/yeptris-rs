@@ -304,7 +304,10 @@ struct yeptris_plan_result {
     size_t rows;
     size_t ncols;
     yep_result_col* cols;
-    void* block; /* one carved allocation backs every array */
+    void* block;     /* one carved allocation backs every array */
+    const char* src; /* tape leg: the source buffer the raw str spans
+                        index (borrowed; NULL on the DOM leg, whose
+                        str lane is the decoded views array) */
 };
 
 /* Copies `len` bytes from the spec view into a NUL-terminated alloc. */
@@ -722,11 +725,14 @@ static yeptris_plan_result* plan_result_carve(const yeptris_plan* plan, size_t r
         case YEP_PLAN_STR:
             if (dom_views) {
                 col->views = (yeptris_plan_str*)p;
+                memset(col->views, 0, e * sizeof(yeptris_plan_str));
                 p += align8(e * sizeof(yeptris_plan_str));
             } else {
                 col->offs = (uint32_t*)p;
+                memset(col->offs, 0, e * sizeof(uint32_t));
                 p += align8(e * sizeof(uint32_t));
                 col->lens = (uint32_t*)p;
+                memset(col->lens, 0, e * sizeof(uint32_t));
                 p += align8(e * sizeof(uint32_t));
             }
             break;
@@ -1518,6 +1524,7 @@ yeptris_tape_plan_walk(const yeptris_json_tape* tape, const yeptris_plan* plan, 
     if (r == NULL) {
         return NULL;
     }
+    r->src = (const char*)tape->_src;
 
     /* pass two: fill. Each row map is evaluated per column against its
      * compiled path; unplanned fields are never touched or allocated. */
@@ -2179,6 +2186,54 @@ YEPTRIS_API const uint32_t* yeptris_plan_result_str_lens(const yeptris_plan_resu
         return NULL;
     }
     return r->cols[col].lens;
+}
+
+YEPTRIS_API YeptrisStatus yeptris_plan_result_str_view(const yeptris_plan_result* r, size_t col,
+                                                       size_t entry, YeptrisStringView* out) {
+    if (out == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (r == NULL || col >= r->ncols) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    const yep_result_col* c = &r->cols[col];
+    if (c->kind != YEP_PLAN_STR || entry >= c->entries) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    if (c->views != NULL) {
+        /* the DOM leg: the document's own decoded scalar, borrowed */
+        const yeptris_plan_str* v = &c->views[entry];
+        out->p = v->len ? v->p : NULL;
+        out->len = v->len;
+        return YEPTRIS_OK;
+    }
+    /* the tape leg: offs/lens are the raw JSON string spans (escapes
+     * intact) into the tape's source */
+    uint32_t off = c->offs[entry];
+    uint32_t len = c->lens[entry];
+    if (len == 0) {
+        return YEPTRIS_OK;
+    }
+    const char* src = r->src;
+    if (src == NULL) {
+        return YEPTRIS_ERROR_ARG;
+    }
+    const char* p = src + off;
+    if (memchr(p, '\\', len) == NULL) {
+        out->p = p; /* zero-copy: the raw span IS the decoded string */
+        out->len = len;
+        return YEPTRIS_OK;
+    }
+    char* dst = (char*)malloc(len);
+    if (dst == NULL) {
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    uint32_t n = yep_finish_double_into(src, off, off + len, dst, len);
+    out->p = dst;
+    out->len = n;
+    out->owned = 1;
+    return YEPTRIS_OK;
 }
 
 YEPTRIS_API const uint32_t* yeptris_plan_result_seq_offs(const yeptris_plan_result* r, size_t col) {

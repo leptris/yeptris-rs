@@ -22,29 +22,31 @@ typedef struct yeptris_document {
                                 * conditioned on it (TODO.restructure/32) */
     unsigned char* transcoded; /* owned when non-NULL */
     size_t transcoded_len;
-    const char* input;     /* borrowed input (lifetime documentation) */
-    void* finish_pool;     /* engine finish pool: resolved tags, folded and
-                              escaped scalars outlive the engine through the
-                              document */
-    void* lazy_tape;       /* #342 slice 2: the parsed tape when the tree is
-                            * deferred (gate-clean strict JSON; #378: the YAML
-                            * record tape). dom==NULL until the first tree
-                            * access materializes; freed with the document.
-                            * void* to avoid a header cycle — parse.c casts
-                            * per lazy_kind */
-    int lazy_kind;         /* 0 = none/json (yeptris_json_tape), 1 = yaml
-                            * (yep_ytape) — every constructor must set it
-                            * (the field-by-field ctor trap) */
-    yep_mutex_raw lazy_mu; /* materialization lock: the first tree
-                            * access builds; concurrent first accesses
-                            * wait (read-only sharing stays lock-free
-                            * once dom is set — every constructor must
-                            * yep_mutex_init it, the ctor trap) */
-    int lazy_input_ascii;  /* #1490: the parse's column fact for the
-                            * lazy tape, handed to the dom at
-                            * materialization (parse.c's encoding gate).
-                            * Every constructor must set it (0 =
-                            * conservative, like the ctor trap above). */
+    const char* input;      /* borrowed input (lifetime documentation) */
+    void* finish_pool;      /* engine finish pool: resolved tags, folded and
+                               escaped scalars outlive the engine through the
+                               document */
+    void* lazy_tape;        /* #342 slice 2: the parsed tape when the tree is
+                             * deferred (gate-clean strict JSON; #378: the YAML
+                             * record tape). dom==NULL until the first tree
+                             * access materializes; freed with the document.
+                             * void* to avoid a header cycle — parse.c casts
+                             * per lazy_kind */
+    int lazy_kind;          /* 0 = none/json (yeptris_json_tape), 1 = yaml
+                             * (yep_ytape) — every constructor must set it
+                             * (the field-by-field ctor trap) */
+    yep_lazy_mutex lazy_mu; /* materialization lock: the first tree
+                             * access builds; concurrent first accesses
+                             * wait (read-only sharing stays lock-free
+                             * once dom is set — every constructor must
+                             * yep_lazy_mutex_init it, the ctor trap).
+                             * Lazy init (#2016): the parse+free lane
+                             * never touches the pthread mutex inside */
+    int lazy_input_ascii;   /* #1490: the parse's column fact for the
+                             * lazy tape, handed to the dom at
+                             * materialization (parse.c's encoding gate).
+                             * Every constructor must set it (0 =
+                             * conservative, like the ctor trap above). */
 } yeptris_document;
 
 /* Node handle: a (document, node-id) pair so nodes stay usable even if

@@ -152,6 +152,32 @@ static ptrdiff_t yep_avx2_qbc_find(const char* s, size_t len) {
     return r < 0 ? r : (ptrdiff_t)i + r;
 }
 
+/* The JSON string-arm stop scan (#2016): qbc_find plus the optional
+ * high-byte stop (reject_high — the clean_only route's non-ASCII
+ * decline). The high class is the movemask sign bit: masking v with
+ * the all-ones selector when reject_high is set (zero otherwise) folds
+ * it into the same mm256_movemask_epi8 — branchless over the chunk. */
+static ptrdiff_t yep_avx2_json_str_find(const char* s, size_t len, int reject_high) {
+    size_t i = 0;
+    const __m256i dq = _mm256_set1_epi8('"');
+    const __m256i bs = _mm256_set1_epi8('\\');
+    const __m256i c1f = _mm256_set1_epi8(0x1F);
+    const __m256i hsel = _mm256_set1_epi8(reject_high ? (char)-1 : (char)0);
+    for (; i + YEP_AVX2_CHUNK <= len; i += YEP_AVX2_CHUNK) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(s + i));
+        __m256i m =
+            _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, dq), _mm256_cmpeq_epi8(v, bs)),
+                            _mm256_cmpeq_epi8(_mm256_min_epu8(v, c1f), v));
+        m = _mm256_or_si256(m, _mm256_and_si256(v, hsel));
+        uint32_t bits = (uint32_t)_mm256_movemask_epi8(m);
+        if (bits != 0) {
+            return (ptrdiff_t)(i + (size_t)yep_ctz32(bits));
+        }
+    }
+    ptrdiff_t r = yep_text_json_str_find_scalar(s + i, len - i, reject_high);
+    return r < 0 ? r : (ptrdiff_t)i + r;
+}
+
 static ptrdiff_t yep_avx2_quote_scan(const char* s, size_t len, char q, int* has_escape) {
     int esc = 0;
     size_t i = 0;
@@ -677,6 +703,7 @@ const yep_text_kernels yep_text_kernels_avx2 = {
     yep_text_json_chunk_avx2,
     yep_text_json_stage1_avx2,
     yep_text_json_stage1_masks_avx2,
+    yep_avx2_json_str_find,
 };
 
 #endif /* YEP_ARCH_X86 */

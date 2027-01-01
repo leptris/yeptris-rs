@@ -5,9 +5,11 @@
  * pull:     StAX-style cursor; zero C->host dispatch; event strings are
  *           owned by the puller and valid UNTIL THE NEXT CALL.
  * recorder: fixed-size records + one string arena; bulk drain, O(chunks)
- *           host crossings. v1 buffers input until the final chunk; the
- *           streaming feed (mid-document resumption) lands with
- *           parse/feed.c and keeps this shape.
+ *           host crossings. Chunks are fed and parsed as documents
+ *           close (`---` / `...` at column 0, outside quotes and flow),
+ *           each feed's records reset at the next feed — memory is
+ *           bounded by the largest document, not the stream length
+ *           (docs/STREAMING.md, #2022).
  * iterparse: document-at-a-time over multi-document streams; one
  *           document's events per call, memory bounded by the largest
  *           document. Events valid UNTIL THE NEXT CALL.

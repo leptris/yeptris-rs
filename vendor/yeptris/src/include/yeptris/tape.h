@@ -7,7 +7,11 @@
  * links ride the off column, and NUMBERS RECORD SPANS ONLY — parse
  * validates the grammar (the lean shape scan) and materialize converts
  * (yeptris_tape_convert; the C-API materializer converts inline).
- * Strings stay zero-copy spans into the caller's buffer.
+ * Strings stay zero-copy spans into the caller's buffer; a consumer
+ * wanting the DECODED content borrows it with yeptris_tape_string_view
+ * (no copy when the span carries no escapes; a heap decode, owned by
+ * the view, when it does) — the zero-copy string face of the tape,
+ * columns and plan routes (#2022).
  *
  * The record-primary routes (the lenient walk, and the DOM route's
  * lazy tape behind yeptris_parse_json) carve the 8-byte interleaved
@@ -149,6 +153,75 @@ YEPTRIS_API int yeptris_tape_columns(yeptris_json_tape* t);
 
 YEPTRIS_API size_t yeptris_tape_convert(yeptris_json_tape* t, size_t from, size_t to,
                                         int64_t* ivals, double* dvals);
+
+/* ---- zero-copy decoded string views (#2022) ---------------------------- */
+
+/* A decoded byte view (issue #2022). The tape and plan routes store
+ * JSON string spans RAW (escape sequences intact); this view is the
+ * DECODED content — the bytes every other face already answers (the
+ * DOM scalar, the JSON pull value, the pointer view).
+ *
+ * Lifetime:
+ *   - owned == 0: p BORROWS the tape's source buffer (or the document
+ *     for the DOM plan leg). It is valid until that buffer dies (the
+ *     tape/document lifetime — the caller keeps the source alive, the
+ *     same contract as every other borrowed span).
+ *   - owned == 1: p is a heap allocation owned by the view (the span
+ *     carried escapes and had to be decoded). Release it with
+ *     yeptris_string_view_free before the view goes out of scope.
+ *
+ * p is NULL only when len == 0 (the empty string). The bytes are the
+ * decoded content: escapes resolved (`\n`, `\t`, `\"`, `\\`, `\uXXXX`
+ * including surrogate pairs), UTF-8 as the parser validated it; an
+ * embedded NUL is content and is counted in len.
+ *
+ * Layout: the leading bytes are pinned (test_abi.cpp). reserved is
+ * zero and must not be read. */
+typedef struct yeptris_string_view {
+    const char* p;       /* decoded bytes; NULL when len == 0 */
+    size_t len;          /* decoded byte length */
+    uint8_t owned;       /* 1: p is a heap allocation — free with the helper */
+    uint8_t reserved[7]; /* 0 — never read */
+} YeptrisStringView;
+#if defined(__cplusplus)
+static_assert(offsetof(YeptrisStringView, len) == sizeof(const char*),
+              "string view layout pinned: len follows p with no gap");
+static_assert(offsetof(YeptrisStringView, owned) == sizeof(const char*) + sizeof(size_t),
+              "string view layout pinned: owned follows len with no gap");
+#else
+YEPTRIS_CT_ASSERT(offsetof(YeptrisStringView, len) == sizeof(const char*));
+YEPTRIS_CT_ASSERT(offsetof(YeptrisStringView, owned) == sizeof(const char*) + sizeof(size_t));
+#endif
+
+/* Releases the view's owned buffer (owned == 1) and zeroes the view.
+ * A no-op on a borrowing view (owned == 0), on a zeroed view, and on
+ * NULL; every view is safe to pass. */
+YEPTRIS_API void yeptris_string_view_free(YeptrisStringView* view);
+
+/* The DECODED content of the tape record `rec` (a YEP_T_STR record —
+ * the record the parse emitted for a JSON string; keys included).
+ *
+ * Zero-copy: when the string carries no escape sequence, the view
+ * points INTO the tape's source buffer (`owned == 0`, no allocation,
+ * no copy) — the common case. A string with escapes is decoded into
+ * a heap buffer the view owns (`owned == 1`; release with
+ * yeptris_string_view_free). Decoding does not materialize anything
+ * else: the view reads the interleaved record or the columns directly
+ * (whichever storage the tape carries) and never calls
+ * yeptris_tape_columns, so a record-primary tape pays no column carve.
+ *
+ * Statuses:
+ *   YEPTRIS_OK — *out filled.
+ *   YEPTRIS_ERROR_ARG — NULL tape/out, `rec` out of range, or the
+ *     record is not a YEP_T_STR record. *out is zeroed.
+ *   YEPTRIS_ERROR_MEMORY — the escaped decode allocation failed.
+ *     *out is zeroed.
+ *
+ * The tape's strict and lenient routes answer the same bytes (their
+ * STR records carry the same spans). `rec` indexes the record array
+ * (0 is the DOC record), the same index the columns use. */
+YEPTRIS_API YeptrisStatus yeptris_tape_string_view(const yeptris_json_tape* tape, size_t rec,
+                                                   YeptrisStringView* out);
 
 #ifdef __cplusplus
 }

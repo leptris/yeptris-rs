@@ -10,8 +10,10 @@
 
 #include "../../include/yeptris/emit.h"
 #include "../doc.h"
+#include "../dom/ytape.h"
 #include "../encoding/encoding.h"
 #include "writer.h"
+#include "ytape_emit.h"
 
 /* Every field reads behind ITS OWN offsetof gate — never the whole
  * struct's sizeof. The #909/#903 append grew sizeof(*opts) to 24, and
@@ -395,10 +397,168 @@ YEPTRIS_API void yeptris_free(void* p) {
     free(p);
 }
 
+/* #2017: the ytape direct YAML route (the #1815 cut-1 twin for the YAML
+ * generation lane). Two no-DOM tiers under the lazy lock:
+ *   1. the direct record walk (yep_ytape_yaml_direct): the block shapes
+ *      the serialbench fixtures are made of, written straight from the
+ *      records with the writer's own byte/column laws — nothing built;
+ *   2. the lightweight tree builder (yep_ytree_build) + the writer's
+ *      DOM walk: every record shape the builder owns (quotes, anchors,
+ *      aliases, multi-document, unicode, odd keys...), byte-identical
+ *      to the DOM route by construction.
+ * A declined shape, a non-default option set or an already-materialized
+ * document declines (0) and leaves the materializing path below
+ * untouched. Returns 1 when answered (*out is the result, NULL on
+ * memory failure / unserializable). */
+static int yep_yaml_ytape_route(yeptris_document* doc, const yeptris_emit_options* opts,
+                                size_t* len, char** out) {
+    *out = NULL;
+    /* the route spells the writer's default configuration only: every
+     * option the emitter reads must read as its default here, or the
+     * bytes are not the DOM walk's */
+    if (opts_canonical(opts) || opts_doc_marker(opts) || opts_width(opts) != 80 ||
+        opts_indent(opts) != 2 || !opts_block_fold(opts) || opts_prefer_single_quotes(opts) ||
+        opts_preserve_comments(opts) || opts_encoding(opts) != YEP_ENC_UTF8) {
+        return 0;
+    }
+    int answered = 0;
+    yep_lazy_mutex_lock(&doc->lazy_mu);
+    if (doc->dom == NULL && doc->lazy_tape != NULL && doc->lazy_kind == 1) {
+        const yep_ytape* t = (const yep_ytape*)doc->lazy_tape;
+        /* the malloc route's ONE growable wet pass (yeptris_serialize_ex's
+         * own estimate); the two tiers share the buffer */
+        size_t est = emit_est_first(t->input_len);
+        if (est < 256) {
+            est = 256;
+        }
+        char* buf = (char*)malloc(est);
+        if (buf == NULL) {
+            yep_lazy_mutex_unlock(&doc->lazy_mu);
+            return 1; /* answered: memory failure (*out stays NULL) */
+        }
+        yeptris_document fdoc;
+        memset(&fdoc, 0, sizeof(fdoc));
+        fdoc.sys = doc->sys;
+        yep_emitter em;
+        em.w.sc_dec = NULL;
+        em.w.sc_i = 0;
+        em.w.cap = est;
+        em.w.grow = 1;
+        em.w.oom = 0;
+        em.w.bounded = 0;
+        em.doc = &fdoc;
+        em.w.p = buf;
+        em.w.len = 0;
+        em.w.last = 0;
+        em.w.force_flow = 0;
+        em.w.in_flow = 0;
+        em.w.flow_item = 0;
+        em.w.unserializable = 0;
+        em.w.canonical = 0;
+        em.w.explicit_doc_start = 0;
+        em.w.json = 0;
+        em.w.json_compact = 0;
+        em.w.json_pretty = 0;
+        em.w.pretty_depth = 0;
+        em.w.best_width = 80;
+        em.w.indent = 2;
+        em.w.block_fold = 1;
+        em.w.prefer_single_quotes = 0;
+        em.w.preserve_comments = 0;
+        em.w.col = 0;
+        em.w.sv_input = t->input;
+        em.w.sv_arena = NULL;
+        em.w.doc_ascii = -1;
+        em.w.scr_sys = NULL;
+        em.w.resolver = NULL;
+        em.w.sink = NULL;
+        em.w.watermark = 0;
+        em.w.sink_aborted = 0;
+        em.w.flushed = 0;
+        em.w.reserve = 0;
+        em.w.dry = 0;
+        memset(&em.canon_names, 0, sizeof(em.canon_names));
+        int rc = yep_ytape_yaml_direct(&em.w, t, doc);
+        buf = em.w.p; /* the walk may have grown (realloc'd) the buffer */
+        est = em.w.cap;
+        size_t wrote = 0;
+        if (rc == 1) {
+            wrote = em.w.len;
+            answered = 1;
+        } else if (rc == 2) {
+            free(buf);
+            yep_lazy_mutex_unlock(&doc->lazy_mu);
+            return 1; /* memory failure */
+        } else {
+            yep_ytree tr;
+            if (yep_ytree_build(&tr, t, doc, YEP_YTREE_YAML)) {
+                fdoc.dom = &tr.dom;
+                em.w.p = buf;
+                em.w.cap = est;
+                em.w.grow = 1;
+                em.w.len = 0;
+                em.w.last = 0;
+                em.w.col = 0;
+                em.w.reserve = 0;
+                em.w.oom = 0;
+                em.w.dry = 0;
+                em.w.unserializable = 0;
+                em.w.force_flow = 0;
+                em.w.in_flow = 0;
+                em.w.flow_item = 0;
+                em.w.flushed = 0;
+                em.w.sink_aborted = 0;
+                em.w.sv_input = tr.dom.input_base;
+                em.w.sv_arena = tr.dom.str;
+                em.w.doc_ascii = -1; /* derived once in yep_emit_run */
+                em.w.resolver = tr.dom.resolver;
+                wrote = yep_emit_run(&em, 0);
+                em.w.grow = 0;
+                buf = em.w.p;
+                yep_ytree_free(&tr);
+                answered = 1;
+            }
+        }
+        if (answered) {
+            if (em.w.oom || em.w.unserializable) {
+                free(buf);
+                *out = NULL;
+            } else {
+                /* no shrink-to-fit: the estimate is input-derived
+                 * (emit_est_first's fold margin) and the buffer is the
+                 * caller's free() — the tight-realloc round-trip was
+                 * ~50-80 ns of the small-doc lane for a few hundred
+                 * bytes of slack (the DOM route keeps its own) */
+                buf[wrote] = '\0';
+                if (len != NULL) {
+                    *len = wrote;
+                }
+                *out = buf;
+            }
+        } else {
+            free(buf); /* declined: the tree route below owns its buffers */
+        }
+    }
+    yep_lazy_mutex_unlock(&doc->lazy_mu);
+    return answered;
+}
+
 YEPTRIS_API char* yeptris_serialize_ex(YeptrisDocument handle, const yeptris_emit_options* opts,
                                        size_t* len) {
     if (handle == NULL) {
         return NULL;
+    }
+    {
+        /* #2017: an un-materialized YAML document serializes straight
+         * from its record tape (the tree is never built); the route
+         * declines (0) to the materializing path below */
+        yeptris_document* doc0 = (yeptris_document*)handle;
+        if (doc0->dom == NULL) {
+            char* out = NULL;
+            if (yep_yaml_ytape_route(doc0, opts, len, &out)) {
+                return out;
+            }
+        }
     }
     yep_emitter em;
     em.w.sc_dec = NULL;
@@ -646,18 +806,116 @@ static void yep_json_emitter_bind(yep_emitter* em, const yep_dom* dom) {
  * the tape intact for a later materialization). Returns 1 when the route
  * answered (*out is the result, NULL on memory failure); 0 when it
  * declined — the caller materializes and takes the dnode walk, as every
- * tree consumer does. */
+ * tree consumer does.
+ *
+ * #2017: the YAML record tape (lazy_kind 1) takes the same shape — the
+ * lightweight tree builder turns the records into the writer's node
+ * array (no DOM create, no pool, no replay), declined shapes fall to
+ * the materializing route untouched. */
 static int yep_json_tape_route(yeptris_document* doc, yep_emitter* em, size_t* len, char** out) {
     int answered = 0;
     *out = NULL;
-    yep_mutex_lock(&doc->lazy_mu);
-    if (doc->dom == NULL && doc->lazy_tape != NULL && doc->lazy_kind == 0) {
-        const yeptris_json_tape* t = (const yeptris_json_tape*)doc->lazy_tape;
-        int declined = 0;
-        *out = yep_json_run_growable(em, len, t->_srclen, t, yep_lazy_esc_bits(t), &declined);
-        answered = !declined;
+    yep_lazy_mutex_lock(&doc->lazy_mu);
+    if (doc->dom == NULL && doc->lazy_tape != NULL) {
+        if (doc->lazy_kind == 0) {
+            const yeptris_json_tape* t = (const yeptris_json_tape*)doc->lazy_tape;
+            int declined = 0;
+            *out = yep_json_run_growable(em, len, t->_srclen, t, yep_lazy_esc_bits(t), &declined);
+            answered = !declined;
+        } else if (doc->lazy_kind == 1) {
+            /* #2017: the YAML record tape, two no-DOM tiers — the direct
+             * JSON record walk, then the lightweight tree builder + the
+             * writer's own JSON walk (see the YAML route below) */
+            const yep_ytape* t = (const yep_ytape*)doc->lazy_tape;
+            size_t est = emit_est_first(t->input_len);
+            if (est < 256) {
+                est = 256;
+            }
+            char* buf = (char*)malloc(est);
+            if (buf == NULL) {
+                answered = 1; /* memory failure: *out stays NULL */
+            } else {
+                yep_writer* w = &em->w;
+                w->p = buf;
+                w->cap = est;
+                w->grow = 1;
+                w->len = 0;
+                w->last = 0;
+                w->col = 0;
+                w->reserve = 0;
+                w->oom = 0;
+                w->dry = 0;
+                w->unserializable = 0;
+                w->doc_ascii = -1;
+                w->skip_col = 1; /* the non-pretty JSON lanes never read col */
+                w->flushed = 0;
+                w->sink_aborted = 0;
+                w->force_flow = 0;
+                w->in_flow = 0;
+                w->flow_item = 0;
+                int rc = yep_ytape_json_direct(w, t, doc);
+                buf = w->p;
+                est = w->cap;
+                int done = 0;
+                size_t wrote = 0;
+                if (rc == 1) {
+                    wrote = w->len;
+                    done = 1;
+                } else if (rc == 2) {
+                    free(buf);
+                    answered = 1; /* memory failure */
+                } else {
+                    yep_ytree tr;
+                    if (yep_ytree_build(&tr, t, doc, YEP_YTREE_JSON)) {
+                        /* the writer reads em->doc->dom and em->doc->sys:
+                         * a stack document header bound to the tree */
+                        yeptris_document fdoc;
+                        memset(&fdoc, 0, sizeof(fdoc));
+                        fdoc.dom = &tr.dom;
+                        fdoc.sys = doc->sys;
+                        const yeptris_document* saved = em->doc;
+                        em->doc = &fdoc;
+                        yep_json_emitter_bind(em, &tr.dom);
+                        w->p = buf;
+                        w->cap = est;
+                        w->grow = 1;
+                        w->len = 0;
+                        w->last = 0;
+                        w->col = 0;
+                        w->reserve = 0;
+                        w->oom = 0;
+                        w->dry = 0;
+                        w->unserializable = 0;
+                        w->doc_ascii = -1;
+                        w->flushed = 0;
+                        w->sink_aborted = 0;
+                        wrote = yep_emit_run(em, 0);
+                        w->grow = 0;
+                        buf = w->p;
+                        em->doc = saved;
+                        yep_ytree_free(&tr);
+                        done = 1;
+                    }
+                }
+                if (done) {
+                    if (w->oom || w->unserializable) {
+                        free(buf);
+                        *out = NULL;
+                    } else {
+                        buf[wrote] = '\0';
+                        if (len != NULL) {
+                            *len = wrote;
+                        }
+                        *out = buf;
+                    }
+                    answered = 1;
+                } else {
+                    free(buf);
+                }
+            }
+        }
     }
-    yep_mutex_unlock(&doc->lazy_mu);
+    yep_lazy_mutex_unlock(&doc->lazy_mu);
     return answered;
 }
 

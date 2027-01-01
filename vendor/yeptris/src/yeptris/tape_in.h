@@ -30,6 +30,11 @@ extern "C" {
 /* tape.c (was tape_walk_lnt_fused) */
 int yep_tape_long_simple_key(const yeptris_json_tape* t);
 
+/* The record carve's payload bytes for an input of `len` (#2016): the
+ * size the small-document single-slab route reserves before the inline
+ * carve (yep_carve_init_inline). 0 when the product would overflow. */
+size_t yep_json_tape_block_bytes(size_t len);
+
 /* span_overflow (may be NULL): set to 1 when the walk refused a token
  * whose span cannot ride the record's 24-bit len field (>= 16 MiB,
  * issue #1819 — never a masked length); the status is then PARSE like
