@@ -1,0 +1,1771 @@
+{
+  "generator": "yaml-emit-options-v1",
+  "ruby_commit": "f58b3e3ce87f1a995807e5d66524782d39651053",
+  "data": {
+    "short": {
+      "title": "hello",
+      "count": 7,
+      "active": true,
+      "meta": {
+        "nested": {
+          "k": "v"
+        }
+      }
+    },
+    "wrap": {
+      "title": "alpha beta gamma",
+      "meta": {
+        "nested": {
+          "k": "v"
+        }
+      }
+    },
+    "long": {
+      "title": "a very long title a very long title a very long title a very long title a very long title ",
+      "meta": {
+        "nested": {
+          "k": "v"
+        },
+        "list": [
+          {
+            "x": 1
+          }
+        ]
+      }
+    },
+    "multiline": {
+      "text": "line1\nline2"
+    },
+    "lead_multiline": {
+      "text": "  indented\nline2"
+    },
+    "lead_multiline_trailing": {
+      "text": "  indented\nline2\n"
+    },
+    "special": {
+      "title": "has: colon",
+      "meta": {
+        "octal": "007",
+        "yes": "yes",
+        "y": "y",
+        "trailing": "trailing "
+      },
+      "text": " leading"
+    }
+  },
+  "yaml": [
+    {
+      "name": "short/default",
+      "data": "short",
+      "options": {},
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/header",
+      "data": "short",
+      "options": {
+        "header": true
+      },
+      "output": "%YAML 1.1\n---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/indent0",
+      "data": "short",
+      "options": {
+        "indentation": 0
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/indent1",
+      "data": "short",
+      "options": {
+        "indentation": 1
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/indent3",
+      "data": "short",
+      "options": {
+        "indentation": 3
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n   nested:\n      k: v\n"
+    },
+    {
+      "name": "short/indent4",
+      "data": "short",
+      "options": {
+        "indentation": 4
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/indent9",
+      "data": "short",
+      "options": {
+        "indentation": 9
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n         nested:\n                  k: v\n"
+    },
+    {
+      "name": "short/indent10",
+      "data": "short",
+      "options": {
+        "indentation": 10
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_unbounded",
+      "data": "short",
+      "options": {
+        "line_width": -1
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_0",
+      "data": "short",
+      "options": {
+        "line_width": 0
+      },
+      "output": "---\n\"title\": >-\n  hello\n\"count\": 7\n\"active\": true\n\"meta\":\n  \"nested\":\n    \"k\": >-\n      v\n"
+    },
+    {
+      "name": "short/line_width_5",
+      "data": "short",
+      "options": {
+        "line_width": 5
+      },
+      "output": "---\ntitle: hello\ncount: 7\n\"active\": true\nmeta:\n  \"nested\":\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_20",
+      "data": "short",
+      "options": {
+        "line_width": 20
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_40",
+      "data": "short",
+      "options": {
+        "line_width": 40
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_80",
+      "data": "short",
+      "options": {
+        "line_width": 80
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_100",
+      "data": "short",
+      "options": {
+        "line_width": 100
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_negative_two",
+      "data": "short",
+      "options": {
+        "line_width": -2
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "short/line_width_too_big",
+      "data": "short",
+      "options": {
+        "line_width": 2147483648
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "short/indent4_line_width_40",
+      "data": "short",
+      "options": {
+        "indentation": 4,
+        "line_width": 40
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/indent4_line_width_unbounded",
+      "data": "short",
+      "options": {
+        "indentation": 4,
+        "line_width": -1
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/indent4_line_width_100",
+      "data": "short",
+      "options": {
+        "indentation": 4,
+        "line_width": 100
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/indent4_header",
+      "data": "short",
+      "options": {
+        "indentation": 4,
+        "header": true
+      },
+      "output": "%YAML 1.1\n---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/line_width_unbounded_header",
+      "data": "short",
+      "options": {
+        "line_width": -1,
+        "header": true
+      },
+      "output": "%YAML 1.1\n---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/canonical",
+      "data": "short",
+      "options": {
+        "canonical": true
+      },
+      "output": "---\n{\n  ? \"title\"\n  : \"hello\",\n  ? \"count\"\n  : ! \"7\",\n  ? \"active\"\n  : ! \"true\",\n  ? \"meta\"\n  : {\n    ? \"nested\"\n    : {\n      ? \"k\"\n      : \"v\",\n    },\n  },\n}\n"
+    },
+    {
+      "name": "short/canonical_indent4",
+      "data": "short",
+      "options": {
+        "canonical": true,
+        "indentation": 4
+      },
+      "output": "---\n{\n    ? \"title\"\n    : \"hello\",\n    ? \"count\"\n    : ! \"7\",\n    ? \"active\"\n    : ! \"true\",\n    ? \"meta\"\n    : {\n        ? \"nested\"\n        : {\n            ? \"k\"\n            : \"v\",\n        },\n    },\n}\n"
+    },
+    {
+      "name": "short/canonical_false_header_false",
+      "data": "short",
+      "options": {
+        "canonical": false,
+        "header": false
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/unknown_options",
+      "data": "short",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/default",
+      "data": "wrap",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/header",
+      "data": "wrap",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/indent0",
+      "data": "wrap",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/indent1",
+      "data": "wrap",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/indent3",
+      "data": "wrap",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n   nested:\n      k: v\n"
+    },
+    {
+      "name": "wrap/indent4",
+      "data": "wrap",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "wrap/indent9",
+      "data": "wrap",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n         nested:\n                  k: v\n"
+    },
+    {
+      "name": "wrap/indent10",
+      "data": "wrap",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_unbounded",
+      "data": "wrap",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_0",
+      "data": "wrap",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"title\": >-\n  alpha beta gamma\n\"meta\":\n  \"nested\":\n    \"k\": >-\n      v\n"
+    },
+    {
+      "name": "wrap/line_width_5",
+      "data": "wrap",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntitle: >-\n  alpha\n  beta\n  gamma\nmeta:\n  \"nested\":\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_20",
+      "data": "wrap",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_40",
+      "data": "wrap",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_80",
+      "data": "wrap",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_100",
+      "data": "wrap",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_negative_two",
+      "data": "wrap",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "wrap/line_width_too_big",
+      "data": "wrap",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "wrap/indent4_line_width_40",
+      "data": "wrap",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "wrap/indent4_line_width_unbounded",
+      "data": "wrap",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "wrap/indent4_line_width_100",
+      "data": "wrap",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "wrap/indent4_header",
+      "data": "wrap",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: alpha beta gamma\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "wrap/line_width_unbounded_header",
+      "data": "wrap",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/canonical",
+      "data": "wrap",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"title\"\n  : \"alpha beta gamma\",\n  ? \"meta\"\n  : {\n    ? \"nested\"\n    : {\n      ? \"k\"\n      : \"v\",\n    },\n  },\n}\n"
+    },
+    {
+      "name": "wrap/canonical_indent4",
+      "data": "wrap",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"title\"\n    : \"alpha beta gamma\",\n    ? \"meta\"\n    : {\n        ? \"nested\"\n        : {\n            ? \"k\"\n            : \"v\",\n        },\n    },\n}\n"
+    },
+    {
+      "name": "wrap/canonical_false_header_false",
+      "data": "wrap",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/unknown_options",
+      "data": "wrap",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "long/default",
+      "data": "long",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/header",
+      "data": "long",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/indent0",
+      "data": "long",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/indent1",
+      "data": "long",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/indent3",
+      "data": "long",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n   very long title '\nmeta:\n   nested:\n      k: v\n   list:\n   -  x: 1\n"
+    },
+    {
+      "name": "long/indent4",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n    very long title '\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/indent9",
+      "data": "long",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n         very long title '\nmeta:\n         nested:\n                  k: v\n         list:\n         -        x: 1\n"
+    },
+    {
+      "name": "long/indent10",
+      "data": "long",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_unbounded",
+      "data": "long",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_0",
+      "data": "long",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"title\": \"a very long title a very long title a very long title a very long title\n  a very long title \"\n\"meta\":\n  \"nested\":\n    \"k\": >-\n      v\n  \"list\":\n  - \"x\": 1\n"
+    },
+    {
+      "name": "long/line_width_5",
+      "data": "long",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntitle: \"a\n  very\n  long\n  title\n  a very\n  long\n  title\n  a very\n  long\n  title\n  a very\n  long\n  title\n  a very\n  long\n  title \"\nmeta:\n  \"nested\":\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_20",
+      "data": "long",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntitle: \"a very long title\n  a very long title a\n  very long title a very\n  long title a very long\n  title \"\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_40",
+      "data": "long",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: \"a very long title a very long title\n  a very long title a very long title a very\n  long title \"\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_80",
+      "data": "long",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntitle: \"a very long title a very long title a very long title a very long title a\n  very long title \"\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_100",
+      "data": "long",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/line_width_negative_two",
+      "data": "long",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "long/line_width_too_big",
+      "data": "long",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "long/indent4_line_width_40",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: \"a very long title a very long title\n    a very long title a very long title a\n    very long title \"\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/indent4_line_width_unbounded",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/indent4_line_width_100",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/indent4_header",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'a very long title a very long title a very long title a very long title a\n    very long title '\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/line_width_unbounded_header",
+      "data": "long",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/canonical",
+      "data": "long",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"title\"\n  : \"a very long title a very long title a very long title a very long title a very\n    long title \",\n  ? \"meta\"\n  : {\n    ? \"nested\"\n    : {\n      ? \"k\"\n      : \"v\",\n    },\n    ? \"list\"\n    : [\n      {\n        ? \"x\"\n        : ! \"1\",\n      },\n    ],\n  },\n}\n"
+    },
+    {
+      "name": "long/canonical_indent4",
+      "data": "long",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"title\"\n    : \"a very long title a very long title a very long title a very long title a very\n        long title \",\n    ? \"meta\"\n    : {\n        ? \"nested\"\n        : {\n            ? \"k\"\n            : \"v\",\n        },\n        ? \"list\"\n        : [\n            {\n                ? \"x\"\n                : ! \"1\",\n            },\n        ],\n    },\n}\n"
+    },
+    {
+      "name": "long/canonical_false_header_false",
+      "data": "long",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/unknown_options",
+      "data": "long",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a\n  very long title '\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "multiline/default",
+      "data": "multiline",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/header",
+      "data": "multiline",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/indent0",
+      "data": "multiline",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/indent1",
+      "data": "multiline",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/indent3",
+      "data": "multiline",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n   line1\n   line2\n"
+    },
+    {
+      "name": "multiline/indent4",
+      "data": "multiline",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n    line1\n    line2\n"
+    },
+    {
+      "name": "multiline/indent9",
+      "data": "multiline",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n         line1\n         line2\n"
+    },
+    {
+      "name": "multiline/indent10",
+      "data": "multiline",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_unbounded",
+      "data": "multiline",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_0",
+      "data": "multiline",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"text\": |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_5",
+      "data": "multiline",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_20",
+      "data": "multiline",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_40",
+      "data": "multiline",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_80",
+      "data": "multiline",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_100",
+      "data": "multiline",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/line_width_negative_two",
+      "data": "multiline",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "multiline/line_width_too_big",
+      "data": "multiline",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "multiline/indent4_line_width_40",
+      "data": "multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n    line1\n    line2\n"
+    },
+    {
+      "name": "multiline/indent4_line_width_unbounded",
+      "data": "multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n    line1\n    line2\n"
+    },
+    {
+      "name": "multiline/indent4_line_width_100",
+      "data": "multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n    line1\n    line2\n"
+    },
+    {
+      "name": "multiline/indent4_header",
+      "data": "multiline",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |-\n    line1\n    line2\n"
+    },
+    {
+      "name": "multiline/line_width_unbounded_header",
+      "data": "multiline",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/canonical",
+      "data": "multiline",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"text\"\n  : \"line1\\nline2\",\n}\n"
+    },
+    {
+      "name": "multiline/canonical_indent4",
+      "data": "multiline",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"text\"\n    : \"line1\\nline2\",\n}\n"
+    },
+    {
+      "name": "multiline/canonical_false_header_false",
+      "data": "multiline",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "multiline/unknown_options",
+      "data": "multiline",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntext: |-\n  line1\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/default",
+      "data": "lead_multiline",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/header",
+      "data": "lead_multiline",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/indent0",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/indent1",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/indent3",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntext: |3-\n     indented\n   line2\n"
+    },
+    {
+      "name": "lead_multiline/indent4",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntext: |4-\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline/indent9",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntext: |9-\n           indented\n         line2\n"
+    },
+    {
+      "name": "lead_multiline/indent10",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_unbounded",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_0",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"text\": |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_5",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_20",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_40",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_80",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_100",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_negative_two",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "lead_multiline/line_width_too_big",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "lead_multiline/indent4_line_width_40",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |4-\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline/indent4_line_width_unbounded",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |4-\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline/indent4_line_width_100",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |4-\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline/indent4_header",
+      "data": "lead_multiline",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |4-\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline/line_width_unbounded_header",
+      "data": "lead_multiline",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/canonical",
+      "data": "lead_multiline",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"text\"\n  : \"  indented\\nline2\",\n}\n"
+    },
+    {
+      "name": "lead_multiline/canonical_indent4",
+      "data": "lead_multiline",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"text\"\n    : \"  indented\\nline2\",\n}\n"
+    },
+    {
+      "name": "lead_multiline/canonical_false_header_false",
+      "data": "lead_multiline",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline/unknown_options",
+      "data": "lead_multiline",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntext: |2-\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/default",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/header",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent0",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent1",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent3",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntext: |3\n     indented\n   line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent4",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntext: |4\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent9",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntext: |9\n           indented\n         line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent10",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_unbounded",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_0",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"text\": |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_5",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_20",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_40",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_80",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_100",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_negative_two",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_too_big",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "lead_multiline_trailing/indent4_line_width_40",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntext: |4\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent4_line_width_unbounded",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntext: |4\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent4_line_width_100",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntext: |4\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/indent4_header",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |4\n      indented\n    line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/line_width_unbounded_header",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/canonical",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"text\"\n  : \"  indented\\nline2\\n\",\n}\n"
+    },
+    {
+      "name": "lead_multiline_trailing/canonical_indent4",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"text\"\n    : \"  indented\\nline2\\n\",\n}\n"
+    },
+    {
+      "name": "lead_multiline_trailing/canonical_false_header_false",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "lead_multiline_trailing/unknown_options",
+      "data": "lead_multiline_trailing",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntext: |2\n    indented\n  line2\n"
+    },
+    {
+      "name": "special/default",
+      "data": "special",
+      "options": {
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/header",
+      "data": "special",
+      "options": {
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent0",
+      "data": "special",
+      "options": {
+        "indentation": 0,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent1",
+      "data": "special",
+      "options": {
+        "indentation": 1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent3",
+      "data": "special",
+      "options": {
+        "indentation": 3,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n   octal: '007'\n   'yes': 'yes'\n   \"y\": \"y\"\n   trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent4",
+      "data": "special",
+      "options": {
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n    octal: '007'\n    'yes': 'yes'\n    \"y\": \"y\"\n    trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent9",
+      "data": "special",
+      "options": {
+        "indentation": 9,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n         octal: '007'\n         'yes': 'yes'\n         \"y\": \"y\"\n         trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent10",
+      "data": "special",
+      "options": {
+        "indentation": 10,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_unbounded",
+      "data": "special",
+      "options": {
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_0",
+      "data": "special",
+      "options": {
+        "line_width": 0,
+        "register": "default"
+      },
+      "output": "---\n\"title\": >-\n  has: colon\n\"meta\":\n  \"octal\": >-\n    007\n  \"yes\": >-\n    yes\n  \"y\": \"y\"\n  \"trailing\": \"trailing \"\n\"text\": >2-\n   leading\n"
+    },
+    {
+      "name": "special/line_width_5",
+      "data": "special",
+      "options": {
+        "line_width": 5,
+        "register": "default"
+      },
+      "output": "---\ntitle: >-\n  has:\n  colon\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  \"trailing\": \"trailing \"\ntext: >2-\n   leading\n"
+    },
+    {
+      "name": "special/line_width_20",
+      "data": "special",
+      "options": {
+        "line_width": 20,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_40",
+      "data": "special",
+      "options": {
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_80",
+      "data": "special",
+      "options": {
+        "line_width": 80,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_100",
+      "data": "special",
+      "options": {
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_negative_two",
+      "data": "special",
+      "options": {
+        "line_width": -2,
+        "register": "default"
+      },
+      "error": "ArgumentError: Invalid line_width -2, must be non-negative or -1 for unlimited."
+    },
+    {
+      "name": "special/line_width_too_big",
+      "data": "special",
+      "options": {
+        "line_width": 2147483648,
+        "register": "default"
+      },
+      "error": "RangeError: integer 2147483648 too big to convert to 'int'"
+    },
+    {
+      "name": "special/indent4_line_width_40",
+      "data": "special",
+      "options": {
+        "indentation": 4,
+        "line_width": 40,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n    octal: '007'\n    'yes': 'yes'\n    \"y\": \"y\"\n    trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent4_line_width_unbounded",
+      "data": "special",
+      "options": {
+        "indentation": 4,
+        "line_width": -1,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n    octal: '007'\n    'yes': 'yes'\n    \"y\": \"y\"\n    trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent4_line_width_100",
+      "data": "special",
+      "options": {
+        "indentation": 4,
+        "line_width": 100,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n    octal: '007'\n    'yes': 'yes'\n    \"y\": \"y\"\n    trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/indent4_header",
+      "data": "special",
+      "options": {
+        "indentation": 4,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'has: colon'\nmeta:\n    octal: '007'\n    'yes': 'yes'\n    \"y\": \"y\"\n    trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/line_width_unbounded_header",
+      "data": "special",
+      "options": {
+        "line_width": -1,
+        "header": true,
+        "register": "default"
+      },
+      "output": "%YAML 1.1\n---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/canonical",
+      "data": "special",
+      "options": {
+        "canonical": true,
+        "register": "default"
+      },
+      "output": "---\n{\n  ? \"title\"\n  : \"has: colon\",\n  ? \"meta\"\n  : {\n    ? \"octal\"\n    : \"007\",\n    ? \"yes\"\n    : \"yes\",\n    ? \"y\"\n    : \"y\",\n    ? \"trailing\"\n    : \"trailing \",\n  },\n  ? \"text\"\n  : \" leading\",\n}\n"
+    },
+    {
+      "name": "special/canonical_indent4",
+      "data": "special",
+      "options": {
+        "canonical": true,
+        "indentation": 4,
+        "register": "default"
+      },
+      "output": "---\n{\n    ? \"title\"\n    : \"has: colon\",\n    ? \"meta\"\n    : {\n        ? \"octal\"\n        : \"007\",\n        ? \"yes\"\n        : \"yes\",\n        ? \"y\"\n        : \"y\",\n        ? \"trailing\"\n        : \"trailing \",\n    },\n    ? \"text\"\n    : \" leading\",\n}\n"
+    },
+    {
+      "name": "special/canonical_false_header_false",
+      "data": "special",
+      "options": {
+        "canonical": false,
+        "header": false,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    },
+    {
+      "name": "special/unknown_options",
+      "data": "special",
+      "options": {
+        "pretty": true,
+        "register": "default"
+      },
+      "output": "---\ntitle: 'has: colon'\nmeta:\n  octal: '007'\n  'yes': 'yes'\n  \"y\": \"y\"\n  trailing: 'trailing '\ntext: \" leading\"\n"
+    }
+  ],
+  "yamlld": [
+    {
+      "name": "short/indent4",
+      "data": "short",
+      "options": {
+        "indentation": 4
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n    nested:\n        k: v\n"
+    },
+    {
+      "name": "short/header",
+      "data": "short",
+      "options": {
+        "header": true
+      },
+      "output": "%YAML 1.1\n---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "short/line_width_unbounded",
+      "data": "short",
+      "options": {
+        "line_width": -1
+      },
+      "output": "---\ntitle: hello\ncount: 7\nactive: true\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "wrap/line_width_40",
+      "data": "wrap",
+      "options": {
+        "line_width": 40
+      },
+      "output": "---\ntitle: alpha beta gamma\nmeta:\n  nested:\n    k: v\n"
+    },
+    {
+      "name": "long/indent4_line_width_100",
+      "data": "long",
+      "options": {
+        "indentation": 4,
+        "line_width": 100
+      },
+      "output": "---\ntitle: 'a very long title a very long title a very long title a very long title a very long title '\nmeta:\n    nested:\n        k: v\n    list:\n    -   x: 1\n"
+    },
+    {
+      "name": "long/line_width_40",
+      "data": "long",
+      "options": {
+        "line_width": 40
+      },
+      "output": "---\ntitle: \"a very long title a very long title\n  a very long title a very long title a very\n  long title \"\nmeta:\n  nested:\n    k: v\n  list:\n  - x: 1\n"
+    },
+    {
+      "name": "long/canonical",
+      "data": "long",
+      "options": {
+        "canonical": true
+      },
+      "output": "---\n{\n  ? \"title\"\n  : \"a very long title a very long title a very long title a very long title a very\n    long title \",\n  ? \"meta\"\n  : {\n    ? \"nested\"\n    : {\n      ? \"k\"\n      : \"v\",\n    },\n    ? \"list\"\n    : [\n      {\n        ? \"x\"\n        : ! \"1\",\n      },\n    ],\n  },\n}\n"
+    }
+  ]
+}

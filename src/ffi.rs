@@ -77,8 +77,9 @@ pub struct YeptrisPlanStr {
 /* yeptris_emit_options (emit.h): size-versioned — the engine reads
  * each field only when `size` covers it, so `size` is always the
  * full sizeof of THIS mirror (every field declared present). Field
- * order and widths mirror the header exactly; tests/abi.rs pins the
- * 28-byte layout. */
+ * order and widths mirror the header exactly (each field at its
+ * offsetof; the engine's per-field gates never read past size);
+ * tests/abi.rs pins the 52-byte layout of the v0.6.130 header. */
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct YeptrisEmitOptions {
@@ -89,9 +90,19 @@ pub struct YeptrisEmitOptions {
     pub best_indent: c_int,
     pub block_fold: c_int,
     pub prefer_single_quotes: c_int,
+    /* appended engine fields the binding does not expose individually:
+     * declared present at their default values so the fields after them
+     * land at the header's offsets */
+    pub encoding: c_int,          /* YeptrisEmitEncoding: 0 = UTF-8 */
+    pub preserve_comments: c_int, /* 0 = off */
+    pub explicit_doc_end: c_int,  /* 0 = off */
+    /* v0.6.130 additions (yeptris-rs#269) */
+    pub yaml_version: c_int,     /* 0 = none; 11 / 12 = %YAML directive */
+    pub psych_yaml: c_int,       /* nonzero: Psych YAMLTree styles */
+    pub psych_line_width: c_int, /* implicit Psych line_width (< -1 unset) */
 }
 
-const _: () = assert!(std::mem::size_of::<YeptrisEmitOptions>() == 28);
+const _: () = assert!(std::mem::size_of::<YeptrisEmitOptions>() == 52);
 
 /* YeptrisStatus (error.h) */
 pub type YeptrisStatus = c_int;
