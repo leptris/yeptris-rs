@@ -9,7 +9,7 @@
 
 engine_repo = "leptris/yeptris"
 engine_version = "0.6.128"
-package_version = "0.6.129"
+package_version = "0.6.130"
 runtime = "rust"
 
 [rust]
