@@ -139,6 +139,19 @@ typedef struct yep_writer {
      * bytes exactly. Ignored by the JSON lanes (their branch returns
      * before the YAML document loop). */
     int explicit_doc_end;
+    /* yeptris_emit_options.yaml_version: 0 = no directive; 11 / 12 =
+     * open every YAML document with "%YAML 1.1" / "%YAML 1.2" and its
+     * explicit "---" marker. Appended after explicit_doc_end, same
+     * off-by-default law; ignored by the JSON lanes. */
+    int yaml_version;
+    /* yeptris_emit_options.psych_yaml: Psych YAMLTree scalar-style
+     * selection parity for string scalars (sc_route's psych arm) and
+     * the folded block form. Appended; 0 = today's bytes exactly. */
+    int psych_yaml;
+    /* yeptris_emit_options.psych_line_width: the implicit Psych
+     * line_width (< -1 = not given, -1 = unlimited, >= 0 = explicit).
+     * Appended; -2 = off. */
+    int psych_line_width;
 } yep_writer;
 
 typedef struct yep_emitter {

@@ -132,6 +132,56 @@ typedef struct yeptris_emit_options {
                                * ignored by the JSON serializers. Only
                                * read when the caller's struct is large
                                * enough (size-versioned). */
+    int yaml_version;         /* 0 = no directive; 11 or 12 = open every
+                               * YAML document with the "%YAML 1.1" /
+                               * "%YAML 1.2" directive line followed by
+                               * its explicit "---" marker (Psych's
+                               * `header: true` writes "%YAML 1.1").
+                               * Any other value = no directive. The
+                               * directive forces the explicit document
+                               * start even when explicit_doc_start is 0.
+                               * Ignored by the JSON serializers. Only
+                               * read when the caller's struct is large
+                               * enough (size-versioned). */
+    int psych_yaml;           /* nonzero: Psych YAMLTree scalar-style
+                               * selection parity for string scalars —
+                               * the visit_String laws decide the style
+                               * (multiline -> literal block; '<<' ->
+                               * tagged single-quoted; y/Y/n/N -> double;
+                               * folded block when a line width is given
+                               * and the string is longer; leading
+                               * non-word -> double; YAML 1.1 scalar
+                               * token (bool/int/float/octal-ish) ->
+                               * single; else plain) and libyaml's
+                               * analyze/select degradation decides the
+                               * final form (plain -> single -> double,
+                               * block styles illegal in keys/flow or on
+                               * blocked content -> double). A null
+                               * scalar renders as Psych's empty scalar
+                               * (nothing after "a:" / "-"). With
+                               * canonical nonzero the Psych/libyaml
+                               * canonical document is emitted (verbose
+                               * flow collections with "? key" / ": value"
+                               * lines and trailing commas, DQ strings
+                               * folded at best_width, typed scalars as
+                               * ! "7" / ! "true", null as !!null "",
+                               * inline empty [] / {}). Non-string scalars
+                               * keep the default routing.
+                               * DEFAULT 0: today's bytes. Only read when
+                               * the caller's struct is large enough
+                               * (size-versioned). */
+    int psych_line_width;     /* the implicit line_width of the Psych
+                               * mode above: 0 or greater = an explicit
+                               * width (a string longer than this takes
+                               * folded block style, degraded as the
+                               * context requires); -1 = unlimited (no
+                               * folded selection); any value below -1
+                               * = line_width was not given (no folded
+                               * selection; the fold column still comes
+                               * from best_width). Ignored unless
+                               * psych_yaml is set. Only read when the
+                               * caller's struct is large enough
+                               * (size-versioned). */
 } yeptris_emit_options;
 
 /* Options-aware entries; opts == NULL selects the fidelity mode
