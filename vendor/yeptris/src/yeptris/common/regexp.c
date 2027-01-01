@@ -1,5 +1,5 @@
 /* regexp.c — the bounded regex kernel shared by JSON Schema's
- * `pattern` keyword (#882 slice 2; #885 item 2; the 2020-12 sota
+ * `pattern` keyword (#882 slice 2; #885 item 2; the 2020-12 schema
  * sweep's code-point classes) and JSONPath's match()/search()
  * (RFC 9485 I-Regexp, #1978; moved here as its own module when the
  * query module became the second consumer).
@@ -55,7 +55,7 @@
 #define RE_REP_INF 0xFFFFu
 
 /* The Unicode range tables behind the kernel's code-point classes
- * (the 2020-12 sota sweep): sorted inclusive (lo, hi) pairs over
+ * (the 2020-12 schema sweep): sorted inclusive (lo, hi) pairs over
  * scalar values, generated from Unicode 13.0.0 (python unicodedata).
  * The kernel carries Letter (general category L) and digit (Nd) — the
  * schema suite's exercised names — plus every RFC 9485 I-Regexp
