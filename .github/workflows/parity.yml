@@ -27,4 +27,5 @@ jobs:
     with:
       binding: yeptris-rs
       engine_ref: v0.6.131
-      report_only: true
+      report_only: false
+      baseline: .github/binding-surface-baseline.json
