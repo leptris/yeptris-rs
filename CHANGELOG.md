@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- The engine at v0.6.131 by @[object]
+
 ### Added
 
 - Psych yaml_emit_options parity — header, psych styles, folded blocks ([#269](https://github.com/leptris/yeptris-rs/pull/269)) by @[object]
