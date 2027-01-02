@@ -790,10 +790,21 @@ static char* yep_json_run_growable(yep_emitter* em, size_t* len, size_t est_len,
         }
         return NULL;
     }
-    if (em->w.cap - (wrote + 1) > em->w.cap / 8) {
-        char* tight = (char*)realloc(out, wrote + 1);
-        if (tight != NULL) {
-            out = tight;
+    {
+        /* Small documents keep the initial block's slack: a ~160-byte
+         * output sits in the 256-byte estimate block, and the shrink
+         * realloc costs more than the slack it returns (the same trade
+         * the YAML route's emit_est_first comment records — the malloc
+         * route returns the estimate slack as the allocation's slack).
+         * Only a small block that is MOSTLY slack shrinks; larger outputs
+         * keep the 1/8 rule (the large lane measured 0.8x without it). */
+        size_t waste = em->w.cap - (wrote + 1);
+        int shrink = em->w.cap > 4096 ? (waste > em->w.cap / 8) : (waste > em->w.cap / 2);
+        if (shrink) {
+            char* tight = (char*)realloc(out, wrote + 1);
+            if (tight != NULL) {
+                out = tight;
+            }
         }
     }
     if (em->canon_names.sys != NULL) {
